@@ -29,7 +29,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: test/.tmp/lvgl
-          key: lvgl-9.6.0
+          key: lvgl-9.6.0-${{ hashFiles('test/fixtures/fetch-lvgl.mjs') }}
 
       - run: npm run test:fixture:fetch
 

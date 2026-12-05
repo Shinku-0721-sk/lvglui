@@ -19,6 +19,7 @@ const CLI = path.join(repoRoot, 'cli/lvglui.mjs');
 test('fixture: doctor, render and warm no-build', { skip: SKIP, timeout: 15 * 60 * 1000 }, () => {
   const doctor = runCli(['doctor', '--project', fx.projectDir, '--json']);
   assert.equal(doctor.status, 0, doctor.stderr);
+  assert.equal(doctor.json().ok, true);
 
   const first = runCli(['render', '--project', fx.projectDir, '--json']);
   assert.equal(first.status, 0, first.stderr);

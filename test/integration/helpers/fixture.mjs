@@ -27,6 +27,9 @@ const WORK_DIR = path.join(
   os.tmpdir(),
   `lvglui-fixture-${crypto.createHash('sha256').update(repoRoot.toLowerCase()).digest('hex').slice(0, 12)}`,
 );
+// Exported for test/fixtures/clean.mjs so the removal path cannot drift from
+// the path the tests actually use.
+export const workDir = WORK_DIR;
 const PROJECT_DIR = path.join(WORK_DIR, 'project');
 const NO_DISPLAY_DIR = path.join(WORK_DIR, 'no-display');
 const STAMP_FILE = path.join(WORK_DIR, 'stamp');
@@ -34,6 +37,14 @@ const IDF_DIR = path.join(WORK_DIR, 'idf');
 
 const DISPLAY = { width: 240, height: 320, colorDepth: 16 };
 const SKIP_MESSAGE = 'no LVGL 9.6 source: run `npm run test:fixture:fetch` or set LVGLUI_TEST_LVGL';
+const REQUIRED_MAJOR = 9;
+const REQUIRED_MINOR = 6;
+const VERSION_HEADERS = [
+  path.join('lv_version.h'),
+  path.join('src', 'lv_version.h'),
+  path.join('include', 'lvgl', 'lv_version.h'),
+];
+const VERSION_DEFINE = /^\s*#define\s+LVGL_VERSION_(MAJOR|MINOR|PATCH)\s+(\d+)\b/gm;
 
 function isDirectory(target) {
   try {
@@ -55,6 +66,54 @@ function hasLvglMarkers(dir) {
   return isDirectory(path.join(dir, 'src')) && isFile(path.join(dir, 'lv_conf_template.h'));
 }
 
+// Same order as core/lvgl.mjs: the first header with all three defines wins.
+// The deprecated root lv_version.h shim carries no defines and is skipped.
+function readVersion(dir) {
+  for (const rel of VERSION_HEADERS) {
+    const header = path.join(dir, rel);
+    if (!isFile(header)) continue;
+    let text;
+    try {
+      text = fs.readFileSync(header, 'utf8');
+    } catch {
+      continue;
+    }
+    const found = {};
+    VERSION_DEFINE.lastIndex = 0;
+    for (const match of text.matchAll(VERSION_DEFINE)) {
+      found[match[1]] = Number.parseInt(match[2], 10);
+    }
+    if (Number.isInteger(found.MAJOR) && Number.isInteger(found.MINOR) && Number.isInteger(found.PATCH)) {
+      return { major: found.MAJOR, minor: found.MINOR, patch: found.PATCH };
+    }
+  }
+  return null;
+}
+
+function formatVersion(version) {
+  return `${version.major}.${version.minor}.${version.patch}`;
+}
+
+// Null when the tree is usable, otherwise an actionable skip message. A tree
+// with only src/ and lv_conf_template.h is not enough: a stale 9.2/9.5 cache
+// must not silently satisfy "LVGL 9.6".
+function versionProblem(dir) {
+  if (!hasLvglMarkers(dir)) {
+    return `no LVGL source at ${dir}: run npm run test:fixture:fetch or set LVGLUI_TEST_LVGL`;
+  }
+  const version = readVersion(dir);
+  if (version === null) {
+    return `LVGL at ${dir} has no header with LVGL_VERSION_MAJOR/MINOR/PATCH; need ${REQUIRED_MAJOR}.${REQUIRED_MINOR}: run npm run test:fixture:fetch`;
+  }
+  if (version.major !== REQUIRED_MAJOR) {
+    return `LVGL ${formatVersion(version)} at ${dir} is not ${REQUIRED_MAJOR}.x; need ${REQUIRED_MAJOR}.${REQUIRED_MINOR}: run npm run test:fixture:fetch`;
+  }
+  if (version.minor < REQUIRED_MINOR) {
+    return `LVGL ${formatVersion(version)} at ${dir} is too old; need ${REQUIRED_MAJOR}.${REQUIRED_MINOR}: run npm run test:fixture:fetch`;
+  }
+  return null;
+}
+
 /**
  * Locate a usable LVGL 9.6 source tree.
  * @returns {{dir: string} | {skip: string}}
@@ -62,10 +121,16 @@ function hasLvglMarkers(dir) {
 export function resolveLvgl() {
   const fromEnv = process.env.LVGLUI_TEST_LVGL;
   if (typeof fromEnv === 'string' && fromEnv.trim() !== '') {
+    // An explicit path is authoritative: report its problem instead of
+    // silently falling back to the cache.
     const dir = path.resolve(fromEnv);
-    if (hasLvglMarkers(dir)) return { dir };
+    const problem = versionProblem(dir);
+    return problem === null ? { dir } : { skip: problem };
   }
-  if (hasLvglMarkers(LVGL_CACHE)) return { dir: LVGL_CACHE };
+  if (isDirectory(LVGL_CACHE)) {
+    const problem = versionProblem(LVGL_CACHE);
+    return problem === null ? { dir: LVGL_CACHE } : { skip: problem };
+  }
   return { skip: SKIP_MESSAGE };
 }
 

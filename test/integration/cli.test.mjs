@@ -50,6 +50,8 @@ test('build once, then render --no-build --json', {
   assert.equal(result.buildMs, 0, '--no-build rebuilt instead of reusing shot.exe');
   assert.match(result.meta.png.sha256, /^[0-9a-f]{64}$/);
   assert.ok(fs.existsSync(result.pngPath), `missing ${result.pngPath}`);
+  assert.equal(typeof result.metaPath, 'string');
+  assert.ok(fs.existsSync(result.metaPath), `missing ${result.metaPath}`);
 });
 
 test('doctor without display exits 1 and keeps stdout pure JSON', { skip: SKIP }, () => {

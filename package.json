@@ -23,7 +23,8 @@
   "scripts": {
     "test": "node --test \"test/unit/*.test.mjs\"",
     "test:integration": "node --test --test-concurrency=1 \"test/integration/*.test.mjs\"",
-    "test:fixture:fetch": "node test/fixtures/fetch-lvgl.mjs"
+    "test:fixture:fetch": "node test/fixtures/fetch-lvgl.mjs",
+    "test:fixture:clean": "node test/fixtures/clean.mjs"
   },
   "engines": {
     "node": ">=22"
