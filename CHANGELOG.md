@@ -5,7 +5,7 @@ All notable changes to lvglui are documented here.
 ## Unreleased
 - `doctor` 新增 `writable` / `appendOnly` / `readonly` 三组路径清单：可改 `<uiDir>/**`；`ui_port.h` 只追加声明、`ui_port_stub.c` 只改 host 桩；`ui_port_impl.c`、`sdkconfig*`、`main/**`、工程级 `CMakeLists.txt`、`managed_components/**` 只读。这是 skill 约定的机器可读版本，不改变任何检查结果。
 - `memory.lvgl` 增加一句话 `summary`（例如 `LVGL heap 59.5 KB: 31% used (18.1 KB), peak 18.8 KB, 41.4 KB free`），CLI 直接打印；`--all-pages` 的 `perPage` 每项也带。`total/free/maxUsed/usedPct/fragPct` 等结构化字段不变。
-- 集成测试改用仓库内 `test/fixtures/basic` 与共享 helper，LVGL 由 `npm run test:fixture:fetch`（CI 缓存）或 `LVGLUI_TEST_LVGL` 提供；不再依赖本机 `D:/esps3_test/my_lcd`，公共 CI 首次真正执行"编译→截图→控件树"，并以"两次渲染 sha 一致"代替机器相关的固定基线。
+- 集成测试改用仓库内 `test/fixtures/basic` 与共享 helper，LVGL 由 `npm run test:fixture:fetch`（CI 缓存）或 `LVGLUI_TEST_LVGL` 提供；不再依赖本机某一 ESP-IDF 工程（原回归基线），公共 CI 首次真正执行"编译→截图→控件树"，并以"两次渲染 sha 一致"代替机器相关的固定基线。
 
 ## [1.0.0-rc.2] - 2026-11-21
 
