@@ -64,6 +64,8 @@ test('doctor without display exits 1 and keeps stdout pure JSON', { skip: SKIP }
     result = JSON.parse(doctor.stdout);
   }, `stdout is not pure JSON:\n${doctor.stdout}`);
   assert.equal(result.ok, false);
+  assert.ok(Array.isArray(result.problems) && result.problems.length > 0);
+  assert.match(doctor.stderr, /--width/);
 });
 
 test('usage errors exit 2 without touching a project', () => {
