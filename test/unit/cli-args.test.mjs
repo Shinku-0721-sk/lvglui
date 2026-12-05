@@ -22,7 +22,7 @@ test('defaults to render in the current project', () => {
 test('global flags map to camelCase and numeric values', () => {
   const parsed = parseArgs([
     'render',
-    '--project', 'D:/esps3_test/my_lcd',
+    '--project', 'D:/proj/lvglui_app',
     '--width', '240',
     '--height', '320',
     '--frames', '30',
@@ -32,7 +32,7 @@ test('global flags map to camelCase and numeric values', () => {
   ]);
   assert.equal(parsed.command, 'render');
   assert.deepEqual(parsed.flags, {
-    project: 'D:/esps3_test/my_lcd',
+    project: 'D:/proj/lvglui_app',
     width: 240,
     height: 320,
     frames: 30,
@@ -100,7 +100,7 @@ test('--scroll and --max-heap-pct are render-only flags', () => {
 });
 
 test('validationProblem gates --stop to preview', () => {
-  const base = { project: 'D:/esps3_test/my_lcd' };
+  const base = { project: 'D:/proj/lvglui_app' };
   assert.equal(validationProblem('preview', { ...base, stop: true }, []), null);
   assert.match(validationProblem('render', { ...base, stop: true }, []), /只用于 preview/);
 });
