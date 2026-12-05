@@ -1,7 +1,7 @@
 // Shared fixture helper for the integration tests. Pure ESM (no test framework
-// imports): it prepares one committed fixture project under the OS temp
-// directory, the LVGL source tree and a fake ESP-IDF install, then hands the
-// paths to the tests.
+// imports): it materializes the committed fixture project and a fake ESP-IDF
+// install under the OS temp directory, locates the LVGL source tree under
+// test/.tmp, and hands the paths to the tests.
 //
 // The working copy is reused between test files on purpose: the second file
 // gets a warm build (an OS temp cleanup discards it). Only a change to
@@ -18,7 +18,6 @@ export const repoRoot = path.resolve(import.meta.dirname, '../../..');
 const FIXTURE_SOURCE = path.join(repoRoot, 'test', 'fixtures', 'basic');
 const TMP_DIR = path.join(repoRoot, 'test', '.tmp');
 const LVGL_CACHE = path.join(TMP_DIR, 'lvgl');
-const IDF_DIR = path.join(TMP_DIR, 'idf');
 const CLI = path.join(repoRoot, 'cli', 'lvglui.mjs');
 
 // core/discover.mjs never treats a directory inside the tool checkout as a
@@ -31,6 +30,7 @@ const WORK_DIR = path.join(
 const PROJECT_DIR = path.join(WORK_DIR, 'project');
 const NO_DISPLAY_DIR = path.join(WORK_DIR, 'no-display');
 const STAMP_FILE = path.join(WORK_DIR, 'stamp');
+const IDF_DIR = path.join(WORK_DIR, 'idf');
 
 const DISPLAY = { width: 240, height: 320, colorDepth: 16 };
 const SKIP_MESSAGE = 'no LVGL 9.6 source: run `npm run test:fixture:fetch` or set LVGLUI_TEST_LVGL';
@@ -119,6 +119,19 @@ function writeConfig(projectDir, { withDisplay, lvglDir }) {
   fs.writeFileSync(path.join(projectDir, 'lvglui.json'), `${JSON.stringify(config, null, 2)}\n`);
 }
 
+// A machine that ran an earlier revision can still have the rejected junction
+// at this path (now dangling), so clear it before creating a real directory.
+function ensureWorkDir() {
+  try {
+    const stat = fs.lstatSync(WORK_DIR);
+    if (stat.isSymbolicLink()) fs.unlinkSync(WORK_DIR);
+    else if (!stat.isDirectory()) fs.rmSync(WORK_DIR, { recursive: true, force: true });
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  fs.mkdirSync(WORK_DIR, { recursive: true });
+}
+
 /**
  * Prepare the shared working copy of the fixture project.
  * @returns {{skip: string} | {projectDir: string, buildDir: string,
@@ -128,7 +141,7 @@ export function ensureFixture() {
   const lvgl = resolveLvgl();
   if (lvgl.skip) return { skip: lvgl.skip };
 
-  fs.mkdirSync(WORK_DIR, { recursive: true });
+  ensureWorkDir();
   ensureIdf();
 
   const stamp = fixtureFingerprint();
