@@ -24,8 +24,15 @@ jobs:
 
       - run: npm test
 
-      # The my_lcd baseline tests skip when the local project is absent;
-      # the synthetic acceptance test still runs in CI.
+      # The integration tests render the committed fixture project against
+      # LVGL 9.6; the cache keeps the source download off the common path.
+      - uses: actions/cache@v4
+        with:
+          path: test/.tmp/lvgl
+          key: lvgl-9.6.0
+
+      - run: npm run test:fixture:fetch
+
       - run: npm run test:integration
 
       - run: npm pack --dry-run

@@ -22,7 +22,8 @@
   },
   "scripts": {
     "test": "node --test \"test/unit/*.test.mjs\"",
-    "test:integration": "node --test --test-concurrency=1 \"test/integration/*.test.mjs\""
+    "test:integration": "node --test --test-concurrency=1 \"test/integration/*.test.mjs\"",
+    "test:fixture:fetch": "node test/fixtures/fetch-lvgl.mjs"
   },
   "engines": {
     "node": ">=22"
