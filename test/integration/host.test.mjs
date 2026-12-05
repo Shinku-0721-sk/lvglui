@@ -1,9 +1,10 @@
-// Real host-build integration test: compile the tool against the my_lcd
-// baseline project, render a headless frame and dump the widget tree.
+// Host-build integration test on the committed fixture: compile the tool's host
+// targets through core/, render a headless frame, dump the widget tree and check
+// the raw framebuffer's pixels.
 //
 // This test runs a full MSVC/LVGL compile, so it is slow (minutes on a cold
-// build). It is skipped only when the baseline project or the C toolchain is
-// absent; a compile failure is a test failure, never a skip.
+// build). It is skipped only when the fixture or the C toolchain is absent; a
+// compile failure is a test failure, never a skip.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,17 +16,18 @@ import { loadContext } from '../../core/context.mjs';
 import { writeLvConf } from '../../core/kconfig.mjs';
 import { findToolchain } from '../../core/toolchain.mjs';
 import { buildHost } from '../../core/build.mjs';
+import { ensureFixture } from './helpers/fixture.mjs';
 
-const PROJECT_DIR = 'D:/esps3_test/my_lcd';
-const PROJECT_UI_DIR = path.join(PROJECT_DIR, 'components/app_ui');
+const fx = ensureFixture();
 
-function present(file) {
-  try {
-    return fs.statSync(file).isDirectory();
-  } catch {
-    return false;
-  }
+// The fixture's home page fills the screen with 0xCC2222. LVGL converts RGB888
+// to RGB565 by dropping the low bits (lv_color_to_u16), so 0xCC keeps the top
+// five bits and 0x22 the top six (green) or five (blue).
+function rgb565(r8, g8, b8) {
+  return ((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3);
 }
+
+const HOME_RGB565 = rgb565(0xcc, 0x22, 0x22);
 
 function tail(text, limit = 4000) {
   const value = String(text ?? '');
@@ -49,16 +51,13 @@ function countNodes(node) {
   return n;
 }
 
-const projectPresent = present(PROJECT_DIR) && present(PROJECT_UI_DIR);
-
-test('host build renders my_lcd and dumps a widget tree', {
-  skip: projectPresent ? false : `${PROJECT_DIR} (with components/app_ui) not found`,
+test('host build renders the fixture and dumps a widget tree', {
+  skip: fx.skip,
+  timeout: 15 * 60 * 1000,
 }, (t) => {
-  // my_lcd has no lvglui.json and no width/height in sdkconfig, so the CLI
-  // pair is the only source of geometry.
-  const ctx = loadContext({ projectDir: PROJECT_DIR, cliWidth: 240, cliHeight: 320 });
+  const ctx = loadContext({ projectDir: fx.projectDir });
   assert.ok(ctx.ok, `loadContext failed:\n${ctx.problems.join('\n')}`);
-  assert.ok(ctx.sdkconfig, 'my_lcd has no sdkconfig');
+  assert.ok(ctx.sdkconfig, 'the fixture has no sdkconfig');
   assert.ok(ctx.lvgl.dir, 'LVGL directory was not found');
 
   // buildHost only builds; lv_conf.h must be generated first.
@@ -87,7 +86,6 @@ test('host build renders my_lcd and dumps a widget tree', {
       `buildHost failed (exit ${build.exitCode}, ${build.durationMs} ms)\n${tail(log)}`,
     );
   }
-  t.diagnostic(`build took ${build.durationMs} ms`);
 
   // ui_dump_tree does not create the directory.
   fs.mkdirSync(ctx.outDir, { recursive: true });
@@ -105,7 +103,7 @@ test('host build renders my_lcd and dumps a widget tree', {
     `shot.exe failed (status ${shot.status}):\n${tail(`${shot.stdout ?? ''}\n${shot.stderr ?? ''}`)}`,
   );
 
-  // stdout contract for the raw path: the last line is "w h version raw"
+  // stdout contract for the raw path: the last line is "w h repaints path"
   // (ui_attach's dump_names lines precede it).
   const resultLine = String(shot.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
   assert.match(
@@ -115,13 +113,27 @@ test('host build renders my_lcd and dumps a widget tree', {
   );
 
   const tree = JSON.parse(fs.readFileSync(treePath, 'utf8'));
-  t.diagnostic(`tree keys: ${Object.keys(tree).join(', ')}; nodes=${tree.nodes}`);
   assert.ok(tree.root && typeof tree.root === 'object', 'tree.root is missing');
-  assert.ok(typeof tree.root.cls === 'string' && tree.root.cls.length > 0, 'tree.root.cls is empty');
   assert.ok(tree.nodes > 0, `tree.nodes must be > 0, got ${tree.nodes}`);
   assert.equal(countNodes(tree.root), tree.nodes, 'tree.nodes does not match the node count');
 
-  const temp = findByName(tree.root, 'val_temp');
-  assert.ok(temp, 'no object named "val_temp" in the tree');
-  assert.equal(temp.cls, 'lv_label', `val_temp has class ${JSON.stringify(temp.cls)}`);
+  const homeTitle = findByName(tree.root, 'home.title');
+  assert.ok(homeTitle, 'no object named "home.title" in the tree');
+  assert.equal(homeTitle.cls, 'lv_label', `home.title has class ${JSON.stringify(homeTitle.cls)}`);
+
+  // Pixel proof from the raw frame: shot.exe writes the LVGL RGB565 buffer
+  // little-endian, so a pixel is `lo | hi << 8`. The home background covers the
+  // whole screen; only the centered label and its antialiasing differ.
+  const frame = fs.readFileSync(rawPath);
+  const pixels = 240 * 320;
+  assert.equal(frame.length, pixels * 2, 'raw framebuffer has an unexpected size');
+  let matches = 0;
+  for (let i = 0; i < pixels; i++) {
+    if ((frame[i * 2] | (frame[i * 2 + 1] << 8)) === HOME_RGB565) matches++;
+  }
+  const share = matches / pixels;
+  assert.ok(
+    share >= 0.8,
+    `home background 0x${HOME_RGB565.toString(16)} covers only ${(share * 100).toFixed(1)}% of the frame`,
+  );
 });

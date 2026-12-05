@@ -366,8 +366,8 @@ skill 的约束是文字约定：只改 `uiDir`（含同级的 `ui_port` 组件�
 
 ```bash
 npm test                 # 单测
-npm run test:integration # 集成（my_lcd 不存在时跳过）
-node cli/lvglui.mjs doctor --project D:/esps3_test/my_lcd
+npm run test:fixture:fetch   # 首次：下载 LVGL 9.6 到 test/.tmp/lvgl（CI 会缓存这一步）
+npm run test:integration # 集成（缺少 LVGL 时跳过，并提示怎么准备）
 ```
 
-回归基线：`D:/esps3_test/my_lcd`、240×320、`sensor_ui_create`、12 帧、PNG sha256 `8f3a7ad7e177e94953547ae30e47149d5139de638d87a56449a2f9ea03ddd287`。
+集成测试跑仓库内的 `test/fixtures/basic`（240×320、两页、纯 ASCII），断言"同一输入两次渲染的 sha 相同"，不再绑定某台机器上的工程；需要真实 LVGL 9.6，可用 `npm run test:fixture:fetch` 或 `LVGLUI_TEST_LVGL` 指向已有的 LVGL 源码。
