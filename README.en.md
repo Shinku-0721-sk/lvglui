@@ -500,9 +500,16 @@ configs generated with `lvglui` are unaffected.
 npm test                 # unit tests
 npm run test:fixture:fetch   # first run: download LVGL 9.6 into test/.tmp/lvgl (CI caches it)
 npm run test:integration # integration (skipped when LVGL is missing, with a hint how to prepare it)
+npm run test:fixture:clean   # remove the OS-temp working copy and the fetched LVGL source
 ```
 
 Integration tests run the committed `test/fixtures/basic` (240×320, two pages, pure ASCII)
 and assert that two renders of the same input have the same sha256, so they are no longer
 tied to one machine's project. They need a real LVGL 9.6 source: use
 `npm run test:fixture:fetch`, or point `LVGLUI_TEST_LVGL` at an existing LVGL checkout.
+
+The shared working copy (including the warm build) lives under the OS temp directory,
+named after the checkout path, and is safe to delete; `npm run test:fixture:clean` also
+removes `test/.tmp/lvgl` and `test/.tmp/download`. Test files are serial within one run
+(`--test-concurrency=1`), but two integration runs for the same checkout must not run
+concurrently.

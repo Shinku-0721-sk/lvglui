@@ -368,6 +368,9 @@ skill 的约束是文字约定：只改 `uiDir`（含同级的 `ui_port` 组件�
 npm test                 # 单测
 npm run test:fixture:fetch   # 首次：下载 LVGL 9.6 到 test/.tmp/lvgl（CI 会缓存这一步）
 npm run test:integration # 集成（缺少 LVGL 时跳过，并提示怎么准备）
+npm run test:fixture:clean   # 清理：OS 临时工作副本 + test/.tmp/lvgl 与 download
 ```
 
 集成测试跑仓库内的 `test/fixtures/basic`（240×320、两页、纯 ASCII），断言"同一输入两次渲染的 sha 相同"，不再绑定某台机器上的工程；需要真实 LVGL 9.6，可用 `npm run test:fixture:fetch` 或 `LVGLUI_TEST_LVGL` 指向已有的 LVGL 源码。
+
+集成测试的共享工作副本（含热构建）位于 OS 临时目录、按 checkout 路径命名，随时可删；`npm run test:fixture:clean` 会连同 `test/.tmp/lvgl` 和 `test/.tmp/download` 一起清掉。同一次运行内已强制串行（`--test-concurrency=1`），但同一个 checkout 的两个集成测试不能并发跑。
