@@ -498,9 +498,11 @@ configs generated with `lvglui` are unaffected.
 
 ```bash
 npm test                 # unit tests
-npm run test:integration # integration (skipped when my_lcd is absent)
-node cli/lvglui.mjs doctor --project D:/esps3_test/my_lcd
+npm run test:fixture:fetch   # first run: download LVGL 9.6 into test/.tmp/lvgl (CI caches it)
+npm run test:integration # integration (skipped when LVGL is missing, with a hint how to prepare it)
 ```
 
-Regression baseline: `D:/esps3_test/my_lcd`, 240×320, `sensor_ui_create`, 12 frames, PNG
-sha256 `8f3a7ad7e177e94953547ae30e47149d5139de638d87a56449a2f9ea03ddd287`.
+Integration tests run the committed `test/fixtures/basic` (240×320, two pages, pure ASCII)
+and assert that two renders of the same input have the same sha256, so they are no longer
+tied to one machine's project. They need a real LVGL 9.6 source: use
+`npm run test:fixture:fetch`, or point `LVGLUI_TEST_LVGL` at an existing LVGL checkout.

@@ -1,20 +1,21 @@
 // End-to-end MCP test: spawn the stdio server, negotiate a protocol, list the
-// tools, and (when the real project is present) read a warm render as an image.
+// tools, and (when the fixture's LVGL source is available) detect the fixture
+// project and read a warm render as an image.
 //
 // Every stdout line must be one JSON-RPC response; the server must not print
 // logs there. Diagnostics belong in tool content or in build.log.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 
-const PROJECT_DIR = 'D:/esps3_test/my_lcd';
+import { ensureFixture, runCli } from './helpers/fixture.mjs';
+
+const fx = ensureFixture();
 const SERVER = path.resolve(import.meta.dirname, '../../cli/lvglui-mcp.mjs');
 const ROOT = path.resolve(import.meta.dirname, '../..');
-const SKIP = fs.existsSync(PROJECT_DIR) ? false : `${PROJECT_DIR} not found`;
 
 function startServer() {
   const child = spawn(process.execPath, [SERVER], {
@@ -141,34 +142,52 @@ test('MCP falls back to the latest version and stays silent for notifications', 
   }
 });
 
-test('MCP detect_project finds the real project UI and entry', { skip: SKIP }, async () => {
+test('MCP detect_project finds the fixture UI and entry', { skip: fx.skip }, async () => {
   const srv = startServer();
   try {
     await srv.request('initialize', { protocolVersion: '2025-03-26', capabilities: {} });
     const res = await srv.request('tools/call', {
       name: 'detect_project',
-      arguments: { project: PROJECT_DIR },
+      arguments: { project: fx.projectDir },
     });
     assert.equal(res.error, undefined);
     assert.equal(res.result.isError, false);
     const text = res.result.content.find((part) => part.type === 'text');
     assert.ok(text, 'missing text content');
     const body = JSON.parse(text.text);
-    assert.equal(body.root, 'D:\\esps3_test\\my_lcd');
-    assert.equal(body.entry, 'sensor_ui_create');
-    assert.equal(body.uiDir, 'D:\\esps3_test\\my_lcd\\components\\app_ui');
+    assert.equal(body.root, fx.projectDir);
+    assert.equal(body.entry, 'ui_start');
+    assert.equal(body.display.width, 240);
+    assert.equal(body.display.height, 320);
+    assert.equal(
+      body.uiDir.replace(/\\/g, '/').endsWith('components/app_ui'),
+      true,
+      `uiDir: ${body.uiDir}`,
+    );
   } finally {
     await srv.close();
   }
 });
 
-test('MCP render_ui returns an image plus tree metadata', { skip: SKIP, timeout: 5 * 60 * 1000 }, async () => {
+test('MCP render_ui returns an image plus tree metadata', {
+  skip: fx.skip,
+  timeout: 5 * 60 * 1000,
+}, async () => {
+  // Warm the fixture build first so the 5 minute test budget covers the MCP
+  // round-trip, not a cold compile.
+  const warm = runCli(['build', '--project', fx.projectDir, '--width', '240', '--height', '320']);
+  assert.equal(
+    warm.status,
+    0,
+    `warm build failed (exit ${warm.status})\nstdout: ${warm.stdout}\nstderr: ${warm.stderr}`,
+  );
+
   const srv = startServer();
   try {
     await srv.request('initialize', { protocolVersion: '2025-03-26', capabilities: {} });
     const res = await srv.request('tools/call', {
       name: 'render_ui',
-      arguments: { project: PROJECT_DIR, width: 240, height: 320, frames: 12, rebuild: false },
+      arguments: { project: fx.projectDir, width: 240, height: 320, frames: 12, rebuild: false },
     });
     assert.equal(res.error, undefined, JSON.stringify(res));
     if (res.result.isError) {
@@ -183,8 +202,8 @@ test('MCP render_ui returns an image plus tree metadata', { skip: SKIP, timeout:
     assert.equal(body.ok, true);
     assert.equal(body.width, 240);
     assert.equal(body.height, 320);
-    assert.ok(body.names.includes('val_temp'));
-    assert.equal(body.tree.nodes, 18);
+    assert.ok(body.names.includes('home.title'));
+    assert.equal(body.tree.nodes, 2);
   } finally {
     await srv.close();
   }
