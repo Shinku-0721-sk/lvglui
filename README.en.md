@@ -436,8 +436,13 @@ no automatic audit.
 
 ## Limitations
 
-- **Static** rendering + widget tree only; click/swipe/animation simulation is out of scope for
-  1.x and is planned for 2.0
+- **Static** rendering + widget tree. The only interaction is `render --tap`, which replays
+  absolute-coordinate taps headlessly (see "Headless tap sequences"). Swipe/drag/long-press,
+  widget-level addressing and `ui_port` state injection are out of scope for 1.x and planned
+  for 2.0; the live `preview` window still ignores mouse clicks. Tap support is compiled into
+  `shot.exe`: with a binary that predates it, the host itself ignores the flags and exits
+  normally, but `render`/CLI/MCP find no per-step artifacts and fail with `stage: taps` and a
+  rebuild hint — they never report success
 - **16-bit** color depth only
 - Windows + ESP-IDF 6.x + LVGL 9.x
 - does not pull LVGL components, configure the component manager or build a display/touch BSP
@@ -462,7 +467,24 @@ so static frames can match the firmware. Byte-for-byte parity requires all of th
   firmware must call the same `lvglui_apply_font()` (the template's `ui_theme.c` already hooks it)
 - **Static instant**: the default 12 frames × 33ms sample the "stable frame after startup".
   Intermediate states after animations or timer callbacks depend on real firmware milliseconds
-  and are outside the pixel-parity guarantee
+  and are outside the pixel-parity guarantee. The same applies to each `--tap` step: its
+  `captureMs` is virtual time, so a callback or animation that has not finished at that virtual
+  instant is simply not in the frame yet
+- **Tap binary**: `shot.exe` only replays taps when it was built from tap-capable host sources.
+  Reusing an older binary with `--no-build` may make the host ignore `--tap` and exit 0 anyway,
+  but `render` checks the fresh scratch directory for one artifact per step and fails with
+  `stage: taps` (plus a rebuild hint under `--no-build`) on the first missing one; with MCP use
+  `rebuild:true`. `render --tap` prepares its artifacts in a private `.stage-*` directory inside
+  the output directory and publishes them in one step, with `meta.json` as the genuinely last
+  rename (after superseded step files are dealt with), so when this call fails (`stage: taps`,
+  `encode`, `tree`, `publish` and friends) the previous successful `shot.png`, `tree.json`,
+  `meta.json` and `taps/step-N.*` stay byte-for-byte intact instead of looking like leftovers of
+  this run. Nothing is followed through a link: `taps/` must be a plain directory, and a
+  directory, symlink/junction or other non-file at a managed path is refused before it is read or
+  replaced. A failed publish rolls the already-published files back; anything it could not restore
+  is reported together with the backup location, and that backup directory is kept rather than
+  cleaned up. This covers one call finishing or failing recoverably - it is not a transaction
+  guarantee against a crashed process, power loss, or a concurrent second writer
 - **Display parameters**: the host fixes RGB565 and renders at the `--width/--height` or
   sdkconfig resolution; rotation, byte swapping, panel gamma and backlight are hardware
   behaviour and outside the rendering guarantee
