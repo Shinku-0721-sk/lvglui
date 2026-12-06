@@ -22,6 +22,7 @@ import { fontStatus, previewOverrides } from './font.mjs';
 import { detectPages, pageFileStems } from './pages.mjs';
 import { composeSheet } from './sheet.mjs';
 import { FRAME_MS, normalizeTaps } from './taps.mjs';
+import { checkManagedDirs, publishBundle } from './publish.mjs';
 
 const DEFAULT_FRAMES = 12;
 const SHOT_TIMEOUT_MS = 120_000;
@@ -363,7 +364,17 @@ export function renderProject(ctx, options = {}) {
     error: null,
   };
 
+  // Set while a taps render holds a private stage directory; every early return
+  // goes through fail(), so cleanup cannot be forgotten on a failure path.
+  let stageCleanup = null;
   const fail = (stage, message, diagnostics = result.diagnostics, extra = null) => {
+    if (stageCleanup) {
+      try {
+        stageCleanup();
+      } catch {
+        // Best effort: a leftover private stage directory is not a bundle file.
+      }
+    }
     result.ok = false;
     result.diagnostics = diagnostics;
     result.error = { stage, message, ...(extra ?? {}) };
@@ -531,12 +542,17 @@ export function renderProject(ctx, options = {}) {
   }
 
   // A stale tree would let `--tree` silently failing pass on old state, so the
-  // tree (and the raw framebuffer) must be produced fresh by this run.
-  try {
-    fs.rmSync(treePath, { force: true });
-    fs.rmSync(rawPath, { force: true });
-  } catch (e) {
-    return fail('shot', `cannot clear stale render artifacts: ${e.message}`);
+  // tree (and the raw framebuffer) must be produced fresh by this run. A taps
+  // render is excluded: its artifacts are staged privately and published
+  // together, so clearing the previous successful bundle here would destroy it
+  // before this run has produced anything.
+  if (taps.length === 0) {
+    try {
+      fs.rmSync(treePath, { force: true });
+      fs.rmSync(rawPath, { force: true });
+    } catch (e) {
+      return fail('shot', `cannot clear stale render artifacts: ${e.message}`);
+    }
   }
 
   // ---- optional multi-page rendering -----------------------------------
@@ -803,7 +819,32 @@ export function renderProject(ctx, options = {}) {
     return result;
   }
 
-  const shotArgs = ['--raw', rawPath, '--frames', String(frameCount), '--tree', treePath];
+  // A taps render prepares every managed file inside a private stage
+  // directory and publishes them in one step, so a failure leaves the previous
+  // successful bundle exactly as it was. Static renders keep writing straight
+  // to outDir: their behaviour, files and meta shape are unchanged.
+  let stageRoot = null;
+  if (taps.length > 0) {
+    try {
+      // mkdtemp keeps the stage on the same volume as outDir (rename needs
+      // that) and never collides with a concurrent or earlier run.
+      stageRoot = fs.mkdtempSync(path.join(outDir, '.stage-'));
+    } catch (e) {
+      return fail('publish', `cannot create the staging directory in ${outDir}: ${e.message}`);
+    }
+  }
+  // Raw framebuffer and host tree of this run; never a previously published file.
+  const workRawPath = stageRoot === null ? rawPath : path.join(stageRoot, 'fb.bin');
+  const workTreePath = stageRoot === null ? treePath : path.join(stageRoot, 'tree.json');
+  const stagedOutDir = stageRoot === null ? outDir : stageRoot;
+  // The PNG this run encodes; for taps it lives in the private stage.
+  const stagedPngPath = stageRoot === null ? pngPath : path.join(stageRoot, 'shot.png');
+  if (stageRoot !== null) {
+    // Registered first so every failure path from here on cleans the stage up.
+    stageCleanup = () => fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
+
+  const shotArgs = ['--raw', workRawPath, '--frames', String(frameCount), '--tree', workTreePath];
   if (pageIndex !== null) shotArgs.push('--page', String(pageIndex));
   if (scrollSpec !== null) shotArgs.push('--scroll', scrollSpec);
   let scratch = null;
@@ -829,13 +870,13 @@ export function renderProject(ctx, options = {}) {
         mergeWarnings(result.diagnostics, warnings));
     }
     geometry = lastResultLine(shot.stdout);
-    if (!geometry || !fs.existsSync(rawPath)) {
+    if (!geometry || !fs.existsSync(workRawPath)) {
       return fail('shot', `shot.exe did not report a framebuffer:\n${tail(shotOutput)}`,
         mergeWarnings(result.diagnostics, warnings));
     }
     if (scratch) {
       const started = Date.now();
-      interaction = captureSteps(scratch, outDir, taps, geometry, frameCount);
+      interaction = captureSteps(scratch, stagedOutDir, taps, geometry, frameCount);
       result.encodeMs += Date.now() - started;
     }
   } catch (e) {
@@ -860,7 +901,7 @@ export function renderProject(ctx, options = {}) {
   let png;
   const encodeStarted = Date.now();
   try {
-    const fb = fs.readFileSync(rawPath);
+    const fb = fs.readFileSync(workRawPath);
     png = encodeRgb565Png(fb, width, height);
   } catch (e) {
     return fail(
@@ -872,22 +913,22 @@ export function renderProject(ctx, options = {}) {
   try {
     // Write through a temporary file so a failed encode never truncates an
     // existing PNG.
-    writePng(pngPath, png);
+    writePng(stagedPngPath, png);
   } catch (e) {
     return fail(
       'encode',
-      `cannot write PNG ${pngPath}: ${e.message}`,
+      `cannot write PNG ${stagedPngPath}: ${e.message}`,
       mergeWarnings(result.diagnostics, warnings),
     );
   }
   result.encodeMs += Date.now() - encodeStarted;
   result.png = png;
 
-  const rawTree = readTree(treePath);
+  const rawTree = readTree(workTreePath);
   if (!rawTree) {
     return fail(
       'tree',
-      `widget tree missing or unreadable: ${treePath}`,
+      `widget tree missing or unreadable: ${workTreePath}`,
       mergeWarnings(result.diagnostics, warnings),
     );
   }
@@ -904,7 +945,7 @@ export function renderProject(ctx, options = {}) {
 
   let sha256;
   try {
-    sha256 = sha256File(pngPath);
+    sha256 = sha256File(stagedPngPath);
   } catch (e) {
     return fail('meta', `cannot hash PNG: ${e.message}`, diagnostics);
   }
@@ -921,10 +962,10 @@ export function renderProject(ctx, options = {}) {
     const namedPng = `shot-${stem}.png`;
     const namedTree = `tree-${stem}.json`;
     try {
-      const tmp = path.join(outDir, `${namedPng}.${process.pid}.tmp`);
+      const tmp = path.join(stagedOutDir, `${namedPng}.${process.pid}.tmp`);
       fs.writeFileSync(tmp, png);
-      fs.renameSync(tmp, path.join(outDir, namedPng));
-      fs.copyFileSync(treePath, path.join(outDir, namedTree));
+      fs.renameSync(tmp, path.join(stagedOutDir, namedPng));
+      fs.copyFileSync(workTreePath, path.join(stagedOutDir, namedTree));
     } catch (e) {
       return fail('pages', `cannot write the page-named artifacts: ${e.message}`, diagnostics);
     }
@@ -975,16 +1016,105 @@ export function renderProject(ctx, options = {}) {
   };
   if (builtBecauseMissing) meta.builtBecauseMissing = true;
 
-  try {
-    writeIfChanged(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
-  } catch (e) {
-    return fail('meta', `cannot write meta ${metaPath}: ${e.message}`, diagnostics);
+  if (stageRoot === null) {
+    try {
+      writeIfChanged(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+    } catch (e) {
+      return fail('meta', `cannot write meta ${metaPath}: ${e.message}`, diagnostics);
+    }
+  } else {
+    // meta.json is staged too and published last, so a bundle is never visible
+    // with a meta that describes artifacts which are not there yet.
+    const stagedMetaPath = path.join(stageRoot, 'meta.json');
+    try {
+      fs.writeFileSync(stagedMetaPath, `${JSON.stringify(meta, null, 2)}\n`);
+    } catch (e) {
+      return fail('publish', `cannot prepare meta.json: ${e.message}`, diagnostics);
+    }
+
+    const entries = [
+      { from: stagedPngPath, to: pngPath },
+      { from: workTreePath, to: treePath },
+    ];
+    if (artifact) {
+      entries.push({ from: path.join(stageRoot, artifact.png), to: path.join(outDir, artifact.png) });
+      entries.push({ from: path.join(stageRoot, artifact.tree), to: path.join(outDir, artifact.tree) });
+    }
+    for (const step of interaction.steps) {
+      entries.push({ from: path.join(stageRoot, step.png), to: path.join(outDir, step.png) });
+      entries.push({ from: path.join(stageRoot, step.tree), to: path.join(outDir, step.tree) });
+    }
+
+    const stepDir = path.join(outDir, 'taps');
+    // Check the managed directory BEFORE reading it: if taps/ is a symlink or
+    // junction, readdir would list another tree and a later rename would write
+    // outside the output directory.
+    const dirsOk = checkManagedDirs([outDir, stepDir]);
+    if (!dirsOk.ok) {
+      return fail('publish', `cannot publish the tap artifacts: ${dirsOk.error}`, diagnostics);
+    }
+
+    // Step files left over from a longer earlier sequence are superseded by
+    // this run; only existing step-N files are removed, never other content.
+    const removals = [];
+    const currentCount = interaction.steps.length;
+    let stale = [];
+    try {
+      stale = fs.readdirSync(stepDir).filter((name) => {
+        const match = /^step-(\d+)\.(?:png|json)$/.exec(name);
+        return match !== null && Number(match[1]) > currentCount;
+      });
+    } catch (e) {
+      if (e.code !== 'ENOENT') {
+        return fail('publish', `cannot inspect ${stepDir}: ${e.message}`, diagnostics);
+      }
+      // No taps directory yet: nothing to supersede.
+    }
+    for (const name of stale) removals.push({ to: path.join(stepDir, name) });
+
+    const published = publishBundle(entries, removals, {
+      backupDir: path.join(stageRoot, 'backup'),
+      // meta.json is the file that declares the bundle complete, so it is the
+      // genuinely last rename - after the stale step files are dealt with.
+      final: { from: stagedMetaPath, to: metaPath },
+    });
+    if (!published.ok) {
+      if (published.unrestored.length > 0) {
+        // Backups are the only remaining copy of the previous bundle, so the
+        // stage directory must survive this failure. Disarm cleanup first: the
+        // failure path itself would otherwise delete them.
+        stageCleanup = null;
+        return fail(
+          'publish',
+          'cannot publish the tap artifacts: '
+            + `${published.error}. Partially restored (${published.restored.length}); `
+            + `NOT restored: ${published.unrestored.join('; ')}. `
+            + `Every untouched backup is kept in ${published.backupDir} - do not delete that directory.`,
+          diagnostics,
+        );
+      }
+      return fail(
+        'publish',
+        `cannot publish the tap artifacts: ${published.error}. The previous bundle was left as it was.`,
+        diagnostics,
+      );
+    }
   }
 
-  try {
-    fs.rmSync(rawPath, { force: true });
-  } catch {
-    // Best-effort cleanup; the raw file is disposable.
+  if (stageCleanup) {
+    try {
+      stageCleanup();
+    } catch {
+      // The private stage is disposable; a leftover copy is not a bundle file.
+    }
+    stageCleanup = null;
+  }
+  if (taps.length === 0) {
+    try {
+      fs.rmSync(rawPath, { force: true });
+    } catch {
+      // Best-effort cleanup; the raw file is disposable.
+    }
   }
 
   return {
