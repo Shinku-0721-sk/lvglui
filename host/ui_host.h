@@ -73,6 +73,10 @@ UI_EXPORT int         ui_scroll(const char *spec);
  * scrolls. */
 UI_EXPORT int         ui_wheel(int x, int y, int dx, int dy);
 
+/* Headless only (not exported by ui.dll): inject a pointer press/release in
+ * absolute screen pixels. Returns -1 on invalid coordinates or setup failure. */
+int ui_tap(int x, int y);
+
 /* ---- memory ------------------------------------------------------------
  * The preview and the firmware share LVGL's builtin heap (LV_MEM_SIZE from
  * the generated lv_conf.h), so these numbers describe the same pool the

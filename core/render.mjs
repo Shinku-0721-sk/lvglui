@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 import { buildHost } from './build.mjs';
 import { writeLvConf, applyOverrides } from './kconfig.mjs';
@@ -20,10 +21,45 @@ import { encodeRgb565Png } from './png.mjs';
 import { fontStatus, previewOverrides } from './font.mjs';
 import { detectPages, pageFileStems } from './pages.mjs';
 import { composeSheet } from './sheet.mjs';
+import { FRAME_MS, normalizeTaps } from './taps.mjs';
 
 const DEFAULT_FRAMES = 12;
 const SHOT_TIMEOUT_MS = 120_000;
 const RESULT_LINE = /^\d+\s+\d+\s+\d+\s+/;
+
+function writePng(file, png) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, png);
+  fs.renameSync(tmp, file);
+}
+
+function captureSteps(scratch, outDir, taps, geometry, initialFrames) {
+  const stepDir = path.join(outDir, 'taps');
+  fs.mkdirSync(stepDir, { recursive: true });
+  let atMs = initialFrames * FRAME_MS;
+  const steps = taps.map((tap, i) => {
+    const step = i + 1;
+    const png = `taps/step-${step}.png`;
+    const tree = `taps/step-${step}.json`;
+    const rawTree = path.join(scratch, `${step}.json`);
+    if (!readTree(rawTree)) throw new Error(`tap ${step}: widget tree missing or unreadable`);
+    const frame = encodeRgb565Png(fs.readFileSync(path.join(scratch, `${step}.bin`)), geometry.width, geometry.height);
+    writePng(path.join(outDir, png), frame);
+    fs.copyFileSync(rawTree, path.join(outDir, tree));
+    const captureMs = atMs + tap.waitMs;
+    const record = {
+      step, ...tap, atMs, captureMs, png, tree,
+      sha256: createHash('sha256').update(frame).digest('hex'),
+    };
+    atMs = captureMs;
+    return record;
+  });
+  for (const file of fs.readdirSync(stepDir)) {
+    const match = /^step-(\d+)\.(?:png|json)$/.exec(file);
+    if (match && Number(match[1]) > taps.length) fs.rmSync(path.join(stepDir, file));
+  }
+  return { initialFrames, frameMs: FRAME_MS, steps };
+}
 
 function emptyDiagnostics() {
   return {
@@ -293,7 +329,8 @@ export function firstBuildError(log, diagnostics) {
 
 /**
  * @param {object} ctx shared project context from `loadContext`
- * @param {{frames?: number, rebuild?: boolean, outDir?: string}} [options]
+ * @param {{frames?: number, rebuild?: boolean, outDir?: string,
+ *   taps?: {x: number, y: number, waitFrames?: number, waitMs?: number}[]}} [options]
  *   `rebuild:false` reuses an existing shot.exe; a missing shot.exe still builds
  * @returns {{ok: boolean, png: Buffer|null, pngPath: string|null,
  *   tree: object|null, treePath: string|null, meta: object|null,
@@ -335,6 +372,16 @@ export function renderProject(ctx, options = {}) {
 
   const invalid = requiredContext(ctx);
   if (invalid) return fail('ctx', invalid);
+
+  let taps;
+  try {
+    taps = normalizeTaps(opts.taps, ctx.display);
+  } catch (e) {
+    return fail('taps', e.message);
+  }
+  if (taps.length > 0 && opts.allPages === true) {
+    return fail('taps', 'taps cannot be combined with --all-pages; render one page at a time');
+  }
 
   const outDirOption = opts.outDir ?? ctx.outDir;
   if (typeof outDirOption !== 'string' || outDirOption === '') {
@@ -756,67 +803,54 @@ export function renderProject(ctx, options = {}) {
     return result;
   }
 
-  const shotStarted = Date.now();
   const shotArgs = ['--raw', rawPath, '--frames', String(frameCount), '--tree', treePath];
   if (pageIndex !== null) shotArgs.push('--page', String(pageIndex));
   if (scrollSpec !== null) shotArgs.push('--scroll', scrollSpec);
-  const shot = spawnSync(
-    shotPath,
-    shotArgs,
-    { encoding: 'utf8', timeout: SHOT_TIMEOUT_MS, windowsHide: true },
-  );
-  result.shotMs = Date.now() - shotStarted;
-
-  const shotOutput = `${shot.stdout ?? ''}\n${shot.stderr ?? ''}`;
-  if (shot.error || shot.status !== 0) {
-    const reason = shot.error ? shot.error.message : `exit ${shot.status}`;
-    // shot.exe exits 2 when --scroll could not resolve its target; that is a
-    // usage error, not a render failure, so keep the stage distinct.
-    if (shot.status === 2 && scrollSpec !== null && /scroll failed/i.test(shotOutput)) {
-      return fail(
-        'scroll',
-        `--scroll ${JSON.stringify(scrollSpec)} failed:\n${tail(shotOutput)}`,
-        mergeWarnings(result.diagnostics, warnings),
-      );
+  let scratch = null;
+  let shot;
+  let geometry;
+  let interaction = null;
+  try {
+    if (taps.length > 0) {
+      scratch = fs.mkdtempSync(path.join(ctx.buildDir, '.tap-'));
+      shotArgs.push('--tap-out', scratch);
+      for (const { x, y, waitMs } of taps) shotArgs.push('--tap', `${x},${y},${waitMs}`);
     }
-    return fail(
-      'shot',
-      `shot.exe failed (${reason}):\n${tail(shotOutput)}`,
-      mergeWarnings(result.diagnostics, warnings),
-    );
+    shot = shotRun(shotPath, shotArgs);
+    result.shotMs = shot.elapsed;
+    const shotOutput = `${shot.stdout}\n${shot.stderr}`;
+    if (shot.error || shot.status !== 0) {
+      const reason = shot.error ? shot.error.message : `exit ${shot.status}`;
+      if (shot.status === 2 && scrollSpec !== null && /scroll failed/i.test(shotOutput)) {
+        return fail('scroll', `--scroll ${JSON.stringify(scrollSpec)} failed:\n${tail(shotOutput)}`,
+          mergeWarnings(result.diagnostics, warnings));
+      }
+      return fail('shot', `shot.exe failed (${reason}):\n${tail(shotOutput)}`,
+        mergeWarnings(result.diagnostics, warnings));
+    }
+    geometry = lastResultLine(shot.stdout);
+    if (!geometry || !fs.existsSync(rawPath)) {
+      return fail('shot', `shot.exe did not report a framebuffer:\n${tail(shotOutput)}`,
+        mergeWarnings(result.diagnostics, warnings));
+    }
+    if (scratch) {
+      const started = Date.now();
+      interaction = captureSteps(scratch, outDir, taps, geometry, frameCount);
+      result.encodeMs += Date.now() - started;
+    }
+  } catch (e) {
+    const hint = rebuild ? '' : ' Rebuild shot.exe if it predates tap support.';
+    return fail('taps', `${e.message}.${hint}`, mergeWarnings(result.diagnostics, warnings));
+  } finally {
+    if (scratch) {
+      try {
+        fs.rmSync(scratch, { recursive: true, force: true });
+      } catch (e) {
+        warnings.push(`cannot clean tap scratch directory ${scratch}: ${e.message}`);
+      }
+    }
   }
-  if (!fs.existsSync(rawPath)) {
-    return fail(
-      'shot',
-      `shot.exe did not write the raw framebuffer: ${rawPath}`,
-      mergeWarnings(result.diagnostics, warnings),
-    );
-  }
-
-  const lines = String(shot.stdout ?? '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const hit = [...lines].reverse().find((line) => RESULT_LINE.test(line));
-  if (!hit) {
-    return fail(
-      'shot',
-      `shot.exe did not report the framebuffer geometry. stdout: ${lines.slice(-3).join(' | ')}`,
-      mergeWarnings(result.diagnostics, warnings),
-    );
-  }
-
-  const [widthText, heightText, repaintsText] = hit.split(/\s+/);
-  const width = Number(widthText);
-  const height = Number(heightText);
-  const repaints = Number(repaintsText);
-  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
-    return fail(
-      'shot',
-      `invalid framebuffer geometry from shot.exe: ${JSON.stringify(hit)}`,
-      mergeWarnings(result.diagnostics, warnings),
-    );
-  }
+  const { width, height, repaints } = geometry;
   if (width !== ctx.display.width || height !== ctx.display.height) {
     warnings.push(
       `framebuffer is ${width}x${height} but ctx.display is ${ctx.display.width}x${ctx.display.height}`,
@@ -838,9 +872,7 @@ export function renderProject(ctx, options = {}) {
   try {
     // Write through a temporary file so a failed encode never truncates an
     // existing PNG.
-    const tmp = `${pngPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, png);
-    fs.renameSync(tmp, pngPath);
+    writePng(pngPath, png);
   } catch (e) {
     return fail(
       'encode',
@@ -848,7 +880,7 @@ export function renderProject(ctx, options = {}) {
       mergeWarnings(result.diagnostics, warnings),
     );
   }
-  result.encodeMs = Date.now() - encodeStarted;
+  result.encodeMs += Date.now() - encodeStarted;
   result.png = png;
 
   const rawTree = readTree(treePath);
@@ -919,6 +951,7 @@ export function renderProject(ctx, options = {}) {
     frames: frameCount,
     ...(pageIndex !== null ? { page: pageNames[pageIndex] } : {}),
     ...(scroll ? { scroll } : {}),
+    ...(interaction ? { interaction } : {}),
     ...(memory ? { memory: { lvgl: memory } } : {}),
     ...(budget ? { budget } : {}),
     ...(fontReport ? { font: fontReport } : {}),
@@ -964,6 +997,7 @@ export function renderProject(ctx, options = {}) {
     names,
     page: pageIndex !== null ? pageNames[pageIndex] : null,
     scroll,
+    ...(interaction ? { interaction } : {}),
     artifact,
     memory: memory ? { lvgl: memory } : null,
     budget,
