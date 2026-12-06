@@ -15,6 +15,7 @@ import { doctor as runDoctor } from '../core/doctor.mjs';
 import { initProject } from '../core/init.mjs';
 import { previewProject, stopPreview } from '../core/preview.mjs';
 import { renderProject } from '../core/render.mjs';
+import { FRAME_MS, MAX_TAPS, MAX_WAIT_MS } from '../core/taps.mjs';
 import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 
@@ -84,6 +85,20 @@ const TOOLS = [
         scroll: {
           type: 'string',
           description: '先滚动再截图：<y>、<name>=<y>、<name>=bottom（不能与 allPages 同用）',
+        },
+        taps: {
+          type: 'array', minItems: 1, maxItems: MAX_TAPS,
+          description: '按顺序点击屏幕绝对像素（左上角为 0,0），每步等待后保存 PNG 和树；不与 allPages 同用',
+          items: {
+            type: 'object', required: ['x', 'y'], additionalProperties: false,
+            not: { required: ['waitFrames', 'waitMs'] },
+            properties: {
+              x: { type: 'integer', minimum: 0 },
+              y: { type: 'integer', minimum: 0 },
+              waitFrames: { type: 'integer', minimum: 0, maximum: MAX_WAIT_MS / FRAME_MS },
+              waitMs: { type: 'integer', minimum: 0, maximum: MAX_WAIT_MS },
+            },
+          },
         },
         maxHeapPct: {
           type: 'number',
@@ -243,6 +258,7 @@ async function callTool(name, args = {}) {
       page: args.page,
       allPages: args.allPages === true,
       scroll: args.scroll,
+      taps: args.taps,
       maxHeapPct: args.maxHeapPct,
     });
     if (!r.ok) {
@@ -279,6 +295,7 @@ async function callTool(name, args = {}) {
           page: r.page ?? null,
           pages: r.pages ?? [],
           sheet: r.meta?.sheet ?? null,
+          ...(r.interaction ? { interaction: r.interaction } : {}),
           memory: r.meta?.memory ?? null,
           budget: r.meta?.budget ?? null,
           meta: r.meta,

@@ -204,6 +204,21 @@ test('MCP render_ui returns an image plus tree metadata', {
     assert.equal(body.height, 320);
     assert.ok(body.names.includes('home.title'));
     assert.equal(body.tree.nodes, 2);
+
+    const tapped = await srv.request('tools/call', {
+      name: 'render_ui',
+      arguments: {
+        project: fx.projectDir, page: 'settings', rebuild: false,
+        taps: [{ x: 120, y: 160, waitMs: 60 }],
+      },
+    });
+    assert.equal(tapped.error, undefined, JSON.stringify(tapped));
+    assert.equal(tapped.result.isError, false, JSON.stringify(tapped.result));
+    const tapBody = JSON.parse(tapped.result.content.find((part) => part.type === 'text').text);
+    assert.equal(tapBody.tree.root.children[0].text, 'applied');
+    assert.equal(tapBody.interaction.steps[0].waitMs, 60);
+    assert.equal(tapBody.interaction.steps[0].sha256, tapBody.meta.png.sha256);
+    assert.equal(tapped.result.content[0].type, 'image');
   } finally {
     await srv.close();
   }

@@ -326,6 +326,18 @@ Common options:
 
 Exit codes: `0` success, `1` build/render failure, `2` usage/config error, `3` runtime/IO error.
 
+### Headless tap sequences
+
+```powershell
+lvglui render --tap 120,80,2f --tap 40,200,100ms --json
+```
+
+Coordinates are absolute screen pixels with `(0,0)` at the top left. Out-of-bounds coordinates are errors. The renderer selects `--page` and applies `--scroll` if specified, runs the initial `--frames`, then sends each press and release through the LVGL pointer input device in the same process. After release, an optional `Nf` waits N frames of 33 ms, or `Nms` waits N milliseconds (33 ms ticks plus a final partial tick). Omitting the wait captures immediately. Waits advance virtual time only; they neither sleep nor guarantee animations have finished.
+
+Each step writes `taps/step-N.png` and `taps/step-N.json`. The normal `shot.png` and `tree.json` show the last step. `interaction.steps` in `meta.json` and CLI JSON records the coordinates, wait, virtual tap and capture times (`atMs`, `captureMs`), output-relative paths, and PNG hash. MCP `render_ui` takes `taps: [{"x":120,"y":80,"waitFrames":2},{"x":40,"y":200,"waitMs":100}]` and returns the final image and the same record; intermediate files remain in the output directory.
+
+A sequence is limited to 32 taps and 330000 ms of total wait. It cannot be combined with `--all-pages`. Recorded input doesn't guarantee a widget was hit or a callback ran; LVGL can also block input during screen transitions. This feature does not add desktop mouse clicks, dragging, long presses or `ui_port` state injection. If your cached `shot.exe` predates tap support, rebuild without `--no-build`.
+
 ### Live preview details
 
 - **Where you drop it is where it stays**: the whole canvas acts as the title bar (1.x has no

@@ -422,6 +422,43 @@ int ui_wheel(int x, int y, int dx, int dy)
     return 0;
 }
 
+/* Headless input is created lazily, so ordinary renders and the preview
+   do not allocate an extra LVGL device or change their memory reports. */
+static lv_indev_t * s_pointer;
+static lv_point_t s_pointer_point;
+static lv_indev_state_t s_pointer_state;
+
+static void pointer_read(lv_indev_t * indev, lv_indev_data_t * data)
+{
+    LV_UNUSED(indev);
+    data->point = s_pointer_point;
+    data->state = s_pointer_state;
+}
+
+int ui_tap(int x, int y)
+{
+    if(!s_attached || x < 0 || x >= s_width || y < 0 || y >= s_height) return -1;
+    if(!s_pointer) {
+        s_pointer = lv_indev_create();
+        if(!s_pointer) return -1;
+        lv_indev_set_type(s_pointer, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_display(s_pointer, s_disp);
+        lv_indev_set_read_cb(s_pointer, pointer_read);
+        lv_indev_set_mode(s_pointer, LV_INDEV_MODE_EVENT);
+    }
+
+    /* Hit-test current layout; dispatch both samples without elapsed time. */
+    lv_obj_update_layout(lv_screen_active());
+    s_pointer_point.x = x;
+    s_pointer_point.y = y;
+    s_pointer_state = LV_INDEV_STATE_PRESSED;
+    lv_indev_read(s_pointer);
+    s_pointer_state = LV_INDEV_STATE_RELEASED;
+    lv_indev_read(s_pointer);
+    ui_tick(0);
+    return 0;
+}
+
 /* 内存：预览与固件共用 LVGL 的 builtin 堆（lv_conf.h 的 LV_MEM_SIZE），
    所以这里的 used_pct / max_used 就是设备上 UI 层会看到的同一个池。
    换成 clib 或外部分配器时没有 monitor，返回 -1，让调用方别伪造数字。 */
@@ -560,6 +597,8 @@ void ui_detach(void)
     if(!s_attached) return;
     s_attached = false;
     s_screen = NULL;
+    if(s_pointer) lv_indev_delete(s_pointer);
+    s_pointer = NULL;
     lv_deinit();
     s_disp = NULL;
     free(s_page_screens);
