@@ -34,5 +34,7 @@ jobs:
       - run: npm run test:fixture:fetch
 
       - run: npm run test:integration
+        env:
+          LVGLUI_TEST_REQUIRE: '1'
 
       - run: npm pack --dry-run
