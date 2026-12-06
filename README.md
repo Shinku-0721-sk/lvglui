@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-当前发布候选：`1.0.0-rc.2`（Windows）。
+当前版本：`1.0.0`（Windows）。
 
 `lvglui` 把工程里同一份 LVGL 界面源码编成 PC 程序：一张 PNG 给无头渲染/CI/模型看，一个窗口给你实时改。
 

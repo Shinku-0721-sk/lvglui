@@ -3,10 +3,28 @@
 All notable changes to lvglui are documented here.
 
 ## Unreleased
-- `render --tap x,y[,Nf|Nms]`（可重复）和 MCP `render_ui.taps` 新增无头绝对坐标点击。每步通过 LVGL pointer 输入，等待后保存 PNG/控件树，并在 `meta.json.interaction` 记录点击时间和输出；普通截图输出为最后一步。
+
+## [1.0.0] - 2026-12-06
+
+First stable release on Windows. It finishes the tap capability that the release
+candidates left out, and makes the artifacts of a tap sequence safe to reuse.
+
+### Added
+
+- `render --tap x,y[,Nf|Nms]`（可重复）和 MCP `render_ui.taps` 新增无头绝对坐标点击。每步通过 LVGL pointer 输入，等待后保存 PNG/控件树，并在 `meta.json.interaction` 记录点击时间和输出；普通截图输出为最后一步。等待推进的是虚拟时钟（33 ms 帧步进），不是真实墙钟。点击只表示输入已送入 LVGL：**不保证**命中目标控件、不保证回调跑完，也不代替人工判断——它不会自动找出界面 bug。
+- 点击序列的产物先在输出目录内的私有 `.stage-*` 准备，再一次性发布（`meta.json` 最后）。本次调用失败时，上一次成功的那套 `shot.png`/`tree.json`/`meta.json`/`taps/step-N.*` 逐字节不变；发布失败会回滚并报告无法恢复的文件与后备位置。该保证只覆盖单次调用正常结束或可恢复失败，不是崩溃或并发写入下的事务保证。
 - `doctor` 新增 `writable` / `appendOnly` / `readonly` 三组路径清单：可改 `<uiDir>/**`；`ui_port.h` 只追加声明、`ui_port_stub.c` 只改 host 桩；`ui_port_impl.c`、`sdkconfig*`、`main/**`、工程级 `CMakeLists.txt`、`managed_components/**` 只读。这是 skill 约定的机器可读版本，不改变任何检查结果。
 - `memory.lvgl` 增加一句话 `summary`（例如 `LVGL heap 59.5 KB: 31% used (18.1 KB), peak 18.8 KB, 41.4 KB free`），CLI 直接打印；`--all-pages` 的 `perPage` 每项也带。`total/free/maxUsed/usedPct/fragPct` 等结构化字段不变。
+
+### Changed
+
 - 集成测试改用仓库内 `test/fixtures/basic` 与共享 helper，LVGL 由 `npm run test:fixture:fetch`（CI 缓存）或 `LVGLUI_TEST_LVGL` 提供；不再依赖本机某一 ESP-IDF 工程（原回归基线），公共 CI 首次真正执行"编译→截图→控件树"，并以"两次渲染 sha 一致"代替机器相关的固定基线。
+- 新增基于真实 LVGL 的生命周期夹具，用 CLI 产物区分"页面销毁时清理定时器"与"漏删"两种实现。
+- 版本号定为 `1.0.0`；`private: true` 保持不变，本轮不发布 npm 包。
+
+### Not covered
+
+- 只在 Windows 主机验证。未做 MCU 实机验证，也未验证实时 `preview` 窗口的鼠标点击（该窗口仍不接收点击）。
 
 ## [1.0.0-rc.2] - 2026-11-21
 
