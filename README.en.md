@@ -507,6 +507,8 @@ Integration tests run the committed `test/fixtures/basic` (240×320, two pages, 
 and assert that two renders of the same input have the same sha256, so they are no longer
 tied to one machine's project. They need a real LVGL 9.6 source: use
 `npm run test:fixture:fetch`, or point `LVGLUI_TEST_LVGL` at an existing LVGL checkout.
+CI runs the integration step with `LVGLUI_TEST_REQUIRE=1`, so a missing LVGL fails the job
+instead of skipping it.
 
 The shared working copy (including the warm build) lives under the OS temp directory,
 named after the checkout path, and is safe to delete; `npm run test:fixture:clean` also

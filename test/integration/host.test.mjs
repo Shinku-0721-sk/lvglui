@@ -66,7 +66,10 @@ test('host build renders the fixture and dumps a widget tree', {
   // loadContext never discovers the toolchain (doctor does that separately).
   const tc = findToolchain({ root: ctx.root, config: ctx.config, idf: ctx.idf, env: process.env });
   if (!tc.ok) {
-    t.skip(`toolchain unavailable: ${tc.problems.join('; ')}`);
+    const message = `toolchain unavailable: ${tc.problems.join('; ')}`;
+    // CI always has the toolchain; skipping there would hide a broken image.
+    if (process.env.LVGLUI_TEST_REQUIRE === '1') assert.fail(message);
+    t.skip(message);
     return;
   }
 

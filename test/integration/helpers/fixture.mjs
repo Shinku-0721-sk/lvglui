@@ -114,9 +114,17 @@ function versionProblem(dir) {
   return null;
 }
 
+// CI sets LVGLUI_TEST_REQUIRE=1: a missing prerequisite must fail the job
+// instead of letting every fixture test skip while node --test exits 0.
+function missing(message) {
+  if (process.env.LVGLUI_TEST_REQUIRE === '1') throw new Error(message);
+  return { skip: message };
+}
+
 /**
  * Locate a usable LVGL 9.6 source tree.
  * @returns {{dir: string} | {skip: string}}
+ * @throws when LVGLUI_TEST_REQUIRE=1 and no usable tree is available
  */
 export function resolveLvgl() {
   const fromEnv = process.env.LVGLUI_TEST_LVGL;
@@ -125,13 +133,13 @@ export function resolveLvgl() {
     // silently falling back to the cache.
     const dir = path.resolve(fromEnv);
     const problem = versionProblem(dir);
-    return problem === null ? { dir } : { skip: problem };
+    return problem === null ? { dir } : missing(problem);
   }
   if (isDirectory(LVGL_CACHE)) {
     const problem = versionProblem(LVGL_CACHE);
-    return problem === null ? { dir: LVGL_CACHE } : { skip: problem };
+    return problem === null ? { dir: LVGL_CACHE } : missing(problem);
   }
-  return { skip: SKIP_MESSAGE };
+  return missing(SKIP_MESSAGE);
 }
 
 // Sorted (relative path, file bytes) sequence, hashed with sha256.
@@ -201,6 +209,7 @@ function ensureWorkDir() {
  * Prepare the shared working copy of the fixture project.
  * @returns {{skip: string} | {projectDir: string, buildDir: string,
  *   outDir: string, lvglDir: string, idfDir: string}}
+ * @throws when LVGLUI_TEST_REQUIRE=1 and LVGL is unavailable
  */
 export function ensureFixture() {
   const lvgl = resolveLvgl();
