@@ -38,6 +38,7 @@
     "dsh/package.json",
     "dsh/cordis.patch.template.yml",
     "docs",
+    "!docs/HANDOVER.md",
     "examples",
     "host",
     "ui-template",
