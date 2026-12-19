@@ -16,7 +16,9 @@ const CONFIG_EXISTS_PROBLEM = 'lvglui.json 已存在；init 不会覆盖';
 
 // Copy order is also the order of the returned `created` list.
 const PORT_TEMPLATE_DIR = 'ui-port-template';
-const PORT_DIR_NAME = 'ui_port';
+// The ui_port component always lives at components/ui_port so ESP-IDF discovers
+// it as its own component, whatever directory uiDir points at (e.g. main/ui).
+const PORT_REL = 'components/ui_port';
 const PORT_FILES = ['CMakeLists.txt', 'include/ui_port.h', 'ui_port_impl.c'];
 
 // Copy order is also the order of the returned `created` list.
@@ -39,6 +41,7 @@ const SNIPPET = [
   '#include "ui.h"',
   '',
   '/* 放在 LVGL 显示/触摸初始化完成之后 */',
+  '/* 若 main/CMakeLists.txt 显式写了 REQUIRES 或 PRIV_REQUIRES，需要把 app_ui 加上 */',
   'ui_start(NULL);',
   '',
 ].join('\n');
@@ -74,6 +77,39 @@ function statOrNull(target) {
 // `rel` is inside `root` when it is neither the root itself nor an escape.
 function insideRoot(rel) {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+// True when `child` is `parent` itself or lies below it.
+function sameOrNested(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || insideRoot(rel);
+}
+
+// mkdir -p that records every directory this call actually creates. Existing
+// directories are never recorded, so rollback cannot delete project content;
+// an existing non-directory fails through mkdirSync with the OS error.
+function mkdirTracked(rootAbs, dirAbs, createdDirs) {
+  if (statOrNull(rootAbs) === null) {
+    fs.mkdirSync(rootAbs, { recursive: true });
+  }
+  const rel = path.relative(rootAbs, dirAbs);
+  if (!insideRoot(rel)) {
+    fs.mkdirSync(dirAbs, { recursive: true });
+    return;
+  }
+  let current = rootAbs;
+  for (const part of rel.split(path.sep)) {
+    if (part === '') continue;
+    current = path.join(current, part);
+    const stat = statOrNull(current);
+    if (stat === null) {
+      fs.mkdirSync(current);
+      createdDirs.push(current);
+    } else if (!stat.isDirectory()) {
+      // Let mkdirSync raise the same OS error for an occupied path segment.
+      fs.mkdirSync(current);
+    }
+  }
 }
 
 // Walk every existing segment below `rootAbs`; a junction/symlink ancestor
@@ -207,7 +243,12 @@ export function initProject(ctx, { width, height, force = false } = {}) {
   void force;
 
   const created = [];
+  const createdDirs = [];
   const problems = [];
+  let rootAbs = null;
+  let configFile = null;
+  let inFlightDest = null;
+  let configWritten = false;
 
   const fail = () => ({
     ok: false,
@@ -223,8 +264,8 @@ export function initProject(ctx, { width, height, force = false } = {}) {
       return fail();
     }
 
-    const rootAbs = path.resolve(typeof ctx.root === 'string' && ctx.root !== '' ? ctx.root : '.');
-    const configFile = path.join(rootAbs, CONFIG_FILE);
+    rootAbs = path.resolve(typeof ctx.root === 'string' && ctx.root !== '' ? ctx.root : '.');
+    configFile = path.join(rootAbs, CONFIG_FILE);
 
     if (statOrNull(configFile) !== null) {
       problems.push(CONFIG_EXISTS_PROBLEM);
@@ -270,46 +311,55 @@ export function initProject(ctx, { width, height, force = false } = {}) {
     }
 
     // ---- Target directories: the UI component (config.uiDir, then ctx.uiDir,
-    // then the default) and the ui_port component next to it. The port must be
-    // its own component so that libapp_ui.a can resolve ui_port_* symbols:
-    // anything living in `main` is linked *before* app_ui and is scanned only
-    // once, so its archive members are never pulled in.
+    // then the default) and the ui_port component at a fixed path. The port
+    // must be its own component so that libapp_ui.a can resolve ui_port_*
+    // symbols: anything living in `main` is linked *before* app_ui and is
+    // scanned only once, so its archive members are never pulled in.
     const configuredUiDir = isNonEmptyString(ctx.config?.uiDir) ? ctx.config.uiDir : null;
     const contextUiDir = isNonEmptyString(ctx.uiDir) ? ctx.uiDir : null;
     const uiDirSpec = configuredUiDir ?? contextUiDir ?? DEFAULT_UI_DIR;
     const targetAbs = path.resolve(rootAbs, uiDirSpec);
     const relTarget = path.relative(rootAbs, targetAbs);
-    const relParent = path.dirname(relTarget);
-    const portRel = relParent === '' || relParent === '.' ? PORT_DIR_NAME : path.join(relParent, PORT_DIR_NAME);
+    const portRel = PORT_REL;
     const portAbs = path.resolve(rootAbs, portRel);
+
+    if (sameOrNested(targetAbs, portAbs) || sameOrNested(portAbs, targetAbs)) {
+      problems.push(
+        `uiDir 与 ui_port 组件路径冲突（不能相同或互相包含）: uiDir="${toPosix(relTarget)}" (${targetAbs})，` +
+          `ui_port="${portRel}" (${portAbs})`,
+      );
+    }
 
     checkTarget({ problems, rootAbs, abs: targetAbs, rel: relTarget, files: TEMPLATE_FILES, label: 'uiDir' });
     checkTarget({ problems, rootAbs, abs: portAbs, rel: portRel, files: PORT_FILES, label: 'ui_port 组件' });
 
     if (problems.length > 0) return fail();
 
-    // ---- Write. Validation is complete; failures here may leave partial
-    // output, which the catch reports together with the files already written.
+    // ---- Write. Validation is complete; failures here roll back the files
+    // and directories this call created before reporting the error.
     const targets = [
       { abs: targetAbs, files: TEMPLATE_FILES, sources: templateSources[0] },
       { abs: portAbs, files: PORT_FILES, sources: templateSources[1] },
     ];
     for (const target of targets) {
-      fs.mkdirSync(target.abs, { recursive: true });
+      mkdirTracked(rootAbs, target.abs, createdDirs);
       for (const rel of target.files) {
         const source = target.sources.get(rel);
         const dest = path.join(target.abs, rel);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        mkdirTracked(rootAbs, path.dirname(dest), createdDirs);
         if (rel === 'CMakeLists.txt') {
           const text = fs.readFileSync(source, 'utf8').replaceAll(LVGL_COMPONENT_TOKEN, componentName);
           if (text.includes(LVGL_COMPONENT_TOKEN)) {
             throw new Error(`failed to substitute ${LVGL_COMPONENT_TOKEN} in ${source}`);
           }
+          inFlightDest = dest;
           fs.writeFileSync(dest, text, { flag: 'wx' });
         } else {
+          inFlightDest = dest;
           fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
         }
         created.push(toPosix(path.relative(rootAbs, dest)));
+        inFlightDest = null;
       }
     }
 
@@ -321,7 +371,10 @@ export function initProject(ctx, { width, height, force = false } = {}) {
       idfPath: ctx.idf?.path,
       lvglDir,
     });
+    inFlightDest = configFile;
     fs.writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx' });
+    configWritten = true;
+    inFlightDest = null;
 
     return {
       ok: true,
@@ -332,6 +385,53 @@ export function initProject(ctx, { width, height, force = false } = {}) {
     };
   } catch (e) {
     problems.push(`init 失败: ${e.message}`);
+
+    const cleanupWarning = (error, target) => {
+      problems.push(`回滚清理失败: ${target}: ${error.message}`);
+    };
+
+    // Roll back best-effort in reverse order. Only paths created by this call
+    // are removed; pre-existing project files and directories stay untouched.
+    // 1. Partially written destination (never delete a raced/existing file).
+    if (inFlightDest !== null && e.code !== 'EEXIST') {
+      try {
+        fs.unlinkSync(inFlightDest);
+      } catch (cleanupError) {
+        if (cleanupError.code !== 'ENOENT') cleanupWarning(cleanupError, inFlightDest);
+      }
+    }
+    // 2. Config file already written before a later step threw.
+    if (configWritten && configFile !== null) {
+      try {
+        fs.unlinkSync(configFile);
+      } catch (cleanupError) {
+        if (cleanupError.code !== 'ENOENT') cleanupWarning(cleanupError, configFile);
+      }
+    }
+    // 3. Files written by this call, newest first.
+    if (rootAbs !== null) {
+      for (const rel of [...created].reverse()) {
+        const file = path.join(rootAbs, rel);
+        try {
+          fs.unlinkSync(file);
+        } catch (cleanupError) {
+          if (cleanupError.code !== 'ENOENT') cleanupWarning(cleanupError, file);
+        }
+      }
+    }
+    created.length = 0;
+    // 4. Directories created by this call, deepest first; existing project
+    // directories were never recorded and cannot be removed here.
+    for (const dir of [...createdDirs].reverse()) {
+      try {
+        fs.rmdirSync(dir);
+      } catch (cleanupError) {
+        if (cleanupError.code !== 'ENOENT' && cleanupError.code !== 'ENOTEMPTY') {
+          cleanupWarning(cleanupError, dir);
+        }
+      }
+    }
+
     return fail();
   }
 }

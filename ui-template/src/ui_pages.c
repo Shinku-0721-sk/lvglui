@@ -23,6 +23,10 @@ const char *ui_page_name(int index)
     return s_pages[index].name;
 }
 
+/* 真机生命周期提醒：parent 为 NULL 时，本函数每次调用都会 lv_obj_create(NULL)
+ * 新建一个 screen 并加载，不会自动销毁旧 screen。业务代码反复切页时需自行
+ * 管理旧屏释放（如 lv_screen_load_anim(..., auto_del) 或显式 lv_obj_delete），
+ * 或缓存复用已创建的 screen，避免持续分配导致 OOM。 */
 lv_obj_t *ui_page_show(int index, lv_obj_t *parent)
 {
     if(index < 0 || index >= ui_page_count()) return NULL;

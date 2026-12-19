@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { initProject, integrationSnippet } from '../../core/init.mjs';
+import { doctor } from '../../core/doctor.mjs';
+import { detectPages } from '../../core/pages.mjs';
 
 const PORT_FILES = ['CMakeLists.txt', 'include/ui_port.h', 'ui_port_impl.c'];
 
@@ -44,6 +46,12 @@ function fixtureCtx(root, overrides = {}) {
 
 function cleanup(base) {
   fs.rmSync(base, { recursive: true, force: true });
+}
+
+function stripComments(text) {
+  return String(text)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\r\n]*/g, '');
 }
 
 test('initProject creates the template files and config, then refuses a second run', () => {
@@ -88,9 +96,50 @@ test('initProject creates the template files and config, then refuses a second r
     const portCmake = fs.readFileSync(path.join(portDir, 'CMakeLists.txt'), 'utf8');
     assert.match(portCmake, /REQUIRES\s+lvgl__lvgl/);
     assert.doesNotMatch(portCmake, /__LVGL_COMPONENT__/);
+    const portHeader = fs.readFileSync(path.join(portDir, 'include', 'ui_port.h'), 'utf8');
     const portImpl = fs.readFileSync(path.join(portDir, 'ui_port_impl.c'), 'utf8');
-    assert.match(portImpl, /ui_port_get_temperature/);
+    assert.match(portHeader, /#include "lvgl\.h"/);
+    assert.match(portImpl, /#include "ui_port\.h"/);
+    for (const symbol of ['ui_port_get_temperature', 'ui_port_get_humidity', 'ui_port_get_pressure']) {
+      assert.match(portHeader, new RegExp(symbol), `${symbol} example should stay documented in ui_port.h`);
+      assert.match(portImpl, new RegExp(symbol), `${symbol} example should stay documented in ui_port_impl.c`);
+      assert.doesNotMatch(stripComments(portHeader), new RegExp(symbol));
+      assert.doesNotMatch(stripComments(portImpl), new RegExp(symbol));
+    }
+    assert.doesNotMatch(stripComments(portHeader), /\bui_port_[A-Za-z0-9_]+\s*\(/);
+    assert.doesNotMatch(stripComments(portImpl), /\bui_port_[A-Za-z0-9_]+\s*\(/);
     assert.ok(!cmake.includes('__LVGL_COMPONENT__'));
+
+    // Generated headers must be C++-safe.
+    for (const rel of [
+      'components/ui_port/include/ui_port.h',
+      'components/app_ui/include/ui_theme.h',
+      'components/app_ui/include/pages/home.h',
+    ]) {
+      const text = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.match(text, /#ifdef __cplusplus/, rel);
+      assert.match(text, /extern "C" \{/, rel);
+    }
+
+    // The generated ui_port header has no active declarations, so doctor's
+    // uiPort check is a clean ok instead of a drift warning.
+    const report = doctor({
+      ok: true,
+      root,
+      configFile: result.configFile,
+      uiDir,
+      portInclude: path.join(portDir, 'include'),
+      entry: config.entry,
+      sources: TEMPLATE_FILES.filter((rel) => rel.endsWith('.c')).map((rel) => path.join(uiDir, rel)),
+      config,
+    });
+    const uiPortCheck = report.checks.find((check) => check.id === 'uiPort');
+    assert.equal(uiPortCheck.status, 'ok', uiPortCheck.message);
+
+    // The snippet reminds projects with explicit REQUIRES to depend on app_ui.
+    assert.match(result.snippet, /\bREQUIRES\b/);
+    assert.match(result.snippet, /PRIV_REQUIRES/);
+    assert.match(result.snippet, /app_ui/);
 
     const second = initProject(fixtureCtx(root));
     assert.equal(second.ok, false);
@@ -232,6 +281,108 @@ test('initProject rejects a junction on a target ancestor', (t) => {
     assert.ok(!fs.existsSync(path.join(outside, 'app_ui')));
     assert.ok(!fs.existsSync(path.join(outside, 'lvglui.json')));
     assert.ok(!fs.existsSync(path.join(root, 'lvglui.json')));
+  } finally {
+    cleanup(base);
+  }
+});
+
+test('initProject always writes ui_port to components/ui_port, even when uiDir is under main', () => {
+  const { base, root } = makeRoot();
+  try {
+    const result = initProject(fixtureCtx(root, { uiDir: 'main/ui' }));
+
+    assert.equal(result.ok, true, result.problems.join('; '));
+    const uiDir = path.join(root, 'main', 'ui');
+    for (const rel of TEMPLATE_FILES) {
+      assert.ok(fs.existsSync(path.join(uiDir, rel)), `missing main/ui/${rel}`);
+    }
+    const portDir = path.join(root, 'components', 'ui_port');
+    for (const rel of PORT_FILES) {
+      assert.ok(fs.existsSync(path.join(portDir, rel)), `missing components/ui_port/${rel}`);
+    }
+    assert.ok(!fs.existsSync(path.join(root, 'main', 'ui_port')));
+    const createdSet = new Set(result.created);
+    for (const rel of PORT_FILES) {
+      assert.ok(createdSet.has(`components/ui_port/${rel}`), `created should list components/ui_port/${rel}`);
+    }
+    assert.ok(!result.created.some((rel) => rel.startsWith('main/ui_port/')));
+    const config = JSON.parse(fs.readFileSync(result.configFile, 'utf8'));
+    assert.equal(config.uiDir, 'main/ui');
+  } finally {
+    cleanup(base);
+  }
+});
+
+test('initProject rejects a uiDir that overlaps the fixed ui_port path', () => {
+  const { base, root } = makeRoot();
+  try {
+    for (const uiDir of ['components/ui_port', 'components/ui_port/nested', 'components']) {
+      const result = initProject(fixtureCtx(root, { uiDir }));
+
+      assert.equal(result.ok, false, `expected ${uiDir} to be rejected`);
+      assert.ok(result.problems.some((p) => p.includes('冲突')), result.problems.join('; '));
+      assert.deepEqual(result.created, []);
+      assert.ok(!fs.existsSync(path.join(root, 'lvglui.json')));
+      assert.ok(!fs.existsSync(path.join(root, 'components')));
+    }
+  } finally {
+    cleanup(base);
+  }
+});
+
+test('generated ui_pages documents screen ownership and stays detectable', () => {
+  const { base, root } = makeRoot();
+  try {
+    const result = initProject(fixtureCtx(root));
+    assert.equal(result.ok, true, result.problems.join('; '));
+
+    const uiDir = path.join(root, 'components', 'app_ui');
+    const header = fs.readFileSync(path.join(uiDir, 'include', 'ui_pages.h'), 'utf8');
+    const source = fs.readFileSync(path.join(uiDir, 'src', 'ui_pages.c'), 'utf8');
+    for (const [label, text] of [['ui_pages.h', header], ['ui_pages.c', source]]) {
+      assert.match(text, /不会自动销毁/, `${label} should warn that old screens are not destroyed`);
+      assert.match(text, /OOM/, `${label} should mention the OOM risk`);
+      assert.match(text, /lv_screen_load_anim/, label);
+      assert.match(text, /lv_obj_delete/, label);
+    }
+
+    const pages = detectPages([path.join(uiDir, 'src', 'ui_pages.c')]);
+    assert.equal(pages.supported, true);
+    assert.deepEqual(pages.found, ['count', 'name', 'show']);
+    assert.deepEqual(pages.missing, []);
+    assert.deepEqual(pages.problems, []);
+  } finally {
+    cleanup(base);
+  }
+});
+
+test('initProject rolls back files and newly created dirs when a mid-write step fails', () => {
+  const { base, root } = makeRoot();
+  try {
+    const portDir = path.join(root, 'components', 'ui_port');
+    fs.mkdirSync(portDir, { recursive: true });
+    const placeholder = path.join(portDir, 'include');
+    fs.writeFileSync(placeholder, 'placeholder\n');
+
+    const result = initProject(fixtureCtx(root));
+
+    assert.equal(result.ok, false);
+    assert.ok(result.problems.some((p) => p.includes('init 失败')));
+    assert.deepEqual(result.created, []);
+    assert.ok(!fs.existsSync(path.join(root, 'lvglui.json')));
+
+    const uiDir = path.join(root, 'components', 'app_ui');
+    for (const rel of TEMPLATE_FILES) {
+      assert.ok(!fs.existsSync(path.join(uiDir, rel)), `left behind app_ui/${rel}`);
+    }
+    assert.ok(!fs.existsSync(uiDir), 'newly created app_ui directory was not removed');
+    assert.ok(!fs.existsSync(path.join(portDir, 'CMakeLists.txt')));
+    assert.ok(!fs.existsSync(path.join(portDir, 'ui_port_impl.c')));
+    assert.ok(!fs.existsSync(path.join(portDir, 'include', 'ui_port.h')));
+
+    assert.ok(fs.statSync(portDir).isDirectory());
+    assert.ok(fs.statSync(placeholder).isFile());
+    assert.equal(fs.readFileSync(placeholder, 'utf8'), 'placeholder\n');
   } finally {
     cleanup(base);
   }
