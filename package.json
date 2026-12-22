@@ -5,8 +5,7 @@
   "description": "Headless native rendering and live preview for LVGL 9.x UIs on ESP-IDF 6.x projects, with a CLI, a standard stdio MCP server and a reusable AI skill.",
   "license": "AGPL-3.0-or-later",
   "contributors": [
-    "Shinku_721",
-    "DeepSeek"
+    "Shinku_721"
   ],
   "keywords": [
     "lvgl",

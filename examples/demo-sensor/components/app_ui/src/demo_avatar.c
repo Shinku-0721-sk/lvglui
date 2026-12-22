@@ -1,4 +1,4 @@
-/* Generated from assets/contributors/deepseek.png (128x128, RGB565). */
+/* Example avatar image (128x128, RGB565). */
 #include "lvgl.h"
 #include "demo_avatar.h"
 
