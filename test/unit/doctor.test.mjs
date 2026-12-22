@@ -193,3 +193,67 @@ test('objName warns when firmware disables names but the UI uses them', (t) => {
   assert.equal(check.status, 'warn');
   assert.match(check.message, /lv_obj_set_name/);
 });
+
+test('uiPort does not treat if (ui_port_foo()) { as an implementation', (t) => {
+  const project = ctx(t, CLEAN_UI);
+  const port = path.join(project.root, 'components', 'ui_port');
+  fs.mkdirSync(path.join(port, 'include'), { recursive: true });
+  fs.writeFileSync(
+    path.join(port, 'include', 'ui_port.h'),
+    '#pragma once\n/* int ui_port_ignored(void); */\nint ui_port_is_ready(void);\nstatic const char *\nui_port_label(int i);\n',
+  );
+  fs.writeFileSync(
+    path.join(port, 'ui_port_impl.c'),
+    [
+      'void helper(void) {',
+      '    if (ui_port_is_ready()) {',
+      '        return;',
+      '    }',
+      '}',
+      '/* int ui_port_is_ready(void) { return 1; } */',
+      'static const char *',
+      'ui_port_label(int i) { (void)i; return "ok"; }',
+      '',
+    ].join('\n'),
+  );
+  project.portInclude = path.join(port, 'include');
+  project.configFile = 'lvglui.json';
+  const r = doctor(project);
+  const check = r.checks.find((c) => c.id === 'uiPort');
+  assert.equal(check.status, 'warn');
+  assert.deepEqual(check.detail.missing, ['ui_port_is_ready']);
+});
+
+test('srces ignores commented SRC_DIRS and commented source entries in CMakeLists', (t) => {
+  const cmake = [
+    '# SRC_DIRS "src"',
+    'idf_component_register(',
+    '    SRCS',
+    '        "ui.c"',
+    '        # "extra.c"',
+    '    INCLUDE_DIRS "."',
+    ')',
+    '',
+  ].join('\n');
+  const project = ctx(t, CLEAN_UI, { cmake });
+  fs.writeFileSync(path.join(project.uiDir, 'extra.c'), 'void extra(void){}\n');
+  const r = doctor(project, { toolchain: { ok: true } });
+
+  assert.equal(r.ok, false);
+  const check = r.checks.find((c) => c.id === 'srces');
+  assert.equal(check.status, 'fail');
+  assert.deepEqual(check.detail.missing, ['extra.c']);
+});
+
+test('platformHeaders ignores commented and string-embedded includes', (t) => {
+  const source = [
+    '/* #include "driver/gpio.h" */',
+    '// #include "esp_system.h"',
+    'const char *doc = "#include \\"freertos/FreeRTOS.h\\"";',
+    '#include "lvgl.h"',
+    'void ui_start(void){}',
+    '',
+  ].join('\n');
+  const r = doctor(ctx(t, source), { toolchain: { ok: true } });
+  assert.equal(r.checks.find((c) => c.id === 'platformHeaders').status, 'ok');
+});

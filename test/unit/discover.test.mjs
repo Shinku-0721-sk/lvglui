@@ -229,3 +229,20 @@ test('sha256File hashes the file bytes', (t) => {
   assert.equal(sha256File(file),
     'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 });
+
+test('discoverProject ignores commented-out call sites and definitions', (t) => {
+  const root = emptyProject(t);
+  write(path.join(root, 'components', 'app_ui', 'ui.c'), [
+    '/* lv_obj_t *fake_def(void) { return NULL; } */',
+    '// lv_screen_load(old_entry_create());',
+    'const char *note = "lv_screen_load(string_entry_create())";',
+    'lv_obj_t *real_entry_create(lv_obj_t *parent) { return parent; }',
+    'void boot(void) { lv_screen_load(real_entry_create(NULL)); }',
+    '',
+  ].join('\n'));
+
+  const p = discoverProject(root);
+  assert.equal(p.ok, true);
+  assert.equal(p.entry, 'real_entry_create');
+  assert.equal(p.entryHow, 'call-site');
+});

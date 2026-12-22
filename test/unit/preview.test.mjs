@@ -32,7 +32,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
 
   // Regenerating preview.exe must notice a changed header or module-definition
   // file too, otherwise a fix there keeps the stale window behaviour.
-  for (const rel of ['host/ui.def', 'host/png_write.h']) {
+  for (const rel of ['host/ui.def', 'host/png_write.h', 'host/path_utf8.c', 'host/path_utf8.h']) {
     assert.ok(LAUNCHER_SOURCES.includes(rel), `${rel} must trigger a launcher rebuild`);
   }
   for (const rel of LAUNCHER_SOURCES) {

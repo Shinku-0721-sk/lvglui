@@ -14,6 +14,7 @@
 // error at build time.
 
 import fs from 'node:fs';
+import { stripCCommentsAndStrings } from './cscan.mjs';
 
 const DEFINITIONS = [
   {
@@ -49,7 +50,7 @@ export function detectPages(sources) {
 
   for (const file of files) {
     try {
-      texts.push(fs.readFileSync(file, 'utf8'));
+      texts.push(stripCCommentsAndStrings(fs.readFileSync(file, 'utf8')));
     } catch (e) {
       problems.push(`cannot read ${file}: ${e.message}`);
     }

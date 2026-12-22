@@ -394,3 +394,66 @@ test('fontAdd reports a missing lv_font_conv before deleting old font artifacts'
   assert.equal(fs.readFileSync(oldFont, 'utf8'), '/* previous font */\n');
   fs.rmSync(toolDir, { recursive: true, force: true });
 });
+
+test('fontAdd skips commented ui_theme_init and commented #include when patching ui_theme.c', () => {
+  const { uiDir, ctx } = fixture();
+  fs.writeFileSync(path.join(uiDir, 'src', 'ui_theme.c'), [
+    '/*',
+    '#include "old.h"',
+    'void ui_theme_init(lv_obj_t *root) { old_init(); }',
+    '*/',
+    '#include "lvgl.h"',
+    'void ui_theme_init(lv_obj_t *root)',
+    '{',
+    '    const char *brace = "}";',
+    '    (void)brace;',
+    '    (void)root;',
+    '}',
+    '',
+  ].join('\n'), 'utf8');
+  const fake = (args) => {
+    fs.writeFileSync(args[args.indexOf('--output') + 1], '/* U+4FDD */\n', 'utf8');
+    return { status: 0 };
+  };
+
+  const result = fontAdd(ctx, { preset: FONT_PRESET, size: 16, run: fake });
+  assert.equal(result.ok, true, JSON.stringify(result.problems));
+  const theme = fs.readFileSync(path.join(uiDir, 'src', 'ui_theme.c'), 'utf8');
+  assert.match(theme, /\/\*\n#include "old\.h"\nvoid ui_theme_init\(lv_obj_t \*root\) \{ old_init\(\); \}\n\*\//);
+  assert.match(theme, /#include "lvgl\.h"\n\/\* lvglui:font-include:begin \*\/\n#include "ui_font\.h"/);
+  assert.match(theme, /\(void\)root;\n\n    \/\* lvglui:font:begin \*\/\n    lv_obj_set_style_text_font\(root, &ui_font_noto_sc_16, 0\);\n    \/\* lvglui:font:end \*\/\n\}/);
+});
+
+test('fontAdd ignores commented SRC_DIRS and commented font SRCS entries in CMakeLists', () => {
+  const { uiDir, ctx } = fixture({ withTheme: false });
+  fs.writeFileSync(path.join(uiDir, 'CMakeLists.txt'), [
+    '# SRC_DIRS "src"',
+    'idf_component_register(',
+    '    SRCS',
+    '        "screen.c"',
+    '        # "fonts/ui_font_noto_sc_16.c"',
+    '    REQUIRES lvgl',
+    ')',
+    '',
+  ].join('\n'), 'utf8');
+  const fake = (args) => {
+    fs.writeFileSync(args[args.indexOf('--output') + 1], '/* U+4FDD */\n', 'utf8');
+    return { status: 0 };
+  };
+
+  const result = fontAdd(ctx, { preset: FONT_PRESET, size: 16, run: fake });
+  assert.equal(result.ok, true, JSON.stringify(result.problems));
+  const cmake = fs.readFileSync(path.join(uiDir, 'CMakeLists.txt'), 'utf8');
+  assert.equal(cmake, [
+    '# SRC_DIRS "src"',
+    'idf_component_register(',
+    '    SRCS',
+    '        "screen.c"',
+    '        "fonts/ui_font_noto_sc_16.c"',
+    '        "src/ui_font_apply.c"',
+    '        # "fonts/ui_font_noto_sc_16.c"',
+    '    REQUIRES lvgl',
+    ')',
+    '',
+  ].join('\n'));
+});

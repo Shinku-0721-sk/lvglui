@@ -12,6 +12,12 @@ import { spawnSync } from 'node:child_process';
 
 import { DEFAULT_OVERRIDES } from './kconfig.mjs';
 import { writeConfig } from './config.mjs';
+import {
+  findCMakeKeyword,
+  findFunctionBody,
+  scanCIncludes,
+  stripCMakeComments,
+} from './cscan.mjs';
 
 export const FONT_PRESET = 'noto-sans-sc';
 export const BUNDLED_FONT = 'assets/fonts/NotoSansSC-Regular.ttf';
@@ -194,48 +200,6 @@ function lvFontConvPath(toolDir) {
   return path.join(toolDir, 'node_modules', 'lv_font_conv', 'lv_font_conv.js');
 }
 
-function findFunctionBody(source, name = 'ui_theme_init') {
-  const re = new RegExp(`\\bvoid\\s+${name}\\s*\\([^)]*\\)\\s*\\{`);
-  const match = re.exec(source);
-  if (!match) return null;
-  const open = match.index + match[0].length - 1;
-  let depth = 0;
-  let inBlock = false;
-  let inLine = false;
-  let inString = false;
-  let inChar = false;
-  let escaped = false;
-  for (let i = open; i < source.length; i++) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (inLine) {
-      if (ch === '\n') inLine = false;
-      continue;
-    }
-    if (inBlock) {
-      if (ch === '*' && next === '/') { inBlock = false; i++; }
-      continue;
-    }
-    if (inString || inChar) {
-      if (escaped) { escaped = false; continue; }
-      if (ch === '\\') { escaped = true; continue; }
-      if (inString && ch === '"') inString = false;
-      else if (inChar && ch === "'") inChar = false;
-      continue;
-    }
-    if (ch === '/' && next === '/') { inLine = true; i++; continue; }
-    if (ch === '/' && next === '*') { inBlock = true; i++; continue; }
-    if (ch === '"') { inString = true; continue; }
-    if (ch === "'") { inChar = true; continue; }
-    if (ch === '{') depth++;
-    else if (ch === '}') {
-      depth--;
-      if (depth === 0) return { open, close: i };
-    }
-  }
-  return null;
-}
-
 function stripFontMarkers(source) {
   return source
     .replace(/\/\* lvglui:font-include:begin \*\/[\s\S]*?\/\* lvglui:font-include:end \*\/\n?/g, '')
@@ -244,7 +208,7 @@ function stripFontMarkers(source) {
 
 function patchTheme(source, symbol) {
   let out = stripFontMarkers(source);
-  const body = findFunctionBody(out);
+  const body = findFunctionBody(out, 'ui_theme_init');
   if (!body) return { ok: false, text: source, reason: '找不到 void ui_theme_init(lv_obj_t *root) 函数' };
 
   const call = symbol === '' ? 'lvglui_apply_font(root);' : `lv_obj_set_style_text_font(root, &${symbol}, 0);`;
@@ -252,9 +216,10 @@ function patchTheme(source, symbol) {
   out = `${out.slice(0, body.close)}${block}${out.slice(body.close)}`;
 
   const include = `${INCLUDE_BEGIN}\n#include "ui_font.h"\n${INCLUDE_END}\n`;
-  const firstInclude = /^#include[^\n]*\n/m.exec(out);
+  const firstInclude = scanCIncludes(out)[0] ?? null;
   if (firstInclude) {
-    const at = firstInclude.index + firstInclude[0].length;
+    const newline = out.indexOf('\n', firstInclude.index);
+    const at = newline === -1 ? out.length : newline + 1;
     out = `${out.slice(0, at)}${include}${out.slice(at)}`;
   } else {
     out = `${include}${out}`;
@@ -273,31 +238,20 @@ function lineIndentAt(source, index) {
   return match ? match[0] : '';
 }
 
-// First occurrence of `keyword` that is not inside a `#` comment. A comment
-// that merely mentions SRCS/INCLUDE_DIRS must not redefine the insertion point.
-function findCmakeKeyword(source, keyword) {
-  const re = new RegExp(`\\b${keyword}\\b`, 'g');
-  let match;
-  while ((match = re.exec(source)) !== null) {
-    const lineStart = source.lastIndexOf('\n', match.index - 1) + 1;
-    if (source.slice(lineStart, match.index).includes('#')) continue;
-    return match;
-  }
-  return null;
-}
-
 // Insert `relFile` into the SRCS segment of idf_component_register().
 //
 // The old fallback inserted before the last ')' of the whole file, which put
 // the source after `REQUIRES lvgl` and made CMake treat it as a requirement
-// name. Walk the SRCS segment instead: insert after the last quoted entry, and
-// stop at the next keyword or the closing parenthesis. When no safe SRCS block
-// exists, refuse to write rather than guess.
+// name. Walk the SRCS segment on a comment-stripped view (1:1 offset aligned
+// with `source`) instead: insert after the last quoted entry, and stop at the
+// next keyword or the closing parenthesis. When no safe SRCS block exists,
+// refuse to write rather than guess.
 function patchCMake(source, relFile) {
-  if (findCmakeKeyword(source, 'SRC_DIRS')) return { ok: true, changed: false, text: source, reason: 'SRC_DIRS' };
-  if (source.includes(`"${relFile}"`)) return { ok: true, changed: false, text: source, reason: 'present' };
+  if (findCMakeKeyword(source, 'SRC_DIRS')) return { ok: true, changed: false, text: source, reason: 'SRC_DIRS' };
+  const clean = stripCMakeComments(source, { keepStrings: true });
+  if (clean.includes(`"${relFile}"`)) return { ok: true, changed: false, text: source, reason: 'present' };
 
-  const keyword = findCmakeKeyword(source, 'SRCS');
+  const keyword = findCMakeKeyword(source, 'SRCS');
   if (!keyword) {
     return {
       ok: false,
@@ -310,27 +264,25 @@ function patchCMake(source, relFile) {
 
   let i = keyword.index + keyword[0].length;
   let last = null;
-  while (i < source.length) {
-    const ch = source[i];
+  while (i < clean.length) {
+    const ch = clean[i];
     if (/\s/.test(ch)) {
       i++;
-      continue;
-    }
-    if (ch === '#') {
-      const newline = source.indexOf('\n', i);
-      i = newline === -1 ? source.length : newline + 1;
       continue;
     }
     if (ch === ')') break;
     if (ch === '"') {
       let end = i + 1;
-      while (end < source.length && source[end] !== '"') end++;
-      end = Math.min(end + 1, source.length);
+      while (end < clean.length && clean[end] !== '"') {
+        if (clean[end] === '\\' && end + 1 < clean.length) end += 2;
+        else end++;
+      }
+      end = Math.min(end + 1, clean.length);
       last = { end, indent: lineIndentAt(source, i) };
       i = end;
       continue;
     }
-    const word = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(i));
+    const word = /^[A-Za-z_][A-Za-z0-9_]*/.exec(clean.slice(i));
     if (word) {
       if (CMAKE_SRCS_BOUNDARY.has(word[0])) break;
       i += word[0].length;

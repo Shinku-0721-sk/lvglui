@@ -11,6 +11,13 @@ import path from 'node:path';
 import { parseSdkconfig } from './kconfig.mjs';
 import { readText } from './fsutil.mjs';
 import { fontStatus } from './font.mjs';
+import {
+  scanCFunctionDeclarations,
+  scanCFunctionDefinitions,
+  scanCIncludes,
+  stripCCommentsAndStrings,
+  stripCMakeComments,
+} from './cscan.mjs';
 
 const OBJ_NAME_KEY = 'LV_USE_OBJ_NAME';
 const PLATFORM_INCLUDES = /^(?:driver\/|esp_|freertos\/|sdkconfig\.h$)/;
@@ -51,14 +58,6 @@ function walkSources(dir, allowedExts) {
   };
   visit(path.resolve(dir));
   return out.sort();
-}
-
-// Comments are stripped before scanning so `// #include "driver/x.h"` and
-// block-commented includes do not produce false failures.
-function stripComments(text) {
-  return String(text)
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/[^\r\n]*/g, '');
 }
 
 function kconfigMap(value) {
@@ -213,17 +212,23 @@ function checkSrces(ctx) {
   if (text === null) {
     return makeCheck('srces', 'warn', 'UI 目录没有 CMakeLists.txt，未检查 SRCS', { file: cmake });
   }
-  if (/\bSRC_DIRS\b/.test(text)) {
+  const cmakeNoComments = stripCMakeComments(text, { keepStrings: true });
+  const cmakeNoStrings = stripCMakeComments(text, { keepStrings: false });
+  if (/\bSRC_DIRS\b/.test(cmakeNoStrings)) {
     return makeCheck('srces', 'ok', 'UI CMakeLists 使用 SRC_DIRS，视为全覆盖');
   }
 
-  const section = text.match(
-    /\bSRCS\b([\s\S]*?)(?=\bSRC_DIRS\b|\bINCLUDE_DIRS\b|\bPRIV_INCLUDE_DIRS\b|\bREQUIRES\b|\bPRIV_REQUIRES\b|\bLDFRAGMENTS\b|\bEMBED_FILES\b|\bWHOLE_ARCHIVE\b|\))/,
-  );
-  if (!section) {
+  const srcsMatch = /\bSRCS\b/.exec(cmakeNoStrings);
+  if (!srcsMatch) {
     return makeCheck('srces', 'warn', 'CMakeLists.txt 里没有 SRCS，未检查源文件覆盖', { file: cmake });
   }
-  const tokens = [...section[1].matchAll(/([^\s"')]+\.c)/g)].map((m) => m[1]);
+  const afterSrcs = srcsMatch.index + srcsMatch[0].length;
+  const endRe = /\b(?:SRC_DIRS|INCLUDE_DIRS|PRIV_INCLUDE_DIRS|REQUIRES|PRIV_REQUIRES|LDFRAGMENTS|EMBED_FILES|WHOLE_ARCHIVE)\b|\)/;
+  const endMatch = endRe.exec(cmakeNoStrings.slice(afterSrcs));
+  const sectionBody = endMatch
+    ? cmakeNoComments.slice(afterSrcs, afterSrcs + endMatch.index)
+    : cmakeNoComments.slice(afterSrcs);
+  const tokens = [...sectionBody.matchAll(/([^\s"')]+\.c)/g)].map((m) => m[1]);
   if (tokens.length === 0) {
     return makeCheck('srces', 'warn', 'SRCS 无法解析为显式 .c 文件，未检查覆盖', { file: cmake });
   }
@@ -253,15 +258,13 @@ function checkPlatformHeaders(ctx) {
   for (const file of walkSources(uiDir, new Set(['.c', '.h']))) {
     let text;
     try {
-      text = stripComments(readText(file) ?? '');
+      text = readText(file) ?? '';
     } catch {
       continue;
     }
-    const includeRe = /^[ \t]*#include[ \t]*[<"]([^>"]+)[>"]/gm;
-    for (const match of text.matchAll(includeRe)) {
-      const target = match[1].trim().replace(/\\/g, '/');
-      if (PLATFORM_INCLUDES.test(target)) {
-        hits.push({ file, target });
+    for (const include of scanCIncludes(text)) {
+      if (PLATFORM_INCLUDES.test(include.target)) {
+        hits.push({ file, target: include.target });
       }
     }
   }
@@ -438,18 +441,18 @@ function checkUiPort(ctx) {
 }
 
 function declaredUiPortFunctions(source) {
-  const clean = stripComments(source);
   const found = new Set();
-  const re = /(?:^|\n)[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*[ \t\*]+)+(ui_port_[A-Za-z0-9_]+)[ \t]*\([^;{}]*\)[ \t]*;/g;
-  for (const match of clean.matchAll(re)) found.add(match[1]);
+  for (const decl of scanCFunctionDeclarations(source, { namePattern: /^ui_port_[A-Za-z0-9_]+$/ })) {
+    found.add(decl.name);
+  }
   return [...found];
 }
 
 function definedFunctions(source) {
-  const clean = stripComments(source);
   const found = new Set();
-  const re = /\b(ui_port_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{/g;
-  for (const match of clean.matchAll(re)) found.add(match[1]);
+  for (const def of scanCFunctionDefinitions(source, { namePattern: /^ui_port_[A-Za-z0-9_]+$/ })) {
+    found.add(def.name);
+  }
   return found;
 }
 
@@ -602,7 +605,7 @@ function checkObjName(ctx) {
   const sources = walkSources(uiDir, new Set(['.c', '.h']));
   const users = [];
   for (const file of sources) {
-    const source = stripComments(readText(file) ?? '');
+    const source = stripCCommentsAndStrings(readText(file) ?? '');
     if (/\blv_obj_set_name\s*\(/.test(source)) {
       users.push(path.relative(uiDir, file).replace(/\\/g, '/'));
     }

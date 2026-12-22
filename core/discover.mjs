@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readConfig } from './config.mjs';
 import { readText } from './fsutil.mjs';
+import { stripCCommentsAndStrings } from './cscan.mjs';
 
 const COMMON_UI_DIRS = ['components/app_ui', 'components/ui', 'ui', 'main/ui'];
 const SKIP_DIRS = new Set(['build', 'node_modules', 'managed_components', 'test']);
@@ -98,9 +99,10 @@ function collectCallSites(files) {
   for (const file of files) {
     const text = readText(file);
     if (text === null) continue;
-    const re = /lv_(?:screen|scr)_load\s*\(\s*([A-Za-z_]\w*)\s*\(/g;
+    const clean = stripCCommentsAndStrings(text);
+    const re = /\blv_(?:screen|scr)_load\s*\(\s*([A-Za-z_]\w*)\s*\(/g;
     let match;
-    while ((match = re.exec(text)) !== null) sites.push({ name: match[1], file });
+    while ((match = re.exec(clean)) !== null) sites.push({ name: match[1], file });
   }
   return sites;
 }
@@ -110,9 +112,10 @@ function collectDefinitions(files) {
   for (const file of files) {
     const text = readText(file);
     if (text === null) continue;
-    const re = /lv_obj_t\s*\*\s*([A-Za-z_]\w*)\s*\(\s*(?:lv_obj_t\s*\*\s*\w*|void)\s*\)/g;
+    const clean = stripCCommentsAndStrings(text);
+    const re = /\blv_obj_t\s*\*\s*([A-Za-z_]\w*)\s*\(\s*(?:lv_obj_t\s*\*\s*\w*|void)\s*\)/g;
     let match;
-    while ((match = re.exec(text)) !== null) definitions.push({ name: match[1], file });
+    while ((match = re.exec(clean)) !== null) definitions.push({ name: match[1], file });
   }
   return definitions;
 }

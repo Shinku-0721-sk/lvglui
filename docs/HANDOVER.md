@@ -55,7 +55,9 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 
 | 文件/目录 | 职责 |
 | --- | --- |
-| `cli/lvglui.mjs` | CLI 入口。只做参数解析（`parseArgs`）、参数校验（`validationProblem`）、命令编排、退出码映射（`0` 成功 / `1` 构建渲染失败 / `2` 用法配置错误 / `3` 运行时 IO 错误）和文本/JSON 输出，**不复制核心逻辑**。包含 `render`/`build`/`watch`/`serve`/`preview`/`init`/`new`/`doctor`/`font *`/`dsh install`/`help`。 |
+| `cli/lvglui.mjs` | CLI 入口。只做参数解析（`parseArgs`）、参数校验（`validationProblem`）、命令编排、退出码映射（`0` 成功 / `1` 构建渲染失败 / `2` 用法配置错误 / `3` 运行时 IO 错误）和文本/JSON 输出，**不复制核心逻辑**。包含 `render`/`build`/`watch`/`serve`/`preview`/`init`/`new`/`doctor`/`font *`/`dsh install`/`help`（其中 `watch`/`serve` 实现已抽离至 `cli/watch.mjs` 与 `cli/serve.mjs`，并保留原导出转发）。 |
+| `cli/watch.mjs` | `lvglui watch` 命令与共用的 `extraWatchPaths` / `createProjectWatchers` 文件监听逻辑（防抖、watcher 错误容错、Windows 递归监听）。 |
+| `cli/serve.mjs` | `lvglui serve` HTTP + SSE 实时预览服务（独立 HTML 页面、`/shot.png`、`/events`、`/state`、端口占用自动 +1、子进程树清理）。 |
 | `cli/lvglui-mcp.mjs` | 通用标准 stdio 换行分隔 JSON-RPC 2.0 MCP Server（协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`），`package.json` 的 `bin` 暴露 `lvglui-mcp`（Windows 另有根目录 `lvglui-mcp.cmd`）。启动参数支持 `--project <dir>` / `--project=<dir>`、`--help`/`-h`；未知选项写 stderr 并退出 2，stdout 严格只输出 JSON-RPC。暴露 7 个工具：`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`。默认工程目录优先级：单次调用 `project` 参数 → 启动参数 `--project` → 环境变量 `LVGLUI_PROJECT` → Server cwd。 |
 | `skills/lvglui/SKILL.md` | 通用 AI Skill 唯一真源（含 frontmatter），工具名不写死客户端前缀；指导任意 MCP 客户端按“探测 → 编写 → 渲染 → 看图/树/内存 → 修正”的视觉验收闭环工作，并覆盖手势、字体、多页与工程边界。 |
 | `dsh/` | 可选 DeepSeek Harness 薄适配层：`lib/index.js` 直接读取顶层 `skills/lvglui/SKILL.md` 注册 skill（不再保存副本）；`cordis.patch.template.yml` 由 `dsh install` 渲染为被 `.gitignore` 忽略的 `cordis.patch.yml`，拉起同一个 `cli/lvglui-mcp.mjs`。 |
@@ -76,6 +78,8 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | **配置与构建** | `kconfig.mjs` | `sdkconfig` → `lv_conf.h` 翻译器。以 `lv_conf_template.h` 为白名单过滤，过滤 `BUILD_ONLY`、`DEPRECATED`（`LV_COLOR_DEPTH`）与空字符串宏；通过 `writeIfChanged` 避免无变化写盘触发全量重编。 |
 | | `toolchain.mjs` | 发现 `vcvars64.bat`、`cmake.exe`、`ninja.exe`。单项顺序：显式配置 → 环境变量（`LVGLUI_VCVARS`/`CMAKE`/`NINJA`）→ 自动发现（`VCINSTALLDIR`/`vswhere.exe`/`where.exe`/ESP-IDF tools 目录）。显式路径失效时不静默回退。 |
 | | `build.mjs` | 生成 `lvglui.cmake` 与 `build.cmd`，检测并清理过期 CMakeCache（`clearStaleCmakeCache`），获取构建锁后调用构建并写 UTF-8 `build.log`。编译前调用 `lvconf.mjs` 确保 `lv_conf.h` 存在（冷启动自动生成），`build.cmd` 把 vcvars 的探测输出重定向到 `tmp/vcvars.log`，成功构建的 stderr 保持干净。 |
+| | `lvconf.mjs` | 冷启动 `lv_conf.h` 准备与复用辅助模块（由 `build.mjs` / `render.mjs` 共用），确保无缓存首次构建也能生成与固件一致的预览配置。 |
+| | `cscan.mjs` | 零依赖轻量 C/CMake 词法扫描模块：基于状态机剥离注释与可选字符串（保留 `\r`/`\n` 与 1:1 字符偏移对齐），提供 `#include` 扫描、排除控制流关键字的 C 函数定义/声明扫描、`findFunctionBody` 与 `findCMakeKeyword`，供 `doctor`/`pages`/`discover`/`font` 共用。 |
 | | `buildlock.mjs` | 基于原子 `mkdir` 的跨进程目录锁 `<buildDir>/.build-lock` + `owner.json`（记录 pid/purpose/startedAt），死进程或超 10 分钟可回收。 |
 | | `diagnostics.mjs` | 解析 MSVC/GCC 编译与链接错误（含无行号的 `LNK2019` 和 `undefined reference`），归一化相对路径并附带中文修复建议（如平台头、`snprintf`、`ui_port_`）。 |
 | | `fsutil.mjs` | UTF-8 读取（无效序列自动回退 GBK）、原子临时文件 `writeIfChanged`、`sha256File`。 |
@@ -106,6 +110,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
   - `ui_dump_tree()` 递归导出控件树 JSON（深度上限 16、节点上限 500、文本截断 256 字节且按 UTF-8 边界安全截断）；可滚动对象（`LV_OBJ_FLAG_SCROLLABLE`）额外导出整数 `scrollX`/`scrollY`。
 - `host/shot_main.c`：无头渲染驱动。按 `--page` → `--scroll` → 预热 `--frames`（每帧 33 ms）→ 按 argv 顺序回放 `--tap` 与 `--gesture`（同一 32 步 / 330000 ms 预算；`--tap`/`--gesture` 与 `--tap-out`/`--gesture-out` 配对校验，两者 out 互斥且不与 `--list-pages` 同用；每步输出 `<scratch>/<step>.bin` + `<step>.json`）→ 打印 `mem ...` → 导出最终树和原始 RGB565 帧（由 Node 端编码更小的 PNG）。`--gesture` 机器格式：`tap,x,y,waitMs`、`longpress,x,y,holdMs,waitMs`、`swipe|drag,x1,y1,x2,y2,durationMs,waitMs`、`wait,waitMs`。
 - `host/preview_main.c`：纯 Win32 窗口壳（约 1431 行，不含 LVGL）。特性：整窗可拖拽、位置与置顶状态保存在 `preview-window.txt`、`Ctrl+Alt+T` 切换置顶、滚轮穿透到底层可滚容器、支持多页键盘导航（`PgUp`/`PgDn`/`←`/`→`/`1-9`）、首次启动后台捕获 `vcvars64.bat` 环境生成 `build-fast.cmd` 加速后续重编、与 Node 端共用 `.build-lock` 目录锁。
+- `host/path_utf8.c` & `host/path_utf8.h`：UTF-8 路径编解码与宽字符文件访问辅助模块（已纳入 `core/preview.mjs` 的 `LAUNCHER_SOURCES`）。
 
 ---
 

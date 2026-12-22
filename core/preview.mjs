@@ -96,6 +96,8 @@ export const LAUNCHER_SOURCES = [
   'host/shot_main.c',
   'host/png_write.c',
   'host/png_write.h',
+  'host/path_utf8.c',
+  'host/path_utf8.h',
   'host/ui.def',
 ];
 

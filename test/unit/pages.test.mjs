@@ -88,3 +88,31 @@ test('duplicate page names get distinct stems without reordering', () => {
   assert.deepEqual(pageFileStems(['home', 'home', 'Home', 'settings']),
     ['home', 'home-2', 'Home-3', 'settings']);
 });
+
+test('commented and string-literal ui_page_* definitions do not trigger the contract', (t) => {
+  const dir = tempDir(t);
+  const source = writeSource(dir, 'ui.c', `
+    /* int ui_page_count(void) { return 1; } */
+    // const char *ui_page_name(int index) { return "x"; }
+    const char *doc = "lv_obj_t *ui_page_show(int index, lv_obj_t *parent) { return NULL; }";
+  `);
+  const result = detectPages([source]);
+  assert.equal(result.supported, false);
+  assert.deepEqual(result.found, []);
+  assert.deepEqual(result.problems, []);
+});
+
+test('page signatures with inline comments are still detected', (t) => {
+  const dir = tempDir(t);
+  const source = writeSource(dir, 'ui.c', `
+    int ui_page_count(/* none */ void) { return 2; }
+    const char *ui_page_name(int idx) { return "home"; }
+    lv_obj_t *ui_page_show(
+      int idx,
+      lv_obj_t *parent
+    ) { return parent; }
+  `);
+  const result = detectPages([source]);
+  assert.equal(result.supported, true);
+  assert.deepEqual(result.problems, []);
+});
