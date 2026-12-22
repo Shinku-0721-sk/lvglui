@@ -13,6 +13,7 @@
  *            [--raw frame.bin] [--page N] [--list-pages pages.txt]
  *            [--scroll <y>|<name>=<y>|<...>=bottom]
  *            [--tap x,y,waitMs ... --tap-out <scratch-directory>]
+ *            [--gesture <spec> ... --gesture-out <scratch-directory>]
  *
  * `--page N` renders one page of the optional ui_page_* contract;
  * `--scroll` moves the page's scroll offset before the frames are sampled,
@@ -20,6 +21,16 @@
  * offset. `--list-pages` only writes the page names (one per line, render
  * order) and exits. Multi-page rendering runs one process per page: each run
  * gets a fresh LVGL engine, so no state leaks between pages.
+ *
+ * `--tap` and `--gesture` append to one ordered step list (at most 32 steps
+ * and 330000 ms of virtual time in total). Gesture specs are machine formats
+ * with no spaces:
+ *   tap,x,y,waitMs
+ *   longpress,x,y,holdMs,waitMs
+ *   swipe,x1,y1,x2,y2,durationMs,waitMs
+ *   drag,x1,y1,x2,y2,durationMs,waitMs
+ *   wait,waitMs
+ * Each step writes `<scratch>/<step>.bin` and `<scratch>/<step>.json`.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,12 +39,25 @@
 #include "png_write.h"
 
 #define FRAME_MS 33
-#define MAX_TAPS 32
+#define MAX_STEPS 32
 #define MAX_WAIT_MS (10000 * FRAME_MS)
+#define DRAG_SETTLE_MS (4 * FRAME_MS)
+
+enum {
+    STEP_TAP = 0,
+    STEP_LONGPRESS,
+    STEP_SWIPE,
+    STEP_DRAG,
+    STEP_WAIT,
+};
 
 typedef struct {
-    int x, y, wait_ms;
-} tap_t;
+    int type;
+    int x1, y1, x2, y2;
+    int hold_ms;
+    int duration_ms;
+    int wait_ms;
+} step_t;
 
 /* Only unsigned decimal fields; cap before multiplying to avoid overflow. */
 static int read_number(const char **spec, int limit, char delimiter, int *out)
@@ -52,11 +76,85 @@ static int read_number(const char **spec, int limit, char delimiter, int *out)
     return 1;
 }
 
-static int read_tap(const char *spec, tap_t *tap)
+static int read_tap(const char *spec, step_t *step)
 {
-    return read_number(&spec, LVGLUI_WIDTH - 1, ',', &tap->x)
-        && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &tap->y)
-        && read_number(&spec, MAX_WAIT_MS, '\0', &tap->wait_ms);
+    memset(step, 0, sizeof(*step));
+    step->type = STEP_TAP;
+    return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
+        && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
+        && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+}
+
+static int read_type(const char **spec, int *type)
+{
+    const char *p = *spec;
+    const char *comma = strchr(p, ',');
+    if(!comma) return 0;
+    size_t len = (size_t)(comma - p);
+    if(len == 3 && strncmp(p, "tap", 3) == 0) *type = STEP_TAP;
+    else if(len == 9 && strncmp(p, "longpress", 9) == 0) *type = STEP_LONGPRESS;
+    else if(len == 5 && strncmp(p, "swipe", 5) == 0) *type = STEP_SWIPE;
+    else if(len == 4 && strncmp(p, "drag", 4) == 0) *type = STEP_DRAG;
+    else if(len == 4 && strncmp(p, "wait", 4) == 0) *type = STEP_WAIT;
+    else return 0;
+    *spec = comma + 1;
+    return 1;
+}
+
+static int read_gesture(const char *spec, step_t *step)
+{
+    memset(step, 0, sizeof(*step));
+    if(!read_type(&spec, &step->type)) return 0;
+    switch(step->type) {
+        case STEP_TAP:
+            return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
+                && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
+                && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+        case STEP_LONGPRESS:
+            return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
+                && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
+                && read_number(&spec, MAX_WAIT_MS, ',', &step->hold_ms)
+                && step->hold_ms > 0
+                && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+        case STEP_SWIPE:
+        case STEP_DRAG:
+            return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
+                && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
+                && read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x2)
+                && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y2)
+                && read_number(&spec, MAX_WAIT_MS, ',', &step->duration_ms)
+                && step->duration_ms > 0
+                && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms)
+                && !(step->x1 == step->x2 && step->y1 == step->y2);
+        case STEP_WAIT:
+            return read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms)
+                && step->wait_ms > 0;
+    }
+    return 0;
+}
+
+/* Virtual time consumed by one step, including drag's settle frames. */
+static int step_advance_ms(const step_t *step)
+{
+    switch(step->type) {
+        case STEP_LONGPRESS:
+            return step->hold_ms + step->wait_ms;
+        case STEP_SWIPE:
+            return step->duration_ms + step->wait_ms;
+        case STEP_DRAG:
+            return step->duration_ms + DRAG_SETTLE_MS + step->wait_ms;
+        default:
+            return step->wait_ms;
+    }
+}
+
+static void tick_advance(int ms)
+{
+    while(ms >= FRAME_MS) {
+        ui_tick(FRAME_MS);
+        ms -= FRAME_MS;
+    }
+    if(ms > 0) ui_tick((uint32_t)ms);
 }
 
 static int write_raw(const char *path, const void *pixels, int w, int h)
@@ -116,8 +214,9 @@ int main(int argc, char **argv)
     const char *pages_path = NULL;
     const char *scroll_spec = NULL;
     const char *tap_out = NULL;
-    tap_t taps[MAX_TAPS];
-    int tap_count = 0, total_wait = 0;
+    const char *gesture_out = NULL;
+    step_t steps[MAX_STEPS];
+    int step_count = 0, total_wait = 0;
     int frames = 12;
     int page = -1;
 
@@ -130,24 +229,58 @@ int main(int argc, char **argv)
         else if(strcmp(argv[i], "--list-pages") == 0 && i + 1 < argc) pages_path = argv[++i];
         else if(strcmp(argv[i], "--scroll") == 0 && i + 1 < argc) scroll_spec = argv[++i];
         else if(strcmp(argv[i], "--tap") == 0) {
-            if(i + 1 >= argc || tap_count >= MAX_TAPS || !read_tap(argv[++i], &taps[tap_count])) {
-                fprintf(stderr, "invalid tap %d: expected in-bounds x,y,waitMs\n", tap_count + 1);
+            if(i + 1 >= argc) {
+                fprintf(stderr, "invalid tap %d: expected in-bounds x,y,waitMs\n", step_count + 1);
                 return 2;
             }
-            total_wait += taps[tap_count++].wait_ms;
+            const char *spec = argv[++i];
+            if(step_count >= MAX_STEPS || !read_tap(spec, &steps[step_count])) {
+                fprintf(stderr, "invalid tap %d: expected in-bounds x,y,waitMs\n", step_count + 1);
+                return 2;
+            }
+            total_wait += step_advance_ms(&steps[step_count]);
             if(total_wait > MAX_WAIT_MS) {
                 fprintf(stderr, "tap wait exceeds %d ms in total\n", MAX_WAIT_MS);
                 return 2;
             }
+            step_count++;
+        }
+        else if(strcmp(argv[i], "--gesture") == 0) {
+            if(i + 1 >= argc) {
+                fprintf(stderr, "invalid gesture %d: expected type,x,y,...\n", step_count + 1);
+                return 2;
+            }
+            const char *spec = argv[++i];
+            if(step_count >= MAX_STEPS || !read_gesture(spec, &steps[step_count])) {
+                fprintf(stderr, "invalid gesture %d: expected tap,x,y,waitMs | longpress,x,y,holdMs,waitMs | "
+                        "swipe|drag,x1,y1,x2,y2,durationMs,waitMs | wait,waitMs\n", step_count + 1);
+                return 2;
+            }
+            total_wait += step_advance_ms(&steps[step_count]);
+            if(total_wait > MAX_WAIT_MS) {
+                fprintf(stderr, "gesture duration exceeds %d ms in total\n", MAX_WAIT_MS);
+                return 2;
+            }
+            step_count++;
         }
         else if(strcmp(argv[i], "--tap-out") == 0) {
             if(i + 1 >= argc || argv[i + 1][0] == '\0') return 2;
             tap_out = argv[++i];
         }
+        else if(strcmp(argv[i], "--gesture-out") == 0) {
+            if(i + 1 >= argc || argv[i + 1][0] == '\0') return 2;
+            gesture_out = argv[++i];
+        }
     }
 
-    if((tap_count > 0) != (tap_out != NULL) || (tap_count > 0 && pages_path)) {
-        fprintf(stderr, "--tap and --tap-out must be used together, without --list-pages\n");
+    if(tap_out && gesture_out) {
+        fprintf(stderr, "--tap-out and --gesture-out cannot be used together\n");
+        return 2;
+    }
+    const char *step_out = tap_out ? tap_out : gesture_out;
+    if((step_count > 0) != (step_out != NULL) || (step_count > 0 && pages_path)) {
+        fprintf(stderr, "--tap/--gesture and --tap-out/--gesture-out must be used together, "
+                "without --list-pages\n");
         return 2;
     }
     if(pages_path) return list_pages(pages_path);
@@ -167,20 +300,39 @@ int main(int argc, char **argv)
         return 2;
     }
     for(int i = 0; i < frames; ++i) ui_tick(FRAME_MS);
-    for(int i = 0; i < tap_count; ++i) {
-        if(ui_tap(taps[i].x, taps[i].y) != 0) {
-            fprintf(stderr, "cannot inject tap %d\n", i + 1);
+    for(int i = 0; i < step_count; ++i) {
+        const step_t *step = &steps[i];
+        int ok = 0;
+        switch(step->type) {
+            case STEP_TAP:
+                ok = ui_tap(step->x1, step->y1) == 0;
+                if(ok) tick_advance(step->wait_ms);
+                break;
+            case STEP_LONGPRESS:
+                ok = ui_longpress(step->x1, step->y1, step->hold_ms) == 0;
+                if(ok) tick_advance(step->wait_ms);
+                break;
+            case STEP_SWIPE:
+                ok = ui_swipe(step->x1, step->y1, step->x2, step->y2, step->duration_ms, 0) == 0;
+                if(ok) tick_advance(step->wait_ms);
+                break;
+            case STEP_DRAG:
+                ok = ui_swipe(step->x1, step->y1, step->x2, step->y2,
+                              step->duration_ms, DRAG_SETTLE_MS) == 0;
+                if(ok) tick_advance(step->wait_ms);
+                break;
+            case STEP_WAIT:
+                ui_wait(step->wait_ms);
+                ok = 1;
+                break;
+        }
+        if(!ok) {
+            fprintf(stderr, "cannot inject step %d\n", i + 1);
             ui_detach();
             return 1;
         }
-        int remaining = taps[i].wait_ms;
-        while(remaining >= FRAME_MS) {
-            ui_tick(FRAME_MS);
-            remaining -= FRAME_MS;
-        }
-        if(remaining > 0) ui_tick((uint32_t)remaining);
-        if(capture_tap(tap_out, i + 1) != 0) {
-            fprintf(stderr, "cannot write tap %d framebuffer\n", i + 1);
+        if(capture_tap(step_out, i + 1) != 0) {
+            fprintf(stderr, "cannot write step %d framebuffer\n", i + 1);
             ui_detach();
             return 1;
         }

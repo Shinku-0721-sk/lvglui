@@ -119,7 +119,7 @@ void  ui_port_set_relay(bool on);
 > 扫 main 时还没有人引用 `ui_port_*`，那个 .obj 不会被拉进来，后面 app_ui 需要时就报
 > `undefined reference to 'ui_port_get_temperature'`。放进独立组件 `ui_port`（app_ui 依赖它）才对。
 
-控件命名用 `lv_obj_set_name(obj, "val_temp")`（预览 `lv_conf.h` 强制开启 `LV_USE_OBJ_NAME`；固件侧也要开），渲染时 `tree.json` 和 PNG 一起给你。`tree.json` 里的 `x`/`y` 相对父容器，`absX`/`absY` 是相对屏幕的绝对坐标。若控件内容超出自身盒子、或子控件落在不滚动/不 overflow 的父容器之外，`render` 会在 `diagnostics.warnings` 里给出 `[clip] ...`，先看它再调布局。
+控件命名用 `lv_obj_set_name(obj, "val_temp")`（预览 `lv_conf.h` 强制开启 `LV_USE_OBJ_NAME`；固件侧也要开），渲染时 `tree.json` 和 PNG 一起给你。`tree.json` 里的 `x`/`y` 相对父容器，`absX`/`absY` 是相对屏幕的绝对坐标；可滚动控件还带 `scrollX`/`scrollY`（当前滚动偏移，像素）。若控件内容超出自身盒子、或子控件落在不滚动/不 overflow 的父容器之外，`render` 会在 `diagnostics.warnings` 里给出 `[clip] ...`，先看它再调布局。
 
 **AI 的编辑边界**：`ui_port.h` 只允许追加声明（不改已有签名/类型），`ui_port_stub.c` 只允许改 `#ifdef LVGLUI_HOST` 内的预览桩，`ui_port_impl.c` 只读。AI 需要新 getter 时应报告“固件需在 `ui_port_impl.c` 补哪一行”，而不是替用户实现业务；`doctor` 会检查头文件声明与实现是否漂移，缺实现时明确提示固件会链接失败，并在 `writable` / `appendOnly` / `readonly` 三项里打印这份边界清单（约定，不是强制）。
 
@@ -236,6 +236,8 @@ FreeType 不生成 `.c` 字库，工程体积小，但运行时占 RAM、首次�
 - `--no-build`：复用已有 `shot.exe`（shot 缺失时会自动构建）
 - `--page <name|n>`：`render` 只渲染某一页；`preview` 用它作为启动页（页名，或从 1 开始的页号；需要 `ui_page_*` 契约）
 - `--scroll <spec>`：`render` 先滚动再截图，写入 `meta.json.scroll`；`120` 滚当前屏第一个可竖滚对象，`name=120` 指定控件，`name=bottom`/`name=top` 跳到端点（需要控件设置 `lv_obj_set_name`）；不能和 `--all-pages` 同用
+- `--tap <x,y[,Nf|Nms]>`：`render` 按绝对坐标点击序列；可按顺序重复，不能和 `--all-pages` 同用
+- `--gesture <spec>`：`render` 执行高层手势（`tap`/`longpress`/`swipe`/`drag`/`wait`），可与 `--tap` 按 argv 顺序混排；时长用 `<N>f` 或 `<N>ms`；不能和 `--all-pages` 同用
 - `--max-heap-pct <1-100>`：`render` 后检查 LVGL 堆使用率，超过上限时 `meta.budget.exceeded` 为 `true`（退出码仍 0，供 MCP/skill 判定“先优化再交付”）；不能和 `--all-pages` 同用
 - `--stop`：关闭本工具启动的预览窗口（只用于 `preview`；MCP 用 `preview_ui { stop: true }`）
 - `--all-pages`：渲染所有页，另出 `shot-sheet.png` 总览
@@ -254,7 +256,7 @@ FreeType 不生成 `.c` 字库，工程体积小，但运行时占 RAM、首次�
 
 退出码：`0` 成功，`1` 构建/渲染失败，`2` 用法/配置错误，`3` 运行时/IO 错误。
 
-### 无头点击序列
+### 无头点击与手势序列
 
 ```powershell
 lvglui render --tap 120,80,2f --tap 40,200,100ms --json
@@ -264,7 +266,30 @@ lvglui render --tap 120,80,2f --tap 40,200,100ms --json
 
 每步等待结束后输出 `taps/step-N.png` 和 `taps/step-N.json`；`shot.png` / `tree.json` 对应最后一步。`meta.json` 和 CLI JSON 的 `interaction.steps` 记录坐标、虚拟点击时间 `atMs`、截图时间 `captureMs`、等待时间、相对输出路径和 PNG 哈希。MCP `render_ui` 使用 `taps: [{"x":120,"y":80,"waitFrames":2},{"x":40,"y":200,"waitMs":100}]`，返回最终 PNG 和同一份记录；中间文件保存在输出目录。
 
-一轮最多 32 次点击，总等待最多 330000 ms；不能与 `--all-pages` 同用。记录表示输入已送入 LVGL，不保证命中可点击控件或触发业务动作；页面切换动画也可能暂时屏蔽输入。当前只支持无头点击，不支持实时预览鼠标点击、拖拽、长按或 `ui_port` 状态注入。若复用的 `shot.exe` 无点击支持，去掉 `--no-build` 重编。
+一轮最多 32 次点击，总等待最多 330000 ms；不能与 `--all-pages` 同用。记录表示输入已送入 LVGL，不保证命中可点击控件或触发业务动作；页面切换动画也可能暂时屏蔽输入。实时预览窗口仍不接收鼠标点击/手势，也不支持 `ui_port` 状态注入。若复用的 `shot.exe` 无点击/手势支持，去掉 `--no-build` 重编（纯 `--tap` 序列仍兼容旧的 `--tap` 协议）。
+
+#### 5 种高层手势（`--gesture` / MCP `gestures`）
+
+```powershell
+lvglui render --gesture longpress:185,80,600ms,200ms --json
+lvglui render --gesture drag:145,28,225,28,330ms
+lvglui render --gesture swipe:70,190,70,50 --gesture wait:300ms
+lvglui render --tap 70,302 --gesture wait:200ms
+```
+
+手势解析与时间预算校验在 `core/gestures.mjs`；坐标仍是屏幕绝对像素，时长统一写成 `<N>f`（N×33 ms）或 `<N>ms`：
+
+- `tap:<x>,<y>[,<wait>]`：点击；`wait` 默认 0。
+- `longpress:<x>,<y>[,<hold>][,<wait>]`：按住触发 `LV_EVENT_LONG_PRESSED`；`hold` 默认 600 ms（传值必须 >0），`wait` 默认 0。
+- `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`：快速滑动/甩动，`dur` 默认 200 ms；到达终点直接松手保留速度，用于 `LV_EVENT_GESTURE` 方向手势或可滚动容器惯性。
+- `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`：精准拖拽，`dur` 默认 330 ms；线性插值到达终点后原地按住 132 ms（4 帧 `settleMs`）让 LVGL 的 scroll throw 归零再松手，适合拖滑块或把容器稳定滚到固定偏移。
+- `wait:<dur>`：仅推进虚拟时钟并截图，`dur` 必填且必须 >0，不创建/触碰虚拟指针。
+
+起终点不能重合；`--tap` 与 `--gesture` 按 argv 顺序交错混排（单次合计 1..32 步）；整条序列总虚拟时间增量 ≤ 330000 ms（`drag` 计入 132 ms settle）；不能与 `--all-pages` 同用。每步在 `wait` 结束后输出 `taps/step-N.png` + `taps/step-N.json`，`meta.interaction.steps[]` 带 `type`、坐标、时长字段（`holdFrames?`/`holdMs`、`durationFrames?`/`durationMs`、`waitFrames?`/`waitMs`、`drag` 的 `settleMs: 132`）、`atMs`、手势的 `releaseMs`、`captureMs`、`png`/`tree` 与 `sha256`。
+
+MCP `render_ui` 用 `gestures` 数组传同构的扁平对象（`{type:"longpress",x:120,y:80,holdMs:600}`、`{type:"swipe",x1:70,y1:190,x2:70,y2:50,durationFrames:6}`、`{type:"drag",...}`、`{type:"wait",waitMs:200}`），同一时长对（如 `waitFrames`/`waitMs`）互斥；`taps` 与 `gestures` 不能同时传（同时传返回 `stage: "taps"`）。
+
+`tree.json` 里可滚动控件会导出整数 `scrollX`/`scrollY`（LVGL 当前滚动偏移）。配合 `swipe`/`drag` 与 `wait` 可独立验证输入效果：`drag` 后接 `wait:300ms` 偏移保持不变（已消惯性），`swipe` 后接 `wait:300ms` 偏移通常继续增大（惯性）；长按/滑动方向看命名控件的 `text` 是否变化。手势能力编进 `shot.exe`：沿用旧二进制时 `rebuild:false` 会以 `stage: "taps"` 失败并提示重编；纯 `--tap` 序列仍走原 `--tap`/`--tap-out` 协议兼容老二进制。
 
 ### 实时预览的细节
 
@@ -325,7 +350,7 @@ skill 的约束是文字约定：只改 `uiDir`（含同级的 `ui_port` 组件�
 
 ## 限制
 
-- **静态**渲染 + 控件树；交互方面仅 `render --tap` 支持无头按绝对坐标点击序列（见“无头点击序列”）。滑动/拖拽/长按、控件级定位与 `ui_port` 状态注入都不在 1.x 范围内，留到 2.0；实时 `preview` 窗口仍不接收鼠标点击。点击能力编进 `shot.exe`：沿用未支持 taps 的旧二进制时，底层 `shot.exe` 会忽略参数且正常退出，但 `render`/CLI/MCP 拿不到每步产物，会以 `stage: taps` 失败并提示重编——不会报成功
+- **静态**渲染 + 控件树；交互支持无头 `render --tap` 点击序列与 `render --gesture` 高层手势（`tap`/`longpress`/`swipe`/`drag`/`wait`，见“无头点击与手势序列”），MCP 对应 `taps`/`gestures`。控件级定位（需自己从 `tree` 的 `absX`/`absY` 换算坐标）与 `ui_port` 状态注入仍不在范围内；实时 `preview` 窗口不接收鼠标点击/手势。点击与手势能力编进 `shot.exe`：沿用未支持 gestures 的旧二进制时，`render`/CLI/MCP 拿不到每步产物，会以 `stage: taps` 失败并提示重编——不会报成功
 - 只支持 **16bit** 色深
 - Windows + ESP-IDF 6.x + LVGL 9.x
 - 不拉 LVGL 组件、不配 component manager、不搭显示/触摸 BSP
@@ -338,8 +363,8 @@ skill 的约束是文字约定：只改 `uiDir`（含同级的 `ui_port` 组件�
 
 - **主题**：host 不硬编码主题，`lv_display_create()` 会按 `LV_USE_THEME_DEFAULT / SIMPLE / MONO` 自己选，和固件一致。工程如果在 UI 入口里调用 `lv_display_set_theme()`，两边同样生效；如果固件是在 BSP 初始化时才换主题、而 host 看不到那段代码，请把它挪进 `ui_start()` / `ui_theme_init()`，否则默认样式的按钮、滑杆、开关等会和固件不同
 - **字体**：开了 `font` 特性后 host 会自动应用生成的字体；固件必须也调用同一处 `lvglui_apply_font()`（模板的 `ui_theme.c` 已自动挂钩）
-- **静态时刻**：默认的 12 帧 × 33ms 采样的是"启动后稳定画面"。动画、定时器触发后的中间状态，取决于固件真实毫秒，不在逐像素保证范围内。`--tap` 的每一步同理：`captureMs` 是虚拟时间，那一刻还没跑完的回调或动画不会出现在截图里
-- **点击产物**：只有用支持 taps 的 host 源码编出的 `shot.exe` 才会回放点击。用 `--no-build` 复用旧产物时，`shot.exe` 本身可能忽略 `--tap` 并照常退出，但 `render` 会检查本次新建 scratch 里的每步产物，缺一个就以 `stage: taps` 失败（`--no-build` 下错误里会提示重编）；MCP 用 `rebuild:true` 重编。`render --tap` 的产物先在输出目录内的私有 `.stage-*` 目录准备齐全，再一次性发布（`meta.json` 最后），所以这一次调用失败（`stage: taps/encode/tree/publish` 等）时，输出目录里上一次成功的那套 `shot.png`/`tree.json`/`meta.json`/`taps/step-N.*` 逐字节保持不变，不会被当成"新版残留"；序列变短时超出的旧 `step-N.*` 在发布阶段清理。发布失败会回滚已发布文件并报告恢复位置，恢复不了的部分（例如备份丢失）会明确写出而不是仍称成功。这个保证只覆盖单次调用正常结束或失败后可恢复的情况，不是进程崩溃、断电或第二个写入者并发读写下的事务保证
+- **静态时刻**：默认的 12 帧 × 33ms 采样的是"启动后稳定画面"。动画、定时器触发后的中间状态，取决于固件真实毫秒，不在逐像素保证范围内。`--tap`/`--gesture` 的每一步同理：`captureMs` 是虚拟时间，那一刻还没跑完的回调或动画不会出现在截图里
+- **点击/手势产物**：只有用支持 taps/gestures 的 host 源码编出的 `shot.exe` 才会回放点击与手势。用 `--no-build` 复用旧产物时，`shot.exe` 本身可能忽略 `--tap`/`--gesture` 并照常退出，但 `render` 会检查本次新建 scratch 里的每步产物，缺一个就以 `stage: taps` 失败（`--no-build` 下错误里会提示重编）；MCP 用 `rebuild:true` 重编。`render --tap`/`--gesture` 的产物先在输出目录内的私有 `.stage-*` 目录准备齐全，再一次性发布（`meta.json` 最后），所以这一次调用失败（`stage: taps/encode/tree/publish` 等）时，输出目录里上一次成功的那套 `shot.png`/`tree.json`/`meta.json`/`taps/step-N.*` 逐字节保持不变，不会被当成"新版残留"；序列变短时超出的旧 `step-N.*` 在发布阶段清理。发布失败会回滚已发布文件并报告恢复位置，恢复不了的部分（例如备份丢失）会明确写出而不是仍称成功。这个保证只覆盖单次调用正常结束或失败后可恢复的情况，不是进程崩溃、断电或第二个写入者并发读写下的事务保证
 - **显示参数**：host 固定 RGB565、按 `--width/--height` 或 sdkconfig 的分辨率渲染；旋转、字节序交换、面板 gamma/背光属于硬件行为，不在渲染保证范围内
 
 同一台机器、同一套工具链下，SHA-256 基线保证可重复；换 MSVC 版本或换机器时，浮点/渲染细节可能变化，跨机器对比请留容差。

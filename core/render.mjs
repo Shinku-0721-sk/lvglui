@@ -22,6 +22,7 @@ import { fontStatus, previewOverrides } from './font.mjs';
 import { detectPages, pageFileStems } from './pages.mjs';
 import { composeSheet } from './sheet.mjs';
 import { FRAME_MS, normalizeTaps } from './taps.mjs';
+import { DRAG_SETTLE_MS, normalizeGestures, shotGestureArg } from './gestures.mjs';
 import { checkManagedDirs, publishBundle } from './publish.mjs';
 
 const DEFAULT_FRAMES = 12;
@@ -34,32 +35,108 @@ function writePng(file, png) {
   fs.renameSync(tmp, file);
 }
 
-function captureSteps(scratch, outDir, taps, geometry, initialFrames) {
+// Build the per-step interaction record. `atMs` is the virtual time when the
+// step starts; `releaseMs` is when the pointer is released (gestures) and
+// `captureMs` is when the post-step wait ends and the snapshot is taken.
+function stepRecord(step, number, atMs, artifacts) {
+  if (step.type === 'tap') {
+    const captureMs = atMs + step.waitMs;
+    return {
+      step: number,
+      type: 'tap',
+      x: step.x,
+      y: step.y,
+      ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
+      waitMs: step.waitMs,
+      atMs,
+      captureMs,
+      ...artifacts,
+    };
+  }
+  if (step.type === 'longpress') {
+    const releaseMs = atMs + step.holdMs;
+    const captureMs = releaseMs + step.waitMs;
+    return {
+      step: number,
+      type: 'longpress',
+      x: step.x,
+      y: step.y,
+      ...(step.holdFrames !== undefined && { holdFrames: step.holdFrames }),
+      holdMs: step.holdMs,
+      ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
+      waitMs: step.waitMs,
+      atMs,
+      releaseMs,
+      captureMs,
+      ...artifacts,
+    };
+  }
+  if (step.type === 'swipe' || step.type === 'drag') {
+    const settleMs = step.type === 'drag' ? DRAG_SETTLE_MS : 0;
+    const releaseMs = atMs + step.durationMs + settleMs;
+    const captureMs = releaseMs + step.waitMs;
+    return {
+      step: number,
+      type: step.type,
+      x1: step.x1,
+      y1: step.y1,
+      x2: step.x2,
+      y2: step.y2,
+      ...(step.durationFrames !== undefined && { durationFrames: step.durationFrames }),
+      durationMs: step.durationMs,
+      ...(step.type === 'drag' && { settleMs: DRAG_SETTLE_MS }),
+      ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
+      waitMs: step.waitMs,
+      atMs,
+      releaseMs,
+      captureMs,
+      ...artifacts,
+    };
+  }
+  if (step.type === 'wait') {
+    const captureMs = atMs + step.waitMs;
+    return {
+      step: number,
+      type: 'wait',
+      ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
+      waitMs: step.waitMs,
+      atMs,
+      captureMs,
+      ...artifacts,
+    };
+  }
+  throw new Error(`step ${number}: unknown gesture type ${JSON.stringify(step.type)}`);
+}
+
+function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
   const stepDir = path.join(outDir, 'taps');
   fs.mkdirSync(stepDir, { recursive: true });
   let atMs = initialFrames * FRAME_MS;
-  const steps = taps.map((tap, i) => {
-    const step = i + 1;
-    const png = `taps/step-${step}.png`;
-    const tree = `taps/step-${step}.json`;
-    const rawTree = path.join(scratch, `${step}.json`);
-    if (!readTree(rawTree)) throw new Error(`tap ${step}: widget tree missing or unreadable`);
-    const frame = encodeRgb565Png(fs.readFileSync(path.join(scratch, `${step}.bin`)), geometry.width, geometry.height);
+  const stepsOut = steps.map((step, i) => {
+    const stepNumber = i + 1;
+    const png = `taps/step-${stepNumber}.png`;
+    const tree = `taps/step-${stepNumber}.json`;
+    const rawTree = path.join(scratch, `${stepNumber}.json`);
+    if (!readTree(rawTree)) {
+      throw new Error(`step ${stepNumber} (${step.type}): widget tree missing or unreadable`);
+    }
+    const frame = encodeRgb565Png(
+      fs.readFileSync(path.join(scratch, `${stepNumber}.bin`)),
+      geometry.width,
+      geometry.height,
+    );
     writePng(path.join(outDir, png), frame);
     fs.copyFileSync(rawTree, path.join(outDir, tree));
-    const captureMs = atMs + tap.waitMs;
-    const record = {
-      step, ...tap, atMs, captureMs, png, tree,
-      sha256: createHash('sha256').update(frame).digest('hex'),
-    };
-    atMs = captureMs;
+    const sha256 = createHash('sha256').update(frame).digest('hex');
+    const record = stepRecord(step, stepNumber, atMs, { png, tree, sha256 });
+    atMs = record.captureMs;
     return record;
   });
   for (const file of fs.readdirSync(stepDir)) {
     const match = /^step-(\d+)\.(?:png|json)$/.exec(file);
-    if (match && Number(match[1]) > taps.length) fs.rmSync(path.join(stepDir, file));
+    if (match && Number(match[1]) > steps.length) fs.rmSync(path.join(stepDir, file));
   }
-  return { initialFrames, frameMs: FRAME_MS, steps };
+  return { initialFrames, frameMs: FRAME_MS, steps: stepsOut };
 }
 
 function emptyDiagnostics() {
@@ -331,8 +408,11 @@ export function firstBuildError(log, diagnostics) {
 /**
  * @param {object} ctx shared project context from `loadContext`
  * @param {{frames?: number, rebuild?: boolean, outDir?: string,
- *   taps?: {x: number, y: number, waitFrames?: number, waitMs?: number}[]}} [options]
- *   `rebuild:false` reuses an existing shot.exe; a missing shot.exe still builds
+ *   taps?: {x: number, y: number, waitFrames?: number, waitMs?: number}[],
+ *   gestures?: object[]}} [options]
+ *   `taps` and `gestures` are mutually exclusive; a gesture step is one of the
+ *   five typed steps from core/gestures.mjs. `rebuild:false` reuses an existing
+ *   shot.exe; a missing shot.exe still builds
  * @returns {{ok: boolean, png: Buffer|null, pngPath: string|null,
  *   tree: object|null, treePath: string|null, meta: object|null,
  *   metaPath: string|null, diagnostics: object, names: string[],
@@ -384,14 +464,22 @@ export function renderProject(ctx, options = {}) {
   const invalid = requiredContext(ctx);
   if (invalid) return fail('ctx', invalid);
 
-  let taps;
+  const hasTaps = opts.taps !== undefined;
+  const hasGestures = opts.gestures !== undefined;
+  if (hasTaps && hasGestures) {
+    return fail('taps', 'taps and gestures cannot be combined; pass only one');
+  }
+  let steps;
   try {
-    taps = normalizeTaps(opts.taps, ctx.display);
+    steps = hasGestures
+      ? normalizeGestures(opts.gestures, ctx.display)
+      : normalizeTaps(opts.taps, ctx.display).map((tap) => ({ type: 'tap', ...tap }));
   } catch (e) {
     return fail('taps', e.message);
   }
-  if (taps.length > 0 && opts.allPages === true) {
-    return fail('taps', 'taps cannot be combined with --all-pages; render one page at a time');
+  if (steps.length > 0 && opts.allPages === true) {
+    const what = hasGestures ? 'gestures' : 'taps';
+    return fail('taps', `${what} cannot be combined with --all-pages; render one page at a time`);
   }
 
   const outDirOption = opts.outDir ?? ctx.outDir;
@@ -542,11 +630,11 @@ export function renderProject(ctx, options = {}) {
   }
 
   // A stale tree would let `--tree` silently failing pass on old state, so the
-  // tree (and the raw framebuffer) must be produced fresh by this run. A taps
-  // render is excluded: its artifacts are staged privately and published
+  // tree (and the raw framebuffer) must be produced fresh by this run. A
+  // interaction render is excluded: its artifacts are staged privately and published
   // together, so clearing the previous successful bundle here would destroy it
   // before this run has produced anything.
-  if (taps.length === 0) {
+  if (steps.length === 0) {
     try {
       fs.rmSync(treePath, { force: true });
       fs.rmSync(rawPath, { force: true });
@@ -819,12 +907,12 @@ export function renderProject(ctx, options = {}) {
     return result;
   }
 
-  // A taps render prepares every managed file inside a private stage
+  // An interaction render prepares every managed file inside a private stage
   // directory and publishes them in one step, so a failure leaves the previous
   // successful bundle exactly as it was. Static renders keep writing straight
   // to outDir: their behaviour, files and meta shape are unchanged.
   let stageRoot = null;
-  if (taps.length > 0) {
+  if (steps.length > 0) {
     try {
       // mkdtemp keeps the stage on the same volume as outDir (rename needs
       // that) and never collides with a concurrent or earlier run.
@@ -852,10 +940,18 @@ export function renderProject(ctx, options = {}) {
   let geometry;
   let interaction = null;
   try {
-    if (taps.length > 0) {
+    if (steps.length > 0) {
       scratch = fs.mkdtempSync(path.join(ctx.buildDir, '.tap-'));
-      shotArgs.push('--tap-out', scratch);
-      for (const { x, y, waitMs } of taps) shotArgs.push('--tap', `${x},${y},${waitMs}`);
+      if (steps.every((step) => step.type === 'tap')) {
+        // Keep the original protocol for tap-only sequences so an older
+        // shot.exe that only knows --tap keeps working unchanged.
+        shotArgs.push('--tap-out', scratch);
+        for (const { x, y, waitMs } of steps) shotArgs.push('--tap', `${x},${y},${waitMs}`);
+      }
+      else {
+        shotArgs.push('--gesture-out', scratch);
+        for (const step of steps) shotArgs.push('--gesture', shotGestureArg(step));
+      }
     }
     shot = shotRun(shotPath, shotArgs);
     result.shotMs = shot.elapsed;
@@ -876,11 +972,11 @@ export function renderProject(ctx, options = {}) {
     }
     if (scratch) {
       const started = Date.now();
-      interaction = captureSteps(scratch, stagedOutDir, taps, geometry, frameCount);
+      interaction = captureSteps(scratch, stagedOutDir, steps, geometry, frameCount);
       result.encodeMs += Date.now() - started;
     }
   } catch (e) {
-    const hint = rebuild ? '' : ' Rebuild shot.exe if it predates tap support.';
+    const hint = rebuild ? '' : ' Rebuild shot.exe if it predates tap/gesture support.';
     return fail('taps', `${e.message}.${hint}`, mergeWarnings(result.diagnostics, warnings));
   } finally {
     if (scratch) {
@@ -1109,7 +1205,7 @@ export function renderProject(ctx, options = {}) {
     }
     stageCleanup = null;
   }
-  if (taps.length === 0) {
+  if (steps.length === 0) {
     try {
       fs.rmSync(rawPath, { force: true });
     } catch {

@@ -158,6 +158,12 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count)
             lv_obj_has_flag(obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE) ? "true" : "false",
             lv_obj_has_flag(obj, LV_OBJ_FLAG_SCROLLABLE) ? "true" : "false",
             lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) ? "true" : "false");
+    /* Scroll offsets let an agent verify drag/swipe effects on scrollable
+       containers without guessing from pixel diffs. */
+    if(lv_obj_has_flag(obj, LV_OBJ_FLAG_SCROLLABLE)) {
+        fprintf(f, ",\"scrollX\":%d,\"scrollY\":%d",
+                (int)lv_obj_get_scroll_x(obj), (int)lv_obj_get_scroll_y(obj));
+    }
 
     if(strcmp(cls_name, "lv_label") == 0) {
         const char * text = lv_label_get_text(obj);
@@ -435,17 +441,34 @@ static void pointer_read(lv_indev_t * indev, lv_indev_data_t * data)
     data->state = s_pointer_state;
 }
 
-int ui_tap(int x, int y)
+static lv_indev_t * ensure_pointer(void)
 {
-    if(!s_attached || x < 0 || x >= s_width || y < 0 || y >= s_height) return -1;
     if(!s_pointer) {
         s_pointer = lv_indev_create();
-        if(!s_pointer) return -1;
+        if(!s_pointer) return NULL;
         lv_indev_set_type(s_pointer, LV_INDEV_TYPE_POINTER);
         lv_indev_set_display(s_pointer, s_disp);
         lv_indev_set_read_cb(s_pointer, pointer_read);
         lv_indev_set_mode(s_pointer, LV_INDEV_MODE_EVENT);
     }
+    return s_pointer;
+}
+
+/* Advance the virtual clock in the same 33 ms cadence as the renderer,
+   sending the remaining partial tick as one final frame. */
+static void tick_advance(int ms)
+{
+    while(ms >= 33) {
+        ui_tick(33);
+        ms -= 33;
+    }
+    if(ms > 0) ui_tick((uint32_t)ms);
+}
+
+int ui_tap(int x, int y)
+{
+    if(!s_attached || x < 0 || x >= s_width || y < 0 || y >= s_height) return -1;
+    if(!ensure_pointer()) return -1;
 
     /* Hit-test current layout; dispatch both samples without elapsed time. */
     lv_obj_update_layout(lv_screen_active());
@@ -457,6 +480,90 @@ int ui_tap(int x, int y)
     lv_indev_read(s_pointer);
     ui_tick(0);
     return 0;
+}
+
+int ui_longpress(int x, int y, int hold_ms)
+{
+    if(!s_attached || x < 0 || x >= s_width || y < 0 || y >= s_height) return -1;
+    if(hold_ms <= 0) return -1;
+    if(!ensure_pointer()) return -1;
+
+    lv_obj_update_layout(lv_screen_active());
+    s_pointer_point.x = x;
+    s_pointer_point.y = y;
+    s_pointer_state = LV_INDEV_STATE_PRESSED;
+    lv_indev_read(s_pointer);
+
+    /* While pressed, the 33 ms read timer resumes and samples the pointer
+       automatically; long-press timing is derived from those timestamps. */
+    tick_advance(hold_ms);
+
+    /* A trailing partial tick did not run the 33 ms read timer; sample once
+       more at exactly hold_ms so a long-press threshold lands on time. */
+    if(hold_ms % 33 != 0) lv_indev_read(s_pointer);
+
+    s_pointer_state = LV_INDEV_STATE_RELEASED;
+    lv_indev_read(s_pointer);
+    ui_tick(0);
+    return 0;
+}
+
+int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms)
+{
+    if(!s_attached) return -1;
+    if(x1 < 0 || x1 >= s_width || y1 < 0 || y1 >= s_height) return -1;
+    if(x2 < 0 || x2 >= s_width || y2 < 0 || y2 >= s_height) return -1;
+    if(x1 == x2 && y1 == y2) return -1;
+    if(duration_ms <= 0 || settle_ms < 0) return -1;
+    if(!ensure_pointer()) return -1;
+
+    lv_obj_update_layout(lv_screen_active());
+    s_pointer_point.x = x1;
+    s_pointer_point.y = y1;
+    s_pointer_state = LV_INDEV_STATE_PRESSED;
+    lv_indev_read(s_pointer);
+
+    int frame = 33;
+    int full = duration_ms / frame;
+    int rem = duration_ms % frame;
+    if(full >= 1) {
+        for(int i = 1; i <= full; i++) {
+            if(i == full) {
+                s_pointer_point.x = x2;
+                s_pointer_point.y = y2;
+            }
+            else {
+                s_pointer_point.x = (lv_coord_t)(x1 + (int)(((long long)(x2 - x1) * i) / full));
+                s_pointer_point.y = (lv_coord_t)(y1 + (int)(((long long)(y2 - y1) * i) / full));
+            }
+            ui_tick((uint32_t)frame);
+        }
+        /* Keep the endpoint without an extra zero-velocity read here: a fast
+           swipe keeps its velocity for the release (inertia / gesture). */
+        if(rem > 0) ui_tick((uint32_t)rem);
+    }
+    else {
+        s_pointer_point.x = x2;
+        s_pointer_point.y = y2;
+        ui_tick((uint32_t)duration_ms);
+        lv_indev_read(s_pointer);
+    }
+
+    if(settle_ms > 0) {
+        /* Holding still at the endpoint for >99 ms lets LVGL's scroll throw
+           vector decay to zero, so release does not fling the container. */
+        tick_advance(settle_ms);
+    }
+
+    s_pointer_state = LV_INDEV_STATE_RELEASED;
+    lv_indev_read(s_pointer);
+    ui_tick(0);
+    return 0;
+}
+
+void ui_wait(int wait_ms)
+{
+    if(wait_ms > 0) tick_advance(wait_ms);
 }
 
 /* 内存：预览与固件共用 LVGL 的 builtin 堆（lv_conf.h 的 LV_MEM_SIZE），

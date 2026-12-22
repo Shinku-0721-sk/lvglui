@@ -8,7 +8,8 @@ import fs from 'node:fs';
 
 const KEPT_FIELDS = [
   'name', 'cls', 'x', 'y', 'w', 'h', 'absX', 'absY',
-  'selfW', 'selfH', 'overflow', 'scrollable', 'hidden', 'text', 'value', 'checked',
+  'selfW', 'selfH', 'overflow', 'scrollable', 'scrollX', 'scrollY', 'hidden',
+  'text', 'value', 'checked',
 ];
 
 function isObject(value) {

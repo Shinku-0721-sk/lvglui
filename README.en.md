@@ -140,7 +140,8 @@ void  ui_port_set_relay(bool on);
 
 Name widgets with `lv_obj_set_name(obj, "val_temp")` (the preview `lv_conf.h` forces
 `LV_USE_OBJ_NAME` on; enable it in firmware too). `render` then gives you `tree.json` along
-with the PNG; `x`/`y` there are relative to the parent, `absX`/`absY` are screen-absolute.
+with the PNG; `x`/`y` there are relative to the parent, `absX`/`absY` are screen-absolute, and
+scrollable containers also export integer `scrollX`/`scrollY` offsets.
 
 **What an assistant may edit**: `ui_port.h` only gets additive declarations (no signature or
 type changes), `ui_port_stub.c` only its `#ifdef LVGLUI_HOST` preview values, and
@@ -302,13 +303,18 @@ Common options:
 - `--page <name|n>`: for `render`, render only that page; for `preview`, use it as the start page
   (page name, or a 1-based page number; requires the `ui_page_*` contract)
 - `--scroll <spec>`: `render` scrolls before capturing and records the offset in `meta.json.scroll`;
+  `120` scrolls the first vertically scrollable object on the current screen, `name=120` names the
+  object, `name=bottom` / `name=top` jump to an end (the object needs `lv_obj_set_name`); cannot be
+  combined with `--all-pages`
+- `--tap <x,y[,Nf|Nms]>`: for `render`, replay an absolute-coordinate tap sequence in order; cannot
+  be combined with `--all-pages`
+- `--gesture <spec>`: for `render`, run high-level gestures (`tap`/`longpress`/`swipe`/`drag`/`wait`)
+  in argv order, interleaved with `--tap` if given; durations use `<N>f` or `<N>ms`; cannot be
+  combined with `--all-pages`
 - `--stop`: close the preview window this tool started (preview only; MCP: `preview_ui { stop: true }`)
 - `--max-heap-pct <1-100>`: after `render`, check the LVGL heap percentage; above the limit sets
   `meta.budget.exceeded: true` (exit code stays 0, so the MCP client and skill can require
   optimisation before delivery); cannot be combined with `--all-pages`
-  `120` scrolls the first vertically scrollable object on the current screen, `name=120` names the
-  object, `name=bottom` / `name=top` jump to an end (the object needs `lv_obj_set_name`); cannot be
-  combined with `--all-pages`
 - `--all-pages`: render every page and an additional `shot-sheet.png` overview
 - `--topmost`: keep the `preview` window on top (while it is open, `Ctrl+Alt+T` toggles this too)
 - `--json`: `render/build/doctor/new` write JSON only to stdout, logs go to stderr
@@ -326,7 +332,7 @@ Common options:
 
 Exit codes: `0` success, `1` build/render failure, `2` usage/config error, `3` runtime/IO error.
 
-### Headless tap sequences
+### Headless tap and gesture sequences
 
 ```powershell
 lvglui render --tap 120,80,2f --tap 40,200,100ms --json
@@ -336,7 +342,50 @@ Coordinates are absolute screen pixels with `(0,0)` at the top left. Out-of-boun
 
 Each step writes `taps/step-N.png` and `taps/step-N.json`. The normal `shot.png` and `tree.json` show the last step. `interaction.steps` in `meta.json` and CLI JSON records the coordinates, wait, virtual tap and capture times (`atMs`, `captureMs`), output-relative paths, and PNG hash. MCP `render_ui` takes `taps: [{"x":120,"y":80,"waitFrames":2},{"x":40,"y":200,"waitMs":100}]` and returns the final image and the same record; intermediate files remain in the output directory.
 
-A sequence is limited to 32 taps and 330000 ms of total wait. It cannot be combined with `--all-pages`. Recorded input doesn't guarantee a widget was hit or a callback ran; LVGL can also block input during screen transitions. This feature does not add desktop mouse clicks, dragging, long presses or `ui_port` state injection. If your cached `shot.exe` predates tap support, rebuild without `--no-build`.
+A sequence is limited to 32 taps and 330000 ms of total wait. It cannot be combined with `--all-pages`. Recorded input doesn't guarantee a widget was hit or a callback ran; LVGL can also block input during screen transitions. The live `preview` window still does not accept mouse clicks or gestures, and `ui_port` state injection is not supported. If your cached `shot.exe` predates tap/gesture support, rebuild without `--no-build` (tap-only sequences still use the original protocol).
+
+#### Five high-level gestures (`--gesture` / MCP `gestures`)
+
+```powershell
+lvglui render --gesture longpress:185,80,600ms,200ms --json
+lvglui render --gesture drag:145,28,225,28,330ms
+lvglui render --gesture swipe:70,190,70,50 --gesture wait:300ms
+lvglui render --tap 70,302 --gesture wait:200ms
+```
+
+Parsing and time-budget validation live in `core/gestures.mjs`. Coordinates are absolute screen
+pixels; every duration is written as `<N>f` (N × 33 ms) or `<N>ms`:
+
+- `tap:<x>,<y>[,<wait>]`: click; `wait` defaults to 0.
+- `longpress:<x>,<y>[,<hold>][,<wait>]`: hold to fire `LV_EVENT_LONG_PRESSED`; `hold` defaults to
+  600 ms (must be > 0 when given), `wait` defaults to 0.
+- `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`: fast flick, `dur` defaults to 200 ms; release at
+  the endpoint keeps velocity, for `LV_EVENT_GESTURE` direction gestures or scrollable inertia.
+- `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`: precise drag, `dur` defaults to 330 ms; after reaching
+  the endpoint the pointer stays pressed in place for 132 ms (4 frames, `settleMs`) so LVGL's scroll
+  throw decays to zero before release — use it to drag a slider or scroll to a stable offset.
+- `wait:<dur>`: advances virtual time only and captures; `dur` is required and must be > 0. It never
+  creates or touches the virtual pointer.
+
+Endpoints must differ. `--tap` and `--gesture` may be interleaved in exact argv order (1..32 total
+steps); total virtual-time increment must be <= 330000 ms (`drag` includes its 132 ms settle); it
+cannot be combined with `--all-pages`. Each step writes `taps/step-N.png` + `taps/step-N.json`
+after its post-step wait; `meta.interaction.steps[]` records `type`, coordinates, duration fields
+(`holdFrames?`/`holdMs`, `durationFrames?`/`durationMs`, `waitFrames?`/`waitMs`, plus
+`settleMs: 132` for `drag`), `atMs`, `releaseMs` for gestures, `captureMs`, `png`/`tree` and
+`sha256`.
+
+MCP `render_ui` takes the same five shapes in `gestures` (for example
+`{type:"longpress",x:120,y:80,holdMs:600}`, `{type:"swipe",x1:70,y1:190,x2:70,y2:50,durationFrames:6}`,
+`{type:"drag",...}`, `{type:"wait",waitMs:200}`); each `*Frames`/`*Ms` pair is mutually exclusive,
+and `taps` + `gestures` together are rejected with `stage: "taps"`.
+
+Scrollable widgets in `tree.json` include `scrollX`/`scrollY` (LVGL's current scroll offset), so
+`drag` + `wait:300ms` should keep the offset stable while `swipe` + `wait:300ms` keeps increasing
+it from inertia; long-press/direction state is observed through named widget `text`/`value`. The
+gesture and tap paths are compiled into `shot.exe`: reusing an old binary with `--no-build` fails
+with `stage: "taps"` and a rebuild hint; tap-only sequences still use the original `--tap`/
+`--tap-out` protocol for old binaries.
 
 ### Live preview details
 
@@ -436,13 +485,13 @@ no automatic audit.
 
 ## Limitations
 
-- **Static** rendering + widget tree. The only interaction is `render --tap`, which replays
-  absolute-coordinate taps headlessly (see "Headless tap sequences"). Swipe/drag/long-press,
-  widget-level addressing and `ui_port` state injection are out of scope for 1.x and planned
-  for 2.0; the live `preview` window still ignores mouse clicks. Tap support is compiled into
-  `shot.exe`: with a binary that predates it, the host itself ignores the flags and exits
-  normally, but `render`/CLI/MCP find no per-step artifacts and fail with `stage: taps` and a
-  rebuild hint — they never report success
+- **Static** rendering + widget tree. Headless interaction covers `render --tap` click sequences
+  and `render --gesture` high-level gestures (`tap`/`longpress`/`swipe`/`drag`/`wait`, see
+  "Headless tap and gesture sequences"), with MCP `taps`/`gestures`. Widget-level addressing
+  (derive coordinates from `tree`'s `absX`/`absY`) and `ui_port` state injection remain out of
+  scope; the live `preview` window still ignores mouse clicks and gestures. Tap/gesture support is
+  compiled into `shot.exe`: with a binary that predates it, `render`/CLI/MCP find no per-step
+  artifacts and fail with `stage: taps` and a rebuild hint — they never report success
 - **16-bit** color depth only
 - Windows + ESP-IDF 6.x + LVGL 9.x
 - does not pull LVGL components, configure the component manager or build a display/touch BSP
@@ -467,14 +516,14 @@ so static frames can match the firmware. Byte-for-byte parity requires all of th
   firmware must call the same `lvglui_apply_font()` (the template's `ui_theme.c` already hooks it)
 - **Static instant**: the default 12 frames × 33ms sample the "stable frame after startup".
   Intermediate states after animations or timer callbacks depend on real firmware milliseconds
-  and are outside the pixel-parity guarantee. The same applies to each `--tap` step: its
-  `captureMs` is virtual time, so a callback or animation that has not finished at that virtual
+  and are outside the pixel-parity guarantee. The same applies to each `--tap`/`--gesture` step:
+  its `captureMs` is virtual time, so a callback or animation that has not finished at that virtual
   instant is simply not in the frame yet
-- **Tap binary**: `shot.exe` only replays taps when it was built from tap-capable host sources.
-  Reusing an older binary with `--no-build` may make the host ignore `--tap` and exit 0 anyway,
-  but `render` checks the fresh scratch directory for one artifact per step and fails with
-  `stage: taps` (plus a rebuild hint under `--no-build`) on the first missing one; with MCP use
-  `rebuild:true`. `render --tap` prepares its artifacts in a private `.stage-*` directory inside
+- **Tap/gesture binary**: `shot.exe` only replays taps and gestures when it was built from
+  tap/gesture-capable host sources. Reusing an older binary with `--no-build` may make the host
+  ignore `--tap`/`--gesture` and exit 0 anyway, but `render` checks the fresh scratch directory for
+  one artifact per step and fails with `stage: taps` (plus a rebuild hint under `--no-build`) on the
+  first missing one; with MCP use `rebuild:true`. `render --tap`/`--gesture` prepares its artifacts in a private `.stage-*` directory inside
   the output directory and publishes them in one step, with `meta.json` as the genuinely last
   rename (after superseded step files are dealt with), so when this call fails (`stage: taps`,
   `encode`, `tree`, `publish` and friends) the previous successful `shot.png`, `tree.json`,

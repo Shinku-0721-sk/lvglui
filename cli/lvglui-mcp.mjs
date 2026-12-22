@@ -16,6 +16,7 @@ import { initProject } from '../core/init.mjs';
 import { previewProject, stopPreview } from '../core/preview.mjs';
 import { renderProject } from '../core/render.mjs';
 import { FRAME_MS, MAX_TAPS, MAX_WAIT_MS } from '../core/taps.mjs';
+import { MAX_STEPS, MAX_TOTAL_MS } from '../core/gestures.mjs';
 import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 
@@ -31,6 +32,68 @@ const PROJECT_ARG = {
 
 const WIDTH_ARG = { type: 'number', description: '屏幕宽；缺省用 lvglui.json/sdkconfig' };
 const HEIGHT_ARG = { type: 'number', description: '屏幕高；缺省用 lvglui.json/sdkconfig' };
+
+const GESTURE_DURATION_MAX_FRAMES = MAX_TOTAL_MS / FRAME_MS;
+
+// Flat gesture objects mirror core/gestures.mjs: the frame/ms pair for each
+// duration is mutually exclusive, and coordinates are absolute screen pixels.
+const GESTURES_ARG = {
+  type: 'array',
+  minItems: 1,
+  maxItems: MAX_STEPS,
+  description:
+    '按顺序执行高层手势（绝对屏幕像素，左上角 0,0），每步保存 PNG 和树。支持 5 种 type：' +
+    'tap{x,y,wait?}；longpress{x,y,hold?=600ms,wait?}；' +
+    'swipe{x1,y1,x2,y2,duration?=200ms,wait?}（快速滑动，松手保留惯性/触发方向手势）；' +
+    'drag{x1,y1,x2,y2,duration?=330ms,wait?}（到达终点后静止 132ms 消惯性再松手）；' +
+    'wait{waitMs|waitFrames}（必填 >0，仅推进虚拟时间）。' +
+    '时长可用 *Frames（每帧 33ms）或 *Ms，二者互斥；不能与 taps 或 allPages 同用',
+  items: {
+    type: 'object',
+    required: ['type'],
+    additionalProperties: false,
+    properties: {
+      type: { type: 'string', enum: ['tap', 'longpress', 'swipe', 'drag', 'wait'] },
+      x: { type: 'integer', minimum: 0 },
+      y: { type: 'integer', minimum: 0 },
+      x1: { type: 'integer', minimum: 0 },
+      y1: { type: 'integer', minimum: 0 },
+      x2: { type: 'integer', minimum: 0 },
+      y2: { type: 'integer', minimum: 0 },
+      holdFrames: { type: 'integer', minimum: 1, maximum: GESTURE_DURATION_MAX_FRAMES },
+      holdMs: { type: 'integer', minimum: 1, maximum: MAX_TOTAL_MS },
+      durationFrames: { type: 'integer', minimum: 1, maximum: GESTURE_DURATION_MAX_FRAMES },
+      durationMs: { type: 'integer', minimum: 1, maximum: MAX_TOTAL_MS },
+      waitFrames: { type: 'integer', minimum: 0, maximum: GESTURE_DURATION_MAX_FRAMES },
+      waitMs: { type: 'integer', minimum: 0, maximum: MAX_TOTAL_MS },
+    },
+    allOf: [
+      { not: { required: ['holdFrames', 'holdMs'] } },
+      { not: { required: ['durationFrames', 'durationMs'] } },
+      { not: { required: ['waitFrames', 'waitMs'] } },
+      {
+        if: { properties: { type: { const: 'tap' } }, required: ['type'] },
+        then: { required: ['x', 'y'] },
+      },
+      {
+        if: { properties: { type: { const: 'longpress' } }, required: ['type'] },
+        then: { required: ['x', 'y'] },
+      },
+      {
+        if: { properties: { type: { const: 'swipe' } }, required: ['type'] },
+        then: { required: ['x1', 'y1', 'x2', 'y2'] },
+      },
+      {
+        if: { properties: { type: { const: 'drag' } }, required: ['type'] },
+        then: { required: ['x1', 'y1', 'x2', 'y2'] },
+      },
+      {
+        if: { properties: { type: { const: 'wait' } }, required: ['type'] },
+        then: { anyOf: [{ required: ['waitMs'] }, { required: ['waitFrames'] }] },
+      },
+    ],
+  },
+};
 
 const TOOLS = [
   {
@@ -63,8 +126,9 @@ const TOOLS = [
   {
     name: 'render_ui',
     description:
-      '编译并渲染界面为 PNG 图片，同时返回控件树和元数据。改完 .c 再调一次，' +
-      '看图再改。同一份源码、同一配置下像素确定。',
+      '编译并渲染界面为 PNG 图片，同时返回控件树（含可滚动容器的 scrollX/scrollY 偏移）和元数据。' +
+      '改完 .c 再调一次，看图再改。同一份源码、同一配置下像素确定。' +
+      '可用 taps 点击，或用 gestures 执行 5 种手势：tap、longpress、swipe、drag、wait。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -100,6 +164,7 @@ const TOOLS = [
             },
           },
         },
+        gestures: GESTURES_ARG,
         maxHeapPct: {
           type: 'number',
           description: 'LVGL 堆使用率上限（1-100）；超过时返回 budget.exceeded=true，应先优化界面',
@@ -249,6 +314,23 @@ async function callTool(name, args = {}) {
   }
 
   if (name === 'render_ui') {
+    if (args.taps !== undefined && args.gestures !== undefined) {
+      return toolResult(
+        {
+          ok: false,
+          stage: 'taps',
+          code: null,
+          message: 'taps and gestures cannot be combined in one render_ui call; pass only one',
+          firstError: null,
+          hint: null,
+          holder: null,
+          diagnostics: null,
+          buildLog: null,
+          problems: [],
+        },
+        true,
+      );
+    }
     const ctx = load(project, true, args);
     if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
     const r = renderProject(ctx, {
@@ -259,6 +341,7 @@ async function callTool(name, args = {}) {
       allPages: args.allPages === true,
       scroll: args.scroll,
       taps: args.taps,
+      gestures: args.gestures,
       maxHeapPct: args.maxHeapPct,
     });
     if (!r.ok) {

@@ -23,6 +23,7 @@ import { fontAddWithChanges, fontOff, fontStatus, FONT_PRESET, FONT_SIZE_MIN, FO
 import { parseDiagnostics } from '../core/diagnostics.mjs';
 import { DISPLAY_MAX, DISPLAY_MIN } from '../core/config.mjs';
 import { normalizeTaps, parseTap } from '../core/taps.mjs';
+import { normalizeGestures, parseGesture } from '../core/gestures.mjs';
 
 const TOOL_DIR = path.resolve(import.meta.dirname, '..');
 
@@ -52,7 +53,7 @@ const COMMANDS = new Set([
   'help',
 ]);
 
-const VALUE_FLAGS = new Set(['project', 'width', 'height', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'max-heap-pct']);
+const VALUE_FLAGS = new Set(['project', 'width', 'height', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct']);
 const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct']);
 const KNOWN_FLAGS = new Set([
   'project',
@@ -78,6 +79,7 @@ const KNOWN_FLAGS = new Set([
   'page',
   'scroll',
   'tap',
+  'gesture',
   'maxHeapPct',
   'allPages',
   'dryRun',
@@ -119,6 +121,10 @@ const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --page <name>     render 只渲染某一页；preview 用它作为启动页（需要 ui_page_* 契约）
   --scroll <spec>   render 先滚动再截图：<y>、<name>=<y>、<name>=bottom（不能和 --all-pages 同用）
   --tap <x,y[,Nf|Nms]>  render 按绝对坐标点击后等待并截图；可按顺序重复，不能与 --all-pages 同用
+  --gesture <spec>  render 执行手势后等待并截图：tap:<x>,<y>[,<wait>]、
+                   longpress:<x>,<y>[,<hold>][,<wait>]、swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]、
+                   drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]、wait:<dur>；
+                   时长用 <N>f 或 <N>ms，可与 --tap 混排，不能与 --all-pages 同用
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
   --dry-run         new 只报告会改哪些文件，不落盘
@@ -180,8 +186,11 @@ export function parseArgs(argv = []) {
     }
 
     const name = camelCase(key);
-    if (key === 'tap') {
-      (flags.tap ??= []).push(value);
+    if (key === 'tap' || key === 'gesture') {
+      (flags[key] ??= []).push(value);
+      // Ordered raw sequence: runRender must replay --tap and --gesture in
+      // exactly the argv order the user typed them.
+      (flags.interactions ??= []).push({ type: key, value });
     } else if (VALUE_FLAGS.has(key)) {
       flags[name] = value === undefined
         ? true
@@ -230,6 +239,24 @@ function renderResult(result) {
   delete copy.png;
   delete copy.tree;
   return copy;
+}
+
+function stepLogLine(step) {
+  const files = `png=${step.png} tree=${step.tree}`;
+  switch (step.type) {
+    case 'tap':
+      return `step ${step.step} tap (${step.x},${step.y}) +${step.waitMs}ms ${files}`;
+    case 'longpress':
+      return `step ${step.step} longpress (${step.x},${step.y}) hold ${step.holdMs}ms +${step.waitMs}ms ${files}`;
+    case 'swipe':
+      return `step ${step.step} swipe (${step.x1},${step.y1})->(${step.x2},${step.y2}) ${step.durationMs}ms +${step.waitMs}ms ${files}`;
+    case 'drag':
+      return `step ${step.step} drag (${step.x1},${step.y1})->(${step.x2},${step.y2}) ${step.durationMs}ms settle ${step.settleMs}ms +${step.waitMs}ms ${files}`;
+    case 'wait':
+      return `step ${step.step} wait ${step.waitMs}ms ${files}`;
+    default:
+      return `step ${step.step} ${step.type} ${files}`;
+  }
 }
 
 function exitForRender(result) {
@@ -329,11 +356,34 @@ function isPositiveInteger(value) {
   return Number.isInteger(value) && value > 0;
 }
 
+// Parse --tap and --gesture specs in their exact argv order. Flags built by
+// hand (unit tests) without `interactions` fall back to taps then gestures.
+export function interactionSteps(flags) {
+  const tapStep = (value) => {
+    const tap = parseTap(value);
+    return {
+      type: 'tap',
+      ...tap,
+      ...(tap.waitFrames === undefined && tap.waitMs === undefined ? { waitMs: 0 } : {}),
+    };
+  };
+  if (Array.isArray(flags?.interactions)) {
+    return flags.interactions.map((entry) => (entry.type === 'tap'
+      ? tapStep(entry.value)
+      : parseGesture(entry.value)));
+  }
+  return [
+    ...(flags?.tap ?? []).map(tapStep),
+    ...(flags?.gesture ?? []).map((value) => parseGesture(value)),
+  ];
+}
+
 export function validationProblem(command, flags, positionals) {
   if (!COMMANDS.has(command)) return `未知命令: ${command}`;
   if (command === 'help') return null;
 
   for (const key of Object.keys(flags)) {
+    if (key === 'interactions' && Array.isArray(flags.interactions)) continue;
     if (!KNOWN_FLAGS.has(key)) return `未知选项: --${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
   }
   if (command === 'new') {
@@ -399,13 +449,26 @@ export function validationProblem(command, flags, positionals) {
   if (flags.scroll !== undefined && (typeof flags.scroll !== 'string' || flags.scroll === '')) {
     return '--scroll 需要一个值: <y>、<name>=<y> 或 <name>=bottom';
   }
-  if (flags.tap !== undefined) {
-    if (command !== 'render') return '--tap 只用于 render';
-    if (flags.allPages !== undefined) return '--tap 与 --all-pages 不能同时使用';
-    try {
-      normalizeTaps(flags.tap.map(parseTap));
-    } catch (e) {
-      return e.message;
+  if (flags.tap !== undefined && command !== 'render') return '--tap 只用于 render';
+  if (flags.gesture !== undefined && command !== 'render') return '--gesture 只用于 render';
+  if (flags.tap !== undefined && flags.allPages !== undefined) return '--tap 与 --all-pages 不能同时使用';
+  if (flags.gesture !== undefined && flags.allPages !== undefined) {
+    return '--gesture 与 --all-pages 不能同时使用';
+  }
+  if (flags.tap !== undefined || flags.gesture !== undefined) {
+    if (flags.gesture === undefined) {
+      // Keep the original tap-only path and error messages untouched.
+      try {
+        normalizeTaps(flags.tap.map(parseTap));
+      } catch (e) {
+        return e.message;
+      }
+    } else {
+      try {
+        normalizeGestures(interactionSteps(flags));
+      } catch (e) {
+        return e.message;
+      }
     }
   }
   if (flags.stop !== undefined && command !== 'preview') {
@@ -438,16 +501,22 @@ async function runRender(flags) {
     }
   }
 
-  const result = renderProject(ctx, {
+  const renderOptions = {
     frames: flags.frames,
     rebuild: flags.noBuild !== true,
     outDir: flags.out,
     page: flags.page,
     allPages: flags.allPages === true,
     scroll: flags.scroll,
-    taps: flags.tap?.map(parseTap),
     maxHeapPct: flags.maxHeapPct,
-  });
+  };
+  if (flags.gesture !== undefined) {
+    // Any --gesture (even `tap:...`) switches to the ordered gesture channel.
+    renderOptions.gestures = interactionSteps(flags);
+  } else if (flags.tap !== undefined) {
+    renderOptions.taps = flags.tap.map(parseTap);
+  }
+  const result = renderProject(ctx, renderOptions);
   const value = renderResult(result);
 
   if (flags.json) {
@@ -458,8 +527,14 @@ async function runRender(flags) {
     const suffix = pageCount > 1 ? ` pages=${pageCount} sheet=${result.pngPath}` : '';
     console.log(`[lvglui] png=${result.pngPath} meta=${result.metaPath} tree=${result.treePath}${suffix}`);
     if (result.interaction) {
-      for (const { step, x, y, waitMs, png, tree } of result.interaction.steps) {
-        console.log(`[lvglui] tap ${step} (${x},${y}) +${waitMs}ms png=${png} tree=${tree}`);
+      const steps = result.interaction.steps;
+      const legacyTapLog = steps.every((step) => step.type === 'tap');
+      for (const step of steps) {
+        if (legacyTapLog) {
+          console.log(`[lvglui] tap ${step.step} (${step.x},${step.y}) +${step.waitMs}ms png=${step.png} tree=${step.tree}`);
+        } else {
+          console.log(`[lvglui] ${stepLogLine(step)}`);
+        }
       }
     }
     if (result.memory?.lvgl) {

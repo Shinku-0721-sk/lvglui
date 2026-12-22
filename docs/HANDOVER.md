@@ -10,7 +10,7 @@
 - **运行平台与前提**：Windows 10/11、Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、Visual Studio 2022（MSVC + CMake + Ninja）
 - **目标对象**：已有的 **ESP-IDF 6.x + LVGL 9.x（16-bit RGB565）** 工程
 - **核心理念**：把被测工程的同一份 UI C 源码与同一份 LVGL 源码在 PC 上编译为原生程序：
-  - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击序列产物）。
+  - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
   - 对外接口：CLI（`cli/lvglui.mjs`）、MCP stdio Server（`cli/lvglui-mcp.mjs`）以及 DeepSeek Harness Bundle（`dsh/`）。
 - **当前仓库状态**（截至 `8cd94ef` / `release: 1.0.0`）：
@@ -43,7 +43,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
      └── shot.exe    (ui_obj + host/shot_main.c + host/png_write.c + lvgl)
                                 │
                                 ▼
-  渲染与发布：render.mjs → taps.mjs / tree.mjs / png.mjs / sheet.mjs → publish.mjs
+  渲染与发布：render.mjs → taps.mjs / gestures.mjs / tree.mjs / png.mjs / sheet.mjs → publish.mjs
               ──► 被测工程/.lvglui/out/ (shot.png, tree.json, meta.json, taps/*)
 ```
 
@@ -78,10 +78,11 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
 | | `buildlock.mjs` | 基于原子 `mkdir` 的跨进程目录锁 `<buildDir>/.build-lock` + `owner.json`（记录 pid/purpose/startedAt），死进程或超 10 分钟可回收。 |
 | | `diagnostics.mjs` | 解析 MSVC/GCC 编译与链接错误（含无行号的 `LNK2019` 和 `undefined reference`），归一化相对路径并附带中文修复建议（如平台头、`snprintf`、`ui_port_`）。 |
 | | `fsutil.mjs` | UTF-8 读取（无效序列自动回退 GBK）、原子临时文件 `writeIfChanged`、`sha256File`。 |
-| **渲染与产物** | `render.mjs` | 编排完整无头渲染：工具链 → `lv_conf.h` → `buildHost` → `shot.exe` → PNG 编码 → 控件树压缩与 `[clip]` 裁剪检查 → LVGL 堆解析与预算判定 → `publishBundle` 发布。支持单页、多页总览（`--all-pages`）、滚动（`--scroll`）与点击序列（`--tap`）。 |
+| **渲染与产物** | `render.mjs` | 编排完整无头渲染：工具链 → `lv_conf.h` → `buildHost` → `shot.exe` → PNG 编码 → 控件树压缩与 `[clip]` 裁剪检查 → LVGL 堆解析与预算判定 → `publishBundle` 发布。支持单页、多页总览（`--all-pages`）、滚动（`--scroll`）、点击序列（`--tap`）与 5 种高层手势（`--gesture`：`tap`/`longpress`/`swipe`/`drag`/`wait`）；纯 tap 序列继续走 `--tap`/`--tap-out` 老协议，含任一新手势改走 `--gesture`/`--gesture-out`，产物仍在 `taps/step-N.*`。 |
 | | `publish.mjs` | 产物一次性可恢复发布：校验受管目录与目标非 symlink/junction（`lstat`），先备份旧文件再 rename 新文件，`meta.json` 最后落盘；中途失败逆序回滚并保留未恢复项的备份。 |
 | | `taps.mjs` | 校验并规范化点击序列（`FRAME_MS=33`，最多 `MAX_TAPS=32` 步，总等待 ≤ `330000 ms`，坐标在屏幕范围内）。 |
-| | `tree.mjs` | 控件树读取、面向 Agent 的裁剪压缩（`compactTree`，默认上限 200 节点 / 64 字符文本）、名称收集（`collectNames`）及几何裁剪告警（`clipWarnings`）。 |
+| | `gestures.mjs` | 5 种高层手势解析/规范化/预算校验（`FRAME_MS=33`、`MAX_STEPS=32`、`MAX_TOTAL_MS=330000`；`longpress` 默认 600 ms、`swipe` 默认 200 ms、`drag` 默认 330 ms + 132 ms settle、`wait` 必填 >0），`parseGesture` / `normalizeGestures` / `shotGestureArg` / `stepDurationMs`。 |
+| | `tree.mjs` | 控件树读取、面向 Agent 的裁剪压缩（`compactTree`，默认上限 200 节点 / 64 字符文本，保留可滚动控件的 `scrollX`/`scrollY`）、名称收集（`collectNames`）及几何裁剪告警（`clipWarnings`）。 |
 | | `png.mjs` / `sheet.mjs` | 零依赖 RGB565 → RGB888 PNG 编码器（与 `lv_color_to32()` 对齐）；多页 contact sheet 拼接器（≤4 页 2 列，否则 4 列，间距 8px，背景 `#101820`，最大宽度 2048）。 |
 | **预览与工具** | `preview.mjs` | 构造 `preview.exe` 参数、检测工具侧 C 源码是否比已有 `preview.exe` 更新（自动重编）、以 `detached: true` 启动并记录 PID，支持 `stopPreview`。 |
 | | `init.mjs` | 预检全部通过后再写入 `ui-template`、`ui-port-template` 和 `lvglui.json`，拒绝覆盖已有文件或穿越符号链接；打印 `main` 接入片段。 |
@@ -93,14 +94,16 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
 ### 3.3 宿主 C 层 (`CMakeLists.txt` & `host/`)
 
 - `CMakeLists.txt`：强制 C11；CMake 4 + Ninja 单配置生成器默认强制 `Release`（避免 Debug 的 `/RTC1` 与 `/O2` 冲突导致 MSVC D8016）；MSVC 启用 `/utf-8`。通过 `LVGLUI_*` 缓存变量接收被测工程路径、入口、尺寸、字体、多页、端口头目录。
-- `host/ui_host.h` & `host/ui.def`：定义 `preview.exe` 与 `ui.dll` 的 C ABI（`ui_attach`/`ui_tick`/`ui_pixels`/`ui_detach`/`ui_page_*`/`ui_scroll`/`ui_wheel`/`ui_mem_info`）。注意 **`ui_tap` 仅链接进 `shot.exe`，不导出到 `ui.def`**。
+- `host/ui_host.h` & `host/ui.def`：定义 `preview.exe` 与 `ui.dll` 的 C ABI（`ui_attach`/`ui_tick`/`ui_pixels`/`ui_detach`/`ui_page_*`/`ui_scroll`/`ui_wheel`/`ui_mem_info`）。注意 **`ui_tap`/`ui_longpress`/`ui_swipe`/`ui_wait` 仅链接进 `shot.exe`，不导出到 `ui.def`**。
 - `host/ui_entry.c`：
   - `ui_flush_cb` 必须立即调用 `lv_display_flush_ready(disp)`，否则 LVGL 单缓冲路径会在第二次刷新时卡死在 `wait_for_flushing()`。
   - 不硬编码主题，沿用 `lv_display_create()` 默认行为及工程自身的 `lv_display_set_theme()`。
   - `ui_goto_page()` 缓存每页根屏而不删除旧屏，避免页面内未随屏销毁的 `lv_timer` 触发悬空指针。
-  - `ui_tap()` 惰性创建 `LV_INDEV_TYPE_POINTER`（`LV_INDEV_MODE_EVENT`），保证普通渲染和预览不会多分配输入设备而改变 `ui_mem_info` 数值。
-  - `ui_dump_tree()` 递归导出控件树 JSON（深度上限 16、节点上限 500、文本截断 256 字节且按 UTF-8 边界安全截断）。
-- `host/shot_main.c`：无头渲染驱动。按 `--page` → `--scroll` → 预热 `--frames`（每帧 33 ms）→ 顺序回放 `--tap`（每步输出 `<scratch>/<step>.bin` + `<step>.json`）→ 打印 `mem ...` → 导出最终树和原始 RGB565 帧（由 Node 端编码更小的 PNG）。
+  - `ensure_pointer()` 惰性创建 `LV_INDEV_TYPE_POINTER`（`LV_INDEV_MODE_EVENT`），保证普通渲染、纯 `ui_wait` 和预览不会多分配输入设备而改变 `ui_mem_info` 数值。
+  - `tick_advance(ms)` 按 33 ms 切块推进虚拟时钟，余数用最后一帧补齐；`ui_tap` 保持原有按下/抬起零耗时语义。
+  - `ui_longpress(x,y,hold_ms)` 按住期间由 33 ms read timer 采样，余数 tick 在松手前补一次 `lv_indev_read` 以保证精确在 `hold_ms` 触发 `LV_EVENT_LONG_PRESSED`；`ui_swipe(...,duration_ms,settle_ms)` 线性插值、`settle_ms=132`（drag）在终点原地保持 4 帧消掉 `scroll_throw_vect` 惯性后再松手，`settle_ms=0`（swipe）保留速度；`ui_wait` 只推进时间、绝不创建指针。
+  - `ui_dump_tree()` 递归导出控件树 JSON（深度上限 16、节点上限 500、文本截断 256 字节且按 UTF-8 边界安全截断）；可滚动对象（`LV_OBJ_FLAG_SCROLLABLE`）额外导出整数 `scrollX`/`scrollY`。
+- `host/shot_main.c`：无头渲染驱动。按 `--page` → `--scroll` → 预热 `--frames`（每帧 33 ms）→ 按 argv 顺序回放 `--tap` 与 `--gesture`（同一 32 步 / 330000 ms 预算；`--tap`/`--gesture` 与 `--tap-out`/`--gesture-out` 配对校验，两者 out 互斥且不与 `--list-pages` 同用；每步输出 `<scratch>/<step>.bin` + `<step>.json`）→ 打印 `mem ...` → 导出最终树和原始 RGB565 帧（由 Node 端编码更小的 PNG）。`--gesture` 机器格式：`tap,x,y,waitMs`、`longpress,x,y,holdMs,waitMs`、`swipe|drag,x1,y1,x2,y2,durationMs,waitMs`、`wait,waitMs`。
 - `host/preview_main.c`：纯 Win32 窗口壳（约 1431 行，不含 LVGL）。特性：整窗可拖拽、位置与置顶状态保存在 `preview-window.txt`、`Ctrl+Alt+T` 切换置顶、滚轮穿透到底层可滚容器、支持多页键盘导航（`PgUp`/`PgDn`/`←`/`→`/`1-9`）、首次启动后台捕获 `vcvars64.bat` 环境生成 `build-fast.cmd` 加速后续重编、与 Node 端共用 `.build-lock` 目录锁。
 
 ---
@@ -137,7 +140,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
 npm test
 ```
 
-执行 `test/unit/*.test.mjs`（共 26 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译、诊断解析、构建锁、可恢复发布、点击规范化、控件树裁剪、字体/页面脚手架等。
+执行 `test/unit/*.test.mjs`（共 27 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY`）、字体/页面脚手架等。
 
 ### 5.2 集成测试（真实编译与渲染，需 MSVC + CMake + Ninja + LVGL 9.6）
 
@@ -155,8 +158,8 @@ npm run test:integration
 npm run test:fixture:clean
 ```
 
-- 集成测试使用的提交夹具位于 `test/fixtures/basic` 与 `test/fixtures/lifecycle`。
-- `test/integration/helpers/fixture.mjs` 会把夹具和伪造的 ESP-IDF 6.1.0 复制到系统临时目录（`os.tmpdir()/lvglui-fixture-<hash>`）执行——这是因为 `core/discover.mjs` 会主动跳过工具仓库目录本身。
+- 集成测试使用的提交夹具位于 `test/fixtures/basic`、`test/fixtures/gestures`（可滚动容器/滑块/长按按钮/方向手势区/延时定时器）与 `test/fixtures/lifecycle`。
+- `test/integration/helpers/fixture.mjs` 的 `ensureFixture(name = 'basic')` 支持加载指定夹具，并把夹具和伪造的 ESP-IDF 6.1.0 复制到系统临时目录（默认 `basic` 为 `os.tmpdir()/lvglui-fixture-<hash>`，其他夹具带夹具名前缀）执行——这是因为 `core/discover.mjs` 会主动跳过工具仓库目录本身。
 
 ### 5.3 打包检查（CI 同款）
 
@@ -173,8 +176,8 @@ npm pack --dry-run
 根据 `CHANGELOG.md` 与当前 1.0.0 架构，后续迭代可重点关注以下方向：
 
 - **交互能力增强（2.0 方向）**：
-  - 实时 `preview.exe` 窗口接入鼠标点击/拖拽输入（目前仅支持滚轮与整窗拖拽，点击仅在无头 `shot.exe` 的 `--tap` 可用）。
-  - 无头交互扩展：滑动/拖拽/长按、基于控件名（`lv_obj_find_by_name`）的点击定位、以及 `ui_port` 桩状态注入。
+  - 实时 `preview.exe` 窗口接入鼠标点击/拖拽/手势输入（目前仅支持滚轮与整窗拖拽，点击与手势仅在无头 `shot.exe` 的 `--tap`/`--gesture` 可用）。
+  - 无头交互扩展：基于控件名（`lv_obj_find_by_name`）的点击/手势定位，以及 `ui_port` 桩状态注入。
 - **平台与渲染扩展**：
   - 支持除 16-bit RGB565 之外的色深配置。
   - Linux / macOS 宿主工具链与窗口壳支持（当前 CMake/toolchain/preview 强绑定 Windows + MSVC + Win32）。

@@ -76,6 +76,15 @@ UI_EXPORT int         ui_wheel(int x, int y, int dx, int dy);
 /* Headless only (not exported by ui.dll): inject a pointer press/release in
  * absolute screen pixels. Returns -1 on invalid coordinates or setup failure. */
 int ui_tap(int x, int y);
+/* Headless-only high-level gestures. ui_longpress holds the pointer for
+ * `hold_ms`; ui_swipe interpolates from (x1,y1) to (x2,y2) over `duration_ms`,
+ * optionally holding still for `settle_ms` before release (to let scroll
+ * momentum decay); ui_wait only advances virtual time and never touches the
+ * pointer. ui_longpress/ui_swipe return -1 on invalid arguments or setup
+ * failure. */
+int ui_longpress(int x, int y, int hold_ms);
+int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms);
+void ui_wait(int wait_ms);
 
 /* ---- memory ------------------------------------------------------------
  * The preview and the firmware share LVGL's builtin heap (LV_MEM_SIZE from
