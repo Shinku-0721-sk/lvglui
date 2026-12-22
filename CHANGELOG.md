@@ -4,6 +4,40 @@ All notable changes to lvglui are documented here.
 
 ## Unreleased
 
+## [1.1.0] - 2026-12-22
+
+Interaction and integration release. Headless interaction grows from fixed taps
+into ordered gesture sequences, the MCP server is decoupled from the DSH bundle
+into a generic `lvglui-mcp` entry point, and a batch of cold-start,
+Unicode-path, build-cache, watcher and MCP-validation bugs are fixed.
+
+### Added
+
+- 新增 5 种无头交互手势：`tap`、`longpress`、`swipe`、`drag`、`wait`。CLI 可重复 `--gesture`（支持与 `--tap` 按命令行顺序混排执行），MCP `render_ui.gestures` 接收数组；`tree.json` 为可滚动容器新增 `scrollX` / `scrollY` 偏移输出。
+- 通用 AI 客户端接入体系：顶层单一真源 `skills/lvglui/SKILL.md`，新增 `lvglui-mcp` 可执行入口与 `lvglui-mcp.cmd`，MCP Server 支持启动参数 `--project <dir>` 并按优先级解析工程目录；中英文 README 补充 Claude Code / Orca / Codex / Cursor / Antigravity 等客户端接入指引，`dsh/` 保留为可选薄适配器。
+- `init` / `init_ui` 复用已有 `components/ui_port/`：零字节保留既有硬件实现并记入 `skipped`，继续生成缺失的 `components/app_ui/` 与 `lvglui.json`；`preview --json` 提供结构化输出。
+- 新增零依赖轻量 C/CMake 词法扫描模块 `core/cscan.mjs`（1:1 偏移保真地剥离注释与字符串），以及 Windows Unicode 路径支持 `host/path_utf8.{c,h}`。
+
+### Changed
+
+- 从 `cli/lvglui.mjs` 抽离 `cli/serve.mjs` 与 `cli/watch.mjs`。
+- 明确并固化 `--page` 数字页号双基数契约：`render` 为 0-based，`preview` 为 1-based。
+- 清理仓库贡献者名单与示例中的无关第三方致谢与冗余图片资源。
+
+### Fixed
+
+- 冷启动直调 `build_ui` / `preview_ui` 时缺少 `lv_conf.h` 导致的失败（抽取 `core/lvconf.mjs` 在构建入口统一生成）；`vcvars` 探测中的 `vswhere.exe` 噪音不再混入 `errors`。
+- `clearStaleCmakeCache` 漏检 `LVGLUI_WIDTH` / `LVGLUI_HEIGHT` / `LVGLUI_CONF_DIR`，导致修改分辨率后仍按旧尺寸编译。
+- `build.cmd` 改用无 BOM UTF-8 + CRLF 并加入 `chcp 65001`，配合 `shot.exe` 的 `wmain` 与 `lvglui_fopen_utf8`，打通中文/Unicode 路径工程的冷构建与渲染。
+- `serve` 补齐文件监听防抖、非法请求返回 400、端口全忙返回退出码 3 并清理子进程；`watch` / `preview` 同步监听 `ui_port.h` 与错误事件。
+- `preview.exe` 关窗前先终止后台编译进程树再释放 `.build-lock`，并补齐异常放锁。
+- `ui_dump_tree` 触达节点/深度上限时正确输出 `truncated: true`；`ui_swipe` 在非 33 ms 整数倍时按累计虚拟时间比例插值。
+- `font` 前置校验零副作用，避免删除旧字体；MCP 相对 `fontPath` 按目标工程解析；`patchCMake` 在 `SRCS` 段安全插位；`kconfig` 字符串反斜杠重新转义；MCP `--project` / `project` / `frames` / `maxHeapPct` 边界校验；修复 `doctor` / `pages` / `discover` / `font` 注释与 `if (ui_port_foo())` 误判；`LAUNCHER_SOURCES` 补齐 `host/ui.def`、`host/png_write.h`、`host/path_utf8.{c,h}`；`init` 模板清理、C++ `extern "C"` 与失败回滚。
+
+### Verified
+
+- Windows 本地验证：318 个单元测试、23 个真实 MSVC/LVGL 9.6 集成测试与 `npm pack --dry-run` 全绿；并完成 ESP32-S3（ESP-IDF 6.1 + LVGL 9.6 + BH1750 硬件底板）真机端到端烧录点亮自测。
+
 ## [1.0.0] - 2026-12-06
 
 First stable release on Windows. It finishes the tap capability that the release
