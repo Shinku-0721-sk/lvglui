@@ -276,3 +276,121 @@ test('fontAdd freetype copies the TTF and writes a path-based apply hook', () =>
   assert.equal(fs.existsSync(path.join(uiDir, 'src', 'ui_font_apply.c')), false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'lvglui.json'), 'utf8')).font.mode, 'off');
 });
+test('fontAdd resolves a relative fontPath against baseDir', () => {
+  const { root, ctx } = fixture({ withTheme: false });
+  fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'assets', 'MyFont.ttf'), 'fake-ttf', 'utf8');
+
+  const result = fontAdd(ctx, {
+    baseDir: root,
+    fontPath: path.join('assets', 'MyFont.ttf'),
+    dynamic: 'freetype',
+    size: 20,
+  });
+
+  assert.equal(result.ok, true, JSON.stringify(result.problems));
+  assert.ok(fs.existsSync(path.join(ctx.uiDir, 'fonts', 'MyFont.ttf')));
+  assert.equal(result.config.font.size, 20);
+});
+
+test('fontAdd writes the new sources inside the SRCS segment, before REQUIRES', () => {
+  const { uiDir, ctx } = fixture({ withTheme: false });
+  fs.writeFileSync(path.join(uiDir, 'CMakeLists.txt'), [
+    'idf_component_register(',
+    '    SRCS',
+    '        "screen.c"',
+    '        "src/extra.c"',
+    '    REQUIRES lvgl',
+    ')',
+    '',
+  ].join('\n'), 'utf8');
+  const fake = (args) => {
+    fs.writeFileSync(args[args.indexOf('--output') + 1], '/* U+4FDD */\n', 'utf8');
+    return { status: 0 };
+  };
+
+  const result = fontAdd(ctx, { preset: FONT_PRESET, size: 16, run: fake });
+
+  assert.equal(result.ok, true, JSON.stringify(result.problems));
+  const cmake = fs.readFileSync(path.join(uiDir, 'CMakeLists.txt'), 'utf8');
+  const expected = [
+    'idf_component_register(',
+    '    SRCS',
+    '        "screen.c"',
+    '        "src/extra.c"',
+    '        "fonts/ui_font_noto_sc_16.c"',
+    '        "src/ui_font_apply.c"',
+    '    REQUIRES lvgl',
+    ')',
+    '',
+  ].join('\n');
+  assert.equal(cmake, expected);
+});
+
+test('fontAdd reports a CMake file without SRCS and changes nothing', () => {
+  const { root, uiDir, ctx } = fixture({ withTheme: false });
+  const cmakePath = path.join(uiDir, 'CMakeLists.txt');
+  const originalCmake = 'idf_component_register(\n    REQUIRES lvgl\n)\n';
+  fs.writeFileSync(cmakePath, originalCmake, 'utf8');
+  // Simulate a previous font add: these files must survive a failed run.
+  fs.mkdirSync(path.join(uiDir, 'fonts'), { recursive: true });
+  const oldFont = path.join(uiDir, 'fonts', 'ui_font_old.c');
+  fs.writeFileSync(oldFont, '/* previous font */\n', 'utf8');
+  fs.writeFileSync(path.join(uiDir, 'src', 'ui_font_apply.c'), '/* previous hook */\n', 'utf8');
+  const originalConfig = JSON.stringify({ font: { mode: 'project', name: 'ui_font_old', file: 'x.c' } });
+  fs.writeFileSync(path.join(root, 'lvglui.json'), originalConfig, 'utf8');
+  let ran = false;
+
+  const result = fontAdd(ctx, {
+    preset: FONT_PRESET,
+    size: 16,
+    run: () => {
+      ran = true;
+      return { status: 0 };
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join('\n'), /SRCS/);
+  assert.equal(ran, false, 'conversion must not run after a failed preflight');
+  assert.equal(fs.readFileSync(cmakePath, 'utf8'), originalCmake);
+  assert.equal(fs.readFileSync(oldFont, 'utf8'), '/* previous font */\n');
+  assert.equal(fs.readFileSync(path.join(uiDir, 'src', 'ui_font_apply.c'), 'utf8'), '/* previous hook */\n');
+  assert.equal(fs.readFileSync(path.join(root, 'lvglui.json'), 'utf8'), originalConfig);
+});
+
+test('fontAdd reports an invalid ui_theme.c before deleting old font artifacts', () => {
+  const { root, uiDir, ctx } = fixture();
+  fs.writeFileSync(path.join(uiDir, 'src', 'ui_theme.c'), '#include "lvgl.h"\nvoid something_else(void) {}\n', 'utf8');
+  fs.mkdirSync(path.join(uiDir, 'fonts'), { recursive: true });
+  const oldFont = path.join(uiDir, 'fonts', 'ui_font_old.c');
+  fs.writeFileSync(oldFont, '/* previous font */\n', 'utf8');
+  const configFile = path.join(root, 'lvglui.json');
+  fs.writeFileSync(configFile, JSON.stringify({ font: { mode: 'project', name: 'ui_font_old' } }), 'utf8');
+  const before = fs.readFileSync(configFile, 'utf8');
+
+  const result = fontAdd(ctx, { preset: FONT_PRESET, size: 16, run: () => ({ status: 0 }) });
+
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join('\n'), /ui_theme_init/);
+  assert.equal(fs.readFileSync(oldFont, 'utf8'), '/* previous font */\n');
+  assert.equal(fs.readFileSync(configFile, 'utf8'), before);
+});
+
+test('fontAdd reports a missing lv_font_conv before deleting old font artifacts', () => {
+  const { uiDir, ctx } = fixture({ withTheme: false });
+  // A tool checkout with the bundled font but no node_modules/lv_font_conv.
+  const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-font-tool-'));
+  fs.mkdirSync(path.join(toolDir, 'assets', 'fonts'), { recursive: true });
+  fs.copyFileSync(path.join(TOOL_DIR, BUNDLED_FONT), path.join(toolDir, BUNDLED_FONT));
+  fs.mkdirSync(path.join(uiDir, 'fonts'), { recursive: true });
+  const oldFont = path.join(uiDir, 'fonts', 'ui_font_old.c');
+  fs.writeFileSync(oldFont, '/* previous font */\n', 'utf8');
+
+  const result = fontAdd({ ...ctx, toolDir }, { preset: FONT_PRESET, size: 16 });
+
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join('\n'), /lv_font_conv/);
+  assert.equal(fs.readFileSync(oldFont, 'utf8'), '/* previous font */\n');
+  fs.rmSync(toolDir, { recursive: true, force: true });
+});

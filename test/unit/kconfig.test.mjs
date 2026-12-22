@@ -256,3 +256,24 @@ test('custom overrides replace the default set instead of merging', (t) => {
   assert.doesNotMatch(r.text, /LV_FONT_SOURCE_HAN_SANS_SC_14_CJK/);
   assert.doesNotMatch(r.text, /LV_USE_OBJ_NAME/);
 });
+test('translate re-escapes backslashes before quotes in string values', () => {
+  // sdkconfig stores C-escaped strings; parseValue decodes them, so a Windows
+  // path must be escaped again on the way into lv_conf.h.
+  const strings = translate(new Map([
+    ['LV_FS_POSIX_PATH', 'C:\\path\\x'],
+    ['LV_MIXED_VALUE', 'a"b\\c'],
+  ]), null);
+  assert.match(strings.text, /^#define LV_FS_POSIX_PATH "C:\\\\path\\\\x"$/m);
+  assert.match(strings.text, /^#define LV_MIXED_VALUE "a\\"b\\\\c"$/m);
+});
+
+test('parseSdkconfig + translate keeps Windows paths as valid C strings', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'sdkconfig');
+  write(file, 'CONFIG_LV_ASSERT_HANDLER_INCLUDE="C:\\\\path\\\\x"\n');
+
+  const res = translate(parseSdkconfig(file), null);
+
+  assert.match(res.text, /^#define LV_ASSERT_HANDLER_INCLUDE "C:\\\\path\\\\x"$/m);
+  assert.doesNotMatch(res.text, /"C:\\path\\x"/);
+});

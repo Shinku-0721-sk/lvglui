@@ -249,7 +249,7 @@ FreeType 不生成 `.c` 字库，工程体积小，但运行时占 RAM、首次�
 - `--stop`：关闭本工具启动的预览窗口（只用于 `preview`；MCP 用 `preview_ui { stop: true }`）
 - `--all-pages`：渲染所有页，另出 `shot-sheet.png` 总览
 - `--topmost`：`preview` 窗口置顶（开着窗口时也可随时按 `Ctrl+Alt+T` 切换）
-- `--json`：`render/build/doctor/new` 只向 stdout 输出 JSON，日志走 stderr
+- `--json`：`render/build/doctor/new/preview` 只向 stdout 输出 JSON，日志走 stderr
 - `--no-render`：`init` 后不做空白页渲染
 - `--dry-run`：`new` 只报告会创建/修改哪些文件，不落盘
 - `--preset noto-sans-sc`：`font add` 使用工具自带字体

@@ -359,6 +359,7 @@ test('build.cmd has the exact command sequence with backslash paths', (t) => {
   const winCache = path.join(buildDir, 'lvglui.cmake').replace(/\//g, '\\');
   const expected = `${[
     '@echo off',
+    'chcp 65001 >nul',
     String.raw`set "TMP=${winBuild}\tmp"`,
     'set "TEMP=%TMP%"',
     'if not exist "%TMP%" mkdir "%TMP%"',
@@ -383,7 +384,9 @@ test('build.cmd keeps vcvars probe noise out of stderr unless vcvars fails', (t)
   // bare name, which fails (harmlessly) under
   // NoDefaultCurrentDirectoryInExePath=1 and used to leak into build stderr.
   assert.match(script, />".*\\tmp\\vcvars\.log" 2>&1/);
-  assert.ok(!/>nul\r?\n/.test(script), 'vcvars stdout-only redirection would leak stderr');
+  const vcvarsCall = script.split('\n').find((line) => line.includes('vcvars64.bat'));
+  assert.ok(vcvarsCall, vcvarsCall);
+  assert.ok(!/>nul/.test(vcvarsCall), 'vcvars stdout-only redirection would leak stderr');
   // A real vcvars failure still surfaces its log instead of vanishing.
   assert.match(script, /if errorlevel 1 \(\n  echo \[lvglui\] vcvars64\.bat failed/);
   assert.match(script, /  type ".*\\tmp\\vcvars\.log"\n  exit \/b 1/);
@@ -708,4 +711,93 @@ test('clears a CMake cache when the configured uiDir changed', (t) => {
   writeBuildScript(planCtx(buildDir));
 
   assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), false);
+});
+
+// Rebuild a CMakeCache.txt from the values lvglui.cmake itself declares, i.e.
+// exactly what a previous build of the same context would have produced.
+function cacheTextFromScript(cacheScript) {
+  const lines = fs.readFileSync(cacheScript, 'utf8').trim().split('\n');
+  const entries = lines.map((line) => {
+    const match = line.match(/^set\((\w+) "(.*)" CACHE (\w+) ""\)$/);
+    assert.ok(match, `unexpected cache line: ${line}`);
+    return `${match[1]}:${match[3]}=${match[2]}`;
+  });
+  entries.push('CMAKE_HOME_DIRECTORY:INTERNAL=D:/LVGL_preview');
+  return `${entries.join('\n')}\n`;
+}
+
+test('keeps a CMake cache whose values all match the current context', (t) => {
+  const buildDir = tempDir(t, 'lvglui-cache-fresh-');
+  const first = writeBuildScript(planCtx(buildDir));
+  fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cacheTextFromScript(first.cacheScript));
+  fs.writeFileSync(path.join(buildDir, 'build.ninja'), '# keep\n');
+
+  writeBuildScript(planCtx(buildDir));
+
+  assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), true);
+  assert.equal(fs.existsSync(path.join(buildDir, 'build.ninja')), true);
+});
+
+test('clears a CMake cache when the resolution changed (LVGLUI_WIDTH/LVGLUI_HEIGHT)', (t) => {
+  for (const [field, value] of [['width', 480], ['height', 240]]) {
+    const buildDir = tempDir(t, `lvglui-stale-${field}-`);
+    const first = writeBuildScript(planCtx(buildDir));
+    fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cacheTextFromScript(first.cacheScript));
+
+    const ctx = planCtx(buildDir);
+    ctx.display = { ...ctx.display, [field]: value };
+    writeBuildScript(ctx);
+
+    assert.equal(
+      fs.existsSync(path.join(buildDir, 'CMakeCache.txt')),
+      false,
+      `a new ${field} must invalidate the cache`,
+    );
+  }
+});
+
+test('clears a CMake cache when LVGLUI_CONF_DIR (the build dir) changed', (t) => {
+  const buildDir = tempDir(t, 'lvglui-stale-confd-');
+  const first = writeBuildScript(planCtx(buildDir));
+  const cache = cacheTextFromScript(first.cacheScript)
+    .replace(/^LVGLUI_CONF_DIR:PATH=.*$/m, 'LVGLUI_CONF_DIR:PATH=D:/old/build');
+  fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cache);
+
+  writeBuildScript(planCtx(buildDir));
+
+  assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), false);
+});
+
+test('build.cmd is UTF-8 without BOM and switches cmd.exe to code page 65001', (t) => {
+  const buildDir = tempDir(t, 'lvglui-cn-');
+  const ctx = {
+    ...planCtx(buildDir),
+    toolDir: 'D:/工具/lvglui',
+    root: 'D:/项目/温度计',
+    uiDir: 'D:/项目/温度计/components/app_ui',
+    lvgl: { dir: 'D:/项目/温度计/managed_components/lvgl__lvgl' },
+  };
+
+  const r = writeBuildScript(ctx);
+  const scriptBuf = fs.readFileSync(r.script);
+  const script = scriptBuf.toString('utf8');
+
+  assert.notEqual(scriptBuf[0], 0xef, 'build.cmd must not start with a UTF-8 BOM');
+  assert.equal(scriptBuf[0], 0x40, "build.cmd must start with '@echo off'");
+  assert.ok(
+    script.startsWith('@echo off\nchcp 65001 >nul\n'),
+    `code page switch must follow @echo off:\n${script.slice(0, 80)}`,
+  );
+  // Non-ASCII paths survive as UTF-8 in both generated files.
+  assert.ok(script.includes('D:\\工具\\lvglui'), script);
+  const cacheBuf = fs.readFileSync(r.cacheScript);
+  assert.notEqual(cacheBuf[0], 0xef, 'lvglui.cmake must not start with a UTF-8 BOM');
+  assert.ok(cacheBuf.toString('utf8').includes('D:/项目/温度计'));
+
+  // writeIfChanged keeps the mtime stable when nothing changed, so a second
+  // call does not make ninja rebuild the world.
+  const fixed = new Date(1000);
+  fs.utimesSync(r.script, fixed, fixed);
+  writeBuildScript(ctx);
+  assert.ok(fs.statSync(r.script).mtimeMs < 2000, 'a repeat call must not rewrite build.cmd');
 });

@@ -10,7 +10,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 
-import { parseServerArgs, resolveProjectDir } from '../../cli/lvglui-mcp.mjs';
+import { callTool, parseServerArgs, resolveProjectDir } from '../../cli/lvglui-mcp.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const SERVER = path.join(ROOT, 'cli', 'lvglui-mcp.mjs');
@@ -238,5 +238,66 @@ test('MCP server --project startup default beats env/cwd and call project beats 
     await srv.close();
     assert.equal(srv.stderr, '', `server wrote to stderr:\n${srv.stderr}`);
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('parseServerArgs rejects whitespace-only --project values', () => {
+  for (const argv of [['--project', '   '], ['--project=\t'], ['--project=   '], ['--project=']]) {
+    const parsed = parseServerArgs(argv);
+    assert.equal(parsed.ok, false, `expected rejection for ${JSON.stringify(argv)}`);
+    assert.match(parsed.error, /--project/);
+  }
+});
+
+test('resolveProjectDir rejects unusable explicit project values instead of falling back', () => {
+  const cwd = path.resolve('/tmp/lvglui-cwd');
+
+  for (const value of ['', '   ', 123, null]) {
+    assert.throws(
+      () => resolveProjectDir({ project: value }, {}, {}, cwd),
+      /project 参数/,
+      `project=${JSON.stringify(value)} must be rejected`,
+    );
+  }
+  assert.throws(() => resolveProjectDir({}, { project: '   ' }, {}, cwd), /--project/);
+
+  // A whitespace-only env var is unset, not a project named "   ".
+  assert.equal(resolveProjectDir({}, {}, { LVGLUI_PROJECT: '   ' }, cwd), cwd);
+});
+
+function toolBody(result) {
+  return JSON.parse(result.content.find((part) => part.type === 'text').text);
+}
+
+test('callTool turns an invalid project argument into a validation error', async () => {
+  for (const value of ['   ', 123, null]) {
+    const r = await callTool('detect_project', { project: value });
+    assert.equal(r.isError, true, `project=${JSON.stringify(value)}`);
+    assert.match(toolBody(r).message, /project 参数/);
+    assert.equal(toolBody(r).ok, false);
+  }
+});
+
+test('render_ui rejects out-of-range frames and maxHeapPct values', async () => {
+  for (const frames of [0, -1, 1.5, '12', true, 10001, Number.POSITIVE_INFINITY]) {
+    const r = await callTool('render_ui', { frames });
+    assert.equal(r.isError, true, `frames=${String(frames)} must be rejected`);
+    assert.match(toolBody(r).message, /frames/);
+  }
+  for (const maxHeapPct of [0, 101, 50.5, '50', true, Number.NaN]) {
+    const r = await callTool('render_ui', { maxHeapPct });
+    assert.equal(r.isError, true, `maxHeapPct=${String(maxHeapPct)} must be rejected`);
+    assert.match(toolBody(r).message, /maxHeapPct/);
+  }
+
+  // Valid scalars pass validation; the failure must come from the project
+  // context instead of these options.
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-mcp-valid-'));
+  try {
+    const r = await callTool('render_ui', { project, frames: 12, maxHeapPct: 70 });
+    assert.equal(r.isError, true);
+    assert.doesNotMatch(toolBody(r).message, /frames|maxHeapPct/);
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
   }
 });

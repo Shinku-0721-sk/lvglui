@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { loadContext } from '../core/context.mjs';
@@ -88,6 +88,9 @@ const KNOWN_FLAGS = new Set([
 
 const FRAMES_MAX = 10000;
 const PORT_MAX = 65535;
+const DEFAULT_SERVE_PORT = 8765;
+// serve tries 8765-8774, matching the documented "port busy -> +1" behaviour.
+const SERVE_PORT_ATTEMPTS = 10;
 
 const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
 
@@ -129,7 +132,7 @@ const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
   --dry-run         new 只报告会改哪些文件，不落盘
   --version         打印工具版本与 CLI 路径后退出
-  --json            render / build / doctor / new 只向 stdout 输出结果 JSON，日志走 stderr
+  --json            render / build / doctor / new / preview 只向 stdout 输出结果 JSON，日志走 stderr
   --force           init 兼容参数（v1 不覆盖已有文件）
   --no-render       init 后不做空白页渲染
   --port <n>        serve 起始端口（默认 8765）
@@ -751,9 +754,21 @@ async function runNew(flags, positionals) {
   return 0;
 }
 
-async function runPreview(flags) {
-  const ctx = loadFor('preview', flags);
-  if (!ctx.ok) return reportContextFailure(ctx, false);
+/**
+ * Open the live preview window.
+ *
+ * `options` is a test seam: `ctx` injects a loaded context, `preview` replaces
+ * `previewProject` and `exit` replaces `process.exit` so unit tests can assert
+ * the JSON contract without spawning a window.
+ *
+ * @param {object} flags parsed CLI flags
+ * @param {{ctx?: object, preview?: Function, exit?: Function}} [options]
+ * @returns {Promise<number>} exit code
+ */
+export async function runPreview(flags, options = {}) {
+  const opts = options !== null && typeof options === 'object' ? options : {};
+  const ctx = opts.ctx ?? loadFor('preview', flags);
+  if (!ctx.ok) return reportContextFailure(ctx, flags.json);
 
   if (flags.stop === true) {
     const r = stopPreview(ctx);
@@ -769,8 +784,13 @@ async function runPreview(flags) {
     return 2;
   }
 
-  const result = previewProject(ctx, { topmost: flags.topmost === true, page: flags.page });
+  const preview = typeof opts.preview === 'function' ? opts.preview : previewProject;
+  // ui_port.h lives outside uiDir; the C window must watch it too, otherwise
+  // editing the port header leaves the preview showing stale data.
+  const extraWatch = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? [ctx.portInclude] : [];
+  const result = preview(ctx, { topmost: flags.topmost === true, page: flags.page, extraWatch });
   if (!result.ok) {
+    if (flags.json) writeJson(result);
     console.error(`[lvglui] preview failed (${result.error?.stage ?? 'unknown'}): ${result.error?.message ?? 'unknown error'}`);
     switch (result.error?.stage) {
       case 'ctx':
@@ -783,11 +803,102 @@ async function runPreview(flags) {
     }
   }
 
-  console.log(`[lvglui] preview pid=${result.pid} args=${(result.args ?? []).join(' ')}`);
-  // previewProject 的窗口是 detached:false 的子进程；不主动退出的话 CLI 会一直
+  if (flags.json) writeJson(result);
+  else console.log(`[lvglui] preview pid=${result.pid} args=${(result.args ?? []).join(' ')}`);
+  // previewProject 的窗口是 detached 的子进程；不主动退出的话 CLI 会一直
   // 挂在这个 child handle 上。先 flush stdout，再退出，窗口本身继续运行。
-  process.stdout.write('', () => process.exit(0));
+  const exit = typeof opts.exit === 'function' ? opts.exit : process.exit;
+  process.stdout.write('', () => exit(0));
   return 0;
+}
+
+const WATCH_DEBOUNCE_MS = 300;
+
+// Files outside uiDir whose edits change what a render should look like:
+// ui_port.h (via its include dir), lvglui.json and sdkconfig. Missing files
+// are skipped: watch only what actually exists.
+export function extraWatchPaths(ctx) {
+  const root = typeof ctx?.root === 'string' ? ctx.root : '';
+  const configFile = typeof ctx?.configFile === 'string' && ctx.configFile !== ''
+    ? ctx.configFile
+    : (root === '' ? '' : path.join(root, 'lvglui.json'));
+  const candidates = [ctx?.portInclude, configFile, root === '' ? '' : path.join(root, 'sdkconfig')];
+  const result = [];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || candidate === '') continue;
+    if (result.includes(candidate)) continue;
+    try {
+      fs.statSync(candidate);
+      result.push(candidate);
+    } catch {
+      // not present: nothing to watch
+    }
+  }
+  return result;
+}
+
+// Mount every fs.watch the watch/serve commands need. Every watcher gets an
+// 'error' handler: a watched directory can be deleted or renamed at any time,
+// and an unhandled 'error' event would crash the CLI instead of just stopping
+// that one watch.
+function createProjectWatchers(ctx, onChange) {
+  const watchers = [];
+  const failures = [];
+  let uiProblem = null;
+
+  const mount = (target, { recursive = false, filter = null } = {}) => {
+    try {
+      const watcher = fs.watch(target, { recursive }, (_event, filename) => {
+        if (filter && !filter(filename)) return;
+        onChange();
+      });
+      watcher.on('error', (e) => {
+        const message = `watch ${target}: ${e.message}`;
+        failures.push(message);
+        console.error(`[lvglui] ${message}`);
+      });
+      watchers.push(watcher);
+      return null;
+    } catch (e) {
+      failures.push(`cannot watch ${target}: ${e.message}`);
+      return e.message;
+    }
+  };
+
+  if (typeof ctx.uiDir === 'string' && ctx.uiDir !== '') {
+    uiProblem = mount(ctx.uiDir, {
+      recursive: true,
+      // Only C sources matter for a render; editor temp files must not loop.
+      filter: (filename) => !filename || /\.(c|h)$/i.test(String(filename)),
+    });
+  }
+
+  for (const target of extraWatchPaths(ctx)) {
+    let stats;
+    try {
+      stats = fs.statSync(target);
+    } catch {
+      continue;
+    }
+    // Directory watches are recursive on Windows only (the platform this tool
+    // targets); elsewhere watch the single file or the directory's children.
+    mount(target, { recursive: process.platform === 'win32' && stats.isDirectory() });
+  }
+
+  return {
+    failures,
+    problem: uiProblem,
+    close() {
+      for (const watcher of watchers) {
+        try {
+          watcher.close();
+        } catch {
+          // already closed
+        }
+      }
+      watchers.length = 0;
+    },
+  };
 }
 
 function runWatch(flags) {
@@ -828,25 +939,21 @@ function runWatch(flags) {
     }
   };
 
-  let watcher;
-  try {
-    watcher = fs.watch(ctx.uiDir, { recursive: true }, (_event, filename) => {
-      if (filename && !/\.(c|h)$/i.test(String(filename))) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(renderNow, 300);
-    });
-  } catch (e) {
-    console.error(`[lvglui] cannot watch ${ctx.uiDir}: ${e.message}`);
+  const watchers = createProjectWatchers(ctx, () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(renderNow, WATCH_DEBOUNCE_MS);
+  });
+  if (watchers.problem) {
+    console.error(`[lvglui] cannot watch ${ctx.uiDir}: ${watchers.problem}`);
+    watchers.close();
     return 3;
   }
+  for (const failure of watchers.failures) console.error(`[lvglui] warning: ${failure}`);
 
   renderNow();
   const stop = () => {
-    try {
-      watcher.close();
-    } catch {
-      // already closed
-    }
+    if (timer) clearTimeout(timer);
+    watchers.close();
     process.exit(0);
   };
   process.on('SIGINT', stop);
@@ -896,15 +1003,35 @@ events.onerror = () => { status.textContent = 'event stream disconnected; retryi
 </body>
 </html>`;
 
-async function runServe(flags) {
-  const ctx = loadFor('serve', flags);
+/**
+ * Serve the render output over HTTP with Server-Sent Events updates.
+ *
+ * `options` is the test seam for this long-running command: `ctx` injects a
+ * loaded context, `port`/`portAttempts` pin the listen range, `renderOnce`
+ * replaces the render subprocess, `onListening` receives a handle with
+ * `close()`, and `installSignalHandlers: false` keeps process-level handlers
+ * out of unit tests.
+ *
+ * @param {object} flags parsed CLI flags
+ * @param {{ctx?: object, port?: number, portAttempts?: number,
+ *   renderOnce?: Function, onListening?: Function,
+ *   installSignalHandlers?: boolean}} [options]
+ * @returns {Promise<number>} 0 once listening, 3 when no port can be bound
+ */
+export async function runServe(flags = {}, options = {}) {
+  const opts = options !== null && typeof options === 'object' ? options : {};
+  const ctx = opts.ctx ?? loadFor('serve', flags);
   if (!ctx.ok) return reportContextFailure(ctx, false);
 
   const clients = new Set();
-  const shotDir = flags.out !== undefined ? path.resolve(flags.out) : ctx.outDir;
+  const shotDir = flags.out !== undefined
+    ? path.resolve(flags.out)
+    : (typeof ctx.outDir === 'string' && ctx.outDir !== '' ? ctx.outDir : path.join(ctx.root, '.lvglui', 'out'));
   let last = null;
   let busy = false;
   let queued = false;
+  let renderChild = null;
+  let shuttingDown = false;
 
   const broadcast = (result) => {
     const payload = {
@@ -941,40 +1068,46 @@ async function runServe(flags) {
 
   // Never call renderProject() from an HTTP callback: it uses spawnSync and
   // would freeze the event loop. One child CLI render at a time instead.
-  const queueRender = () => {
-    if (busy) {
-      queued = true;
-      return;
+  const finishRender = (result) => {
+    busy = false;
+    if (shuttingDown) return;
+    broadcast(result);
+    if (queued) {
+      queued = false;
+      queueRender();
     }
-    busy = true;
+  };
 
+  const renderArgs = () => {
     const args = [fileURLToPath(import.meta.url), 'render', '--project', ctx.root, '--json'];
     if (flags.width !== undefined) args.push('--width', String(flags.width));
     if (flags.height !== undefined) args.push('--height', String(flags.height));
     if (flags.frames !== undefined) args.push('--frames', String(flags.frames));
     if (flags.out !== undefined) args.push('--out', flags.out);
     if (flags.noBuild === true) args.push('--no-build');
+    return args;
+  };
 
+  // Keep the running render child reachable so shutdown can kill the whole
+  // tree; otherwise a build keeps .build-lock after the server exits.
+  const spawnRender = (done) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
-    const child = spawn(process.execPath, args, {
+    const child = spawn(process.execPath, renderArgs(), {
       // Keep the child's cwd equal to this process so a relative --out
       // resolves to the same directory that /shot.png serves.
       cwd: process.cwd(),
       windowsHide: true,
       env: process.env,
     });
+    renderChild = child;
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      broadcast(result);
-      busy = false;
-      if (queued) {
-        queued = false;
-        queueRender();
-      }
+      if (renderChild === child) renderChild = null;
+      done(result);
     };
 
     child.stdout.on('data', (chunk) => {
@@ -1004,8 +1137,44 @@ async function runServe(flags) {
     });
   };
 
+  const renderOnce = typeof opts.renderOnce === 'function' ? opts.renderOnce : null;
+  const queueRender = () => {
+    if (shuttingDown) return;
+    if (busy) {
+      queued = true;
+      return;
+    }
+    busy = true;
+
+    if (renderOnce) {
+      Promise.resolve()
+        .then(() => renderOnce())
+        .then(
+          (result) => finishRender(result && typeof result === 'object'
+            ? result
+            : { ok: false, error: { stage: 'render', message: 'render produced no result' } }),
+          (e) => finishRender({ ok: false, error: { stage: 'render', message: e?.message ?? String(e) } }),
+        );
+      return;
+    }
+    try {
+      spawnRender(finishRender);
+    } catch (e) {
+      finishRender({ ok: false, error: { stage: 'spawn', message: e.message } });
+    }
+  };
+
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    let url;
+    try {
+      url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      // A malformed request target must not throw out of the connection
+      // handler: that would be an uncaught exception and kill the server.
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('bad request');
+      return;
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('method not allowed');
@@ -1066,45 +1235,125 @@ async function runServe(flags) {
     res.end('not found');
   });
 
-  const basePort = flags.port ?? 8765;
+  const basePort = Number.isInteger(opts.port)
+    ? opts.port
+    : (Number.isInteger(flags.port) ? flags.port : DEFAULT_SERVE_PORT);
+  const attempts = Number.isInteger(opts.portAttempts) && opts.portAttempts > 0
+    ? opts.portAttempts
+    : SERVE_PORT_ATTEMPTS;
 
-  const listen = (port, remaining) => {
-    const onError = (e) => {
-      server.removeListener('listening', onListening);
-      if (e.code === 'EADDRINUSE' && remaining > 0) {
-        console.error(`[lvglui] port ${port} busy, trying ${port + 1}`);
-        listen(port + 1, remaining - 1);
-        return;
+  // Await every listen attempt. Returning 0 before the ports are exhausted
+  // used to let main() stamp a stale success code over the failure.
+  let listening = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const port = basePort + attempt;
+    const result = await listenAttempt(server, port);
+    if (result.ok) {
+      listening = result;
+      break;
+    }
+    if (result.code === 'EADDRINUSE' && attempt < attempts - 1) {
+      console.error(`[lvglui] port ${port} busy, trying ${port + 1}`);
+      continue;
+    }
+    console.error(`[lvglui] cannot listen on 127.0.0.1:${port}: ${result.message}`);
+    try {
+      server.close();
+    } catch {
+      // never listened
+    }
+    return 3;
+  }
+  if (!listening) return 3;
+
+  console.error(`[lvglui] serve http://127.0.0.1:${listening.port}`);
+  console.error(`[lvglui] project=${ctx.root} out=${shotDir}`);
+
+  // Re-render when the UI sources or the project config/port header change.
+  let timer = null;
+  const watchers = createProjectWatchers(ctx, () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(queueRender, WATCH_DEBOUNCE_MS);
+  });
+  for (const failure of watchers.failures) console.error(`[lvglui] warning: ${failure}`);
+
+  const killRenderChild = () => {
+    const child = renderChild;
+    renderChild = null;
+    if (!child) return;
+    try {
+      if (process.platform === 'win32' && typeof child.pid === 'number') {
+        // The render child spawns cmd -> cmake -> ninja. taskkill /T reaches
+        // the whole tree; a bare kill would leave builders holding the lock.
+        // Spawn it synchronously: the CLI exits right after close().
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+      } else {
+        child.kill('SIGTERM');
       }
-      console.error(`[lvglui] cannot listen on 127.0.0.1:${port}: ${e.message}`);
-      process.exitCode = 3;
-    };
-    const onListening = () => {
-      server.removeListener('error', onError);
-      const address = server.address();
-      const actual = typeof address === 'object' && address ? address.port : port;
-      console.error(`[lvglui] serve http://127.0.0.1:${actual}`);
-      console.error(`[lvglui] project=${ctx.root} out=${shotDir}`);
-      queueRender();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, '127.0.0.1');
+    } catch {
+      // best effort: the process already exited
+    }
   };
 
-  listen(basePort, 9);
-
-  const stop = () => {
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    shuttingDown = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    watchers.close();
+    killRenderChild();
     try {
       server.close();
     } catch {
       // already closed
     }
+  };
+
+  const stop = () => {
+    close();
     process.exit(0);
   };
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
+  if (opts.installSignalHandlers !== false) {
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  }
+
+  queueRender();
+  if (typeof opts.onListening === 'function') {
+    opts.onListening({ server, port: listening.port, close });
+  }
   return 0;
+}
+
+function listenAttempt(server, port) {
+  return new Promise((resolve) => {
+    const onError = (e) => {
+      server.removeListener('listening', onListening);
+      resolve({ ok: false, code: e.code ?? null, message: e.message });
+    };
+    const onListening = () => {
+      server.removeListener('error', onError);
+      const address = server.address();
+      const actual = typeof address === 'object' && address ? address.port : port;
+      resolve({ ok: true, port: actual });
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    try {
+      server.listen(port, '127.0.0.1');
+    } catch (e) {
+      server.removeListener('error', onError);
+      server.removeListener('listening', onListening);
+      resolve({ ok: false, code: e.code ?? null, message: e.message });
+    }
+  });
 }
 
 function toPosix(value) {

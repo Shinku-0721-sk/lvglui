@@ -149,8 +149,11 @@ function cmakeQuote(value, label) {
   return `"${text.replace(/\\/g, '/')}"`;
 }
 
-function renderCache(values, buildDir) {
-  const mapped = {
+// Single source of truth for every cache variable's expected value. Both the
+// generated `lvglui.cmake` and the stale-cache comparison read this mapping, so
+// adding a CMakeEntries row can never leave the cache check out of sync again.
+function cacheValues(values, buildDir) {
+  return {
     toolDir: values.toolDir,
     root: values.root,
     uiDir: values.uiDir,
@@ -166,6 +169,10 @@ function renderCache(values, buildDir) {
     hasPages: values.hasPages ? 'ON' : 'OFF',
     portInclude: values.portInclude,
   };
+}
+
+function renderCache(values, buildDir) {
+  const mapped = cacheValues(values, buildDir);
   const lines = CMakeEntries.map(([name, key, type]) => (
     `set(${name} ${cmakeQuote(mapped[key], key)} CACHE ${type} "")`
   ));
@@ -182,6 +189,10 @@ function renderScript(values, buildDir, cacheScript) {
   const vcvarsLog = `${tmp}\\vcvars.log`;
   const lines = [
     '@echo off',
+    // The script is UTF-8 (no BOM). Without this, cmd.exe on a Chinese Windows
+    // interprets it as CP936 and mangles non-ASCII project paths in every
+    // command below, so builds from D:\项目\... fail with "file not found".
+    'chcp 65001 >nul',
     `set "TMP=${tmp}"`,
     'set "TEMP=%TMP%"',
     'if not exist "%TMP%" mkdir "%TMP%"',
@@ -249,19 +260,23 @@ function clearStaleCmakeCache(buildDir, values) {
   };
   const samePath = (actual, expected) =>
     actual === null || path.resolve(actual).toLowerCase() === path.resolve(expected).toLowerCase();
+  const sameValue = (actual, expected) => actual === null || actual === expected;
+  const PATH_TYPES = new Set(['PATH', 'FILEPATH']);
 
-  const stale =
-    !samePath(value('CMAKE_HOME_DIRECTORY'), values.toolDir) ||
-    !samePath(value('LVGLUI_PROJECT_DIR'), values.root) ||
-    !samePath(value('LVGLUI_UI_DIR'), values.uiDir) ||
-    !samePath(value('LVGLUI_LVGL_DIR'), values.lvglDir) ||
-    !samePath(value('LVGLUI_FONT_PATH'), values.fontPath) ||
-    (value('LVGLUI_ENTRY') !== null && value('LVGLUI_ENTRY') !== values.entry) ||
-    (value('LVGLUI_FONT_NAME') !== null && value('LVGLUI_FONT_NAME') !== values.fontName) ||
-    (value('LVGLUI_FREETYPE') !== null && value('LVGLUI_FREETYPE') !== (values.freetype ? 'ON' : 'OFF')) ||
-    (value('LVGLUI_FREETYPE_DIR') !== null && value('LVGLUI_FREETYPE_DIR') !== values.freetypeDir) ||
-    (value('LVGLUI_HAS_PAGES') !== null && value('LVGLUI_HAS_PAGES') !== (values.hasPages ? 'ON' : 'OFF')) ||
-    !samePath(value('LVGLUI_PORT_INCLUDE'), values.portInclude);
+  const mapped = cacheValues(values, values.buildDir);
+  let stale = !samePath(value('CMAKE_HOME_DIRECTORY'), values.toolDir);
+  if (!stale) {
+    for (const [name, key, type] of CMakeEntries) {
+      const actual = value(name);
+      const same = PATH_TYPES.has(type) ? samePath : sameValue;
+      // A missing entry means the cache predates this variable; -C cannot set
+      // it once the cache exists, so treat it as stale and reconfigure.
+      if (actual === null || !same(actual, mapped[key])) {
+        stale = true;
+        break;
+      }
+    }
+  }
 
   if (!stale) return;
 

@@ -61,7 +61,7 @@ export function parseServerArgs(argv = []) {
     }
     if (arg === '--project') {
       const next = argv[i + 1];
-      if (typeof next !== 'string' || next === '' || next.startsWith('-')) {
+      if (typeof next !== 'string' || next.trim() === '' || next.startsWith('-')) {
         return { ok: false, error: '--project 需要一个目录路径' };
       }
       project = next;
@@ -70,7 +70,7 @@ export function parseServerArgs(argv = []) {
     }
     if (arg.startsWith('--project=')) {
       const value = arg.slice('--project='.length);
-      if (value === '') return { ok: false, error: '--project 需要一个目录路径' };
+      if (value.trim() === '') return { ok: false, error: '--project 需要一个目录路径' };
       project = value;
       continue;
     }
@@ -83,6 +83,11 @@ export function parseServerArgs(argv = []) {
 /**
  * Resolve the project directory: per-call `project` → startup `--project` →
  * `LVGLUI_PROJECT` → cwd.
+ *
+ * An explicitly supplied but unusable value (`""`, `"   "`, `123`, `null`) is a
+ * caller error: it throws a message the tool layer turns into a validation
+ * error, instead of silently falling back to cwd or crashing in path.resolve.
+ * A whitespace-only `LVGLUI_PROJECT` is treated as unset.
  */
 export function resolveProjectDir(
   toolArgs = {},
@@ -90,7 +95,23 @@ export function resolveProjectDir(
   env = process.env,
   cwd = process.cwd(),
 ) {
-  const raw = toolArgs?.project ?? serverOptions?.project ?? env?.LVGLUI_PROJECT ?? cwd;
+  const projectString = (value, label) => {
+    if (typeof value !== 'string' || value.trim() === '') {
+      throw new Error(`${label} 必须是目录路径字符串（不能为空或纯空白）`);
+    }
+    return value;
+  };
+
+  const callProject = toolArgs?.project;
+  if (callProject !== undefined) projectString(callProject, 'project 参数');
+  const startupProject = serverOptions?.project;
+  if (startupProject !== undefined && startupProject !== null) {
+    projectString(startupProject, '--project 参数');
+  }
+  const envProject = env?.LVGLUI_PROJECT;
+  const fromEnv = typeof envProject === 'string' && envProject.trim() !== '' ? envProject : undefined;
+
+  const raw = callProject ?? startupProject ?? fromEnv ?? cwd;
   return path.resolve(cwd, String(raw));
 }
 
@@ -362,8 +383,16 @@ function resolveToolchain(ctx) {
   };
 }
 
-async function callTool(name, args = {}, serverOptions = {}) {
-  const project = projectArg(args, serverOptions);
+const FRAMES_MAX = 10000;
+
+// Exported for unit tests: the transport layer only adds JSON-RPC framing.
+export async function callTool(name, args = {}, serverOptions = {}) {
+  let project;
+  try {
+    project = projectArg(args, serverOptions);
+  } catch (e) {
+    return errorResult(e.message);
+  }
 
   if (name === 'detect_project') {
     const ctx = load(project, false, args);
@@ -385,6 +414,19 @@ async function callTool(name, args = {}, serverOptions = {}) {
   }
 
   if (name === 'render_ui') {
+    // Validate scalar options before loading the project: a bad frame count
+    // must be a clear tool error, not a coerced 1 or a deep render failure.
+    if (args.frames !== undefined
+      && (!Number.isSafeInteger(args.frames) || args.frames < 1 || args.frames > FRAMES_MAX)) {
+      return errorResult(`frames 必须是 1..${FRAMES_MAX} 的整数`);
+    }
+    if (args.maxHeapPct !== undefined
+      && (typeof args.maxHeapPct !== 'number'
+        || !Number.isInteger(args.maxHeapPct)
+        || args.maxHeapPct < 1
+        || args.maxHeapPct > 100)) {
+      return errorResult('maxHeapPct 必须是 1..100 的整数');
+    }
     if (args.taps !== undefined && args.gestures !== undefined) {
       return toolResult(
         {
@@ -511,6 +553,9 @@ async function callTool(name, args = {}, serverOptions = {}) {
     if (action === 'add') {
       const r = fontAddWithChanges(ctx, {
         fontPath: args.fontPath,
+        // Relative fontPath values are relative to the target project, not the
+        // MCP server's own working directory.
+        baseDir: ctx.root,
         preset: args.preset,
         size: args.size,
         chars: args.chars,
@@ -542,7 +587,9 @@ async function callTool(name, args = {}, serverOptions = {}) {
     if (typeof args.page === 'string' && ctx.pages?.supported !== true) {
       return errorResult('界面没有实现 ui_page_* 契约，不能按页预览');
     }
-    const p = previewProject(ctx, { topmost: args.topmost === true, page: args.page });
+    // ui_port.h lives outside uiDir; the preview window must watch it too.
+    const extraWatch = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? [ctx.portInclude] : [];
+    const p = previewProject(ctx, { topmost: args.topmost === true, page: args.page, extraWatch });
     return toolResult(p, !p.ok);
   }
 

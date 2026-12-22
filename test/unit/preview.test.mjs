@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { previewArgs, previewProject } from '../../core/preview.mjs';
+import { LAUNCHER_SOURCES, previewArgs, previewProject } from '../../core/preview.mjs';
 
 // Absolute paths on purpose: previewArgs must pass project/UI paths through
 // unchanged and never reconstruct them from the executable location.
@@ -26,6 +26,19 @@ function valueOf(args, flag) {
   assert.notEqual(index, -1, `missing ${flag}`);
   return args[index + 1];
 }
+
+test('LAUNCHER_SOURCES covers every file the preview launcher is built from', () => {
+  const toolDir = path.resolve(import.meta.dirname, '../..');
+
+  // Regenerating preview.exe must notice a changed header or module-definition
+  // file too, otherwise a fix there keeps the stale window behaviour.
+  for (const rel of ['host/ui.def', 'host/png_write.h']) {
+    assert.ok(LAUNCHER_SOURCES.includes(rel), `${rel} must trigger a launcher rebuild`);
+  }
+  for (const rel of LAUNCHER_SOURCES) {
+    assert.ok(fs.existsSync(path.join(toolDir, rel)), `LAUNCHER_SOURCES entry does not exist: ${rel}`);
+  }
+});
 
 test('previewArgs builds the full parameterized command line', () => {
   const ctx = projectCtx();

@@ -262,17 +262,102 @@ function patchTheme(source, symbol) {
   return { ok: true, text: out, reason: '' };
 }
 
-function patchCMake(source, relFile) {
-  if (/\bSRC_DIRS\b/.test(source)) return { changed: false, text: source, reason: 'SRC_DIRS' };
-  if (source.includes(`"${relFile}"`)) return { changed: false, text: source, reason: 'present' };
-  const line = `    "${relFile}"\n`;
-  const marker = /\n([ \t]*INCLUDE_DIRS)/;
-  if (marker.test(source)) {
-    return { changed: true, text: source.replace(marker, `\n${line}$1`), reason: 'SRCS' };
+// Keywords that end the SRCS argument segment of idf_component_register().
+const CMAKE_SRCS_BOUNDARY = new Set([
+  'INCLUDE_DIRS', 'PRIV_INCLUDE_DIRS', 'REQUIRES', 'PRIV_REQUIRES', 'EMBED_FILES',
+]);
+
+function lineIndentAt(source, index) {
+  const start = source.lastIndexOf('\n', index - 1) + 1;
+  const match = /^[ \t]*/.exec(source.slice(start, index));
+  return match ? match[0] : '';
+}
+
+// First occurrence of `keyword` that is not inside a `#` comment. A comment
+// that merely mentions SRCS/INCLUDE_DIRS must not redefine the insertion point.
+function findCmakeKeyword(source, keyword) {
+  const re = new RegExp(`\\b${keyword}\\b`, 'g');
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    const lineStart = source.lastIndexOf('\n', match.index - 1) + 1;
+    if (source.slice(lineStart, match.index).includes('#')) continue;
+    return match;
   }
-  const close = source.lastIndexOf(')');
-  if (close === -1) return { changed: false, text: source, reason: 'no close paren' };
-  return { changed: true, text: `${source.slice(0, close)}${line}${source.slice(close)}`, reason: 'SRCS' };
+  return null;
+}
+
+// Insert `relFile` into the SRCS segment of idf_component_register().
+//
+// The old fallback inserted before the last ')' of the whole file, which put
+// the source after `REQUIRES lvgl` and made CMake treat it as a requirement
+// name. Walk the SRCS segment instead: insert after the last quoted entry, and
+// stop at the next keyword or the closing parenthesis. When no safe SRCS block
+// exists, refuse to write rather than guess.
+function patchCMake(source, relFile) {
+  if (findCmakeKeyword(source, 'SRC_DIRS')) return { ok: true, changed: false, text: source, reason: 'SRC_DIRS' };
+  if (source.includes(`"${relFile}"`)) return { ok: true, changed: false, text: source, reason: 'present' };
+
+  const keyword = findCmakeKeyword(source, 'SRCS');
+  if (!keyword) {
+    return {
+      ok: false,
+      changed: false,
+      text: source,
+      reason: 'no SRCS',
+      problem: 'CMakeLists.txt 里没有 SRCS 参数段，无法安全加入字体源文件',
+    };
+  }
+
+  let i = keyword.index + keyword[0].length;
+  let last = null;
+  while (i < source.length) {
+    const ch = source[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      const newline = source.indexOf('\n', i);
+      i = newline === -1 ? source.length : newline + 1;
+      continue;
+    }
+    if (ch === ')') break;
+    if (ch === '"') {
+      let end = i + 1;
+      while (end < source.length && source[end] !== '"') end++;
+      end = Math.min(end + 1, source.length);
+      last = { end, indent: lineIndentAt(source, i) };
+      i = end;
+      continue;
+    }
+    const word = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(i));
+    if (word) {
+      if (CMAKE_SRCS_BOUNDARY.has(word[0])) break;
+      i += word[0].length;
+      continue;
+    }
+    i++;
+  }
+
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const indent = last ? last.indent : '    ';
+  const line = `${eol}${indent}"${relFile}"`;
+  let at;
+  if (last) {
+    const newline = source.indexOf('\n', last.end);
+    at = newline === -1 ? source.length : newline;
+    if (at > 0 && source[at - 1] === '\r') at--; // keep a CRLF file CRLF
+  } else {
+    // No entry in the SRCS segment yet: insert directly after the keyword, so
+    // a same-line `SRCS INCLUDE_DIRS ...` still grows inside the parentheses.
+    at = keyword.index + keyword[0].length;
+  }
+  return {
+    ok: true,
+    changed: true,
+    text: `${source.slice(0, at)}${line}${source.slice(at)}`,
+    reason: 'SRCS',
+  };
 }
 
 function escapeRegExp(value) {
@@ -412,11 +497,15 @@ export function fontAdd(ctx, options = {}) {
     return fontFailure(`不支持的字体模式: ${dynamic}`);
   }
 
+  // Relative font paths resolve against `baseDir`. The MCP server passes the
+  // project root, so `fontPath: "assets/x.ttf"` means the same file no matter
+  // which directory the server was started from.
+  const baseDir = text(options.baseDir) === '' ? process.cwd() : path.resolve(String(options.baseDir));
   const preset = options.preset ?? '';
   let sourceFont;
   if (text(options.fontPath) !== '') {
     if (preset !== '') return fontFailure('不能同时指定字体文件和 --preset');
-    sourceFont = path.resolve(process.cwd(), options.fontPath);
+    sourceFont = path.resolve(baseDir, options.fontPath);
   } else {
     const name = preset === '' ? FONT_PRESET : preset;
     if (name !== FONT_PRESET) return fontFailure(`不支持的字体预设: ${name}`);
@@ -427,13 +516,40 @@ export function fontAdd(ctx, options = {}) {
   const root = path.resolve(ctx.root);
   const uiDir = path.resolve(root, ctx.uiDir);
   const themePath = path.join(uiDir, 'src', 'ui_theme.c');
+  const fontsDir = path.join(uiDir, FONT_DIR);
+  const header = path.join(uiDir, 'include', HEADER_NAME);
+  const applyPath = path.join(uiDir, 'src', 'ui_font_apply.c');
+  const cmakePath = path.join(uiDir, 'CMakeLists.txt');
+  const cmakeSource = fs.existsSync(cmakePath) ? fs.readFileSync(cmakePath, 'utf8') : null;
+
+  // ---- Read-only preflight -------------------------------------------
+  // Every check that can fail runs before removeGeneratedArtifacts() deletes or
+  // rewrites anything: a validation error must leave the existing font files,
+  // theme hook, CMakeLists.txt and lvglui.json exactly as they were.
+  const hasTheme = fs.existsSync(themePath);
+  if (hasTheme && !patchTheme(fs.readFileSync(themePath, 'utf8'), '').ok) {
+    return fontFailure('无法自动接入字体：ui_theme.c 中没有 void ui_theme_init(lv_obj_t *root)');
+  }
+  // Probe the final SRCS edits on the current file. Removal only deletes lines,
+  // so a plan that works now still works after removeGeneratedArtifacts().
+  const cmakeProblem = (relFiles) => {
+    if (cmakeSource === null) return null;
+    let probe = cmakeSource;
+    for (const relFile of relFiles) {
+      const plan = patchCMake(probe, relFile);
+      if (!plan.ok) return plan.problem;
+      probe = plan.text;
+    }
+    return null;
+  };
 
   if (dynamic === 'freetype') {
-    const fontsDir = path.join(uiDir, FONT_DIR);
     const base = path.basename(sourceFont);
     if (!/\.(ttf|otf)$/i.test(base)) return fontFailure(`FreeType 需要 .ttf/.otf 字体文件: ${sourceFont}`);
     const fsPath = text(options.fsPath) || text(ctx.config?.font?.fsPath) || `A:/fonts/${base}`;
     if (fsPath === '' || /[\r\n"]/.test(fsPath)) return fontFailure('font.fsPath 不能为空或包含引号/换行');
+    const cmakeIssue = cmakeProblem([toPosix(path.relative(uiDir, applyPath))]);
+    if (cmakeIssue) return fontFailure(cmakeIssue);
 
     removeGeneratedArtifacts(uiDir);
     removeConfiguredFontFile(uiDir, root, ctx.config?.font);
@@ -441,16 +557,13 @@ export function fontAdd(ctx, options = {}) {
     const dest = path.join(fontsDir, base);
     if (path.resolve(sourceFont) !== dest) fs.copyFileSync(sourceFont, dest);
 
-    const header = path.join(uiDir, 'include', HEADER_NAME);
     fs.mkdirSync(path.dirname(header), { recursive: true });
     fs.writeFileSync(header, `/* Generated by lvglui font add. Do not edit. */\n#pragma once\n#include "lvgl.h"\n\nvoid lvglui_apply_font(lv_obj_t *root);\n`, 'utf8');
 
-    const applyPath = path.join(uiDir, 'src', 'ui_font_apply.c');
     fs.mkdirSync(path.dirname(applyPath), { recursive: true });
     fs.writeFileSync(applyPath, `/* Generated by lvglui font add. Do not edit. */\n#include "ui_font.h"\n\n#ifndef LVGLUI_FONT_PATH\n#define LVGLUI_FONT_PATH ${cString(fsPath)}\n#endif\n\n#if LV_USE_FREETYPE\nstatic lv_font_t * s_lvglui_font;\n\nvoid lvglui_apply_font(lv_obj_t *root)\n{\n    if(root == NULL) return;\n    if(s_lvglui_font == NULL) {\n        s_lvglui_font = lv_freetype_font_create(LVGLUI_FONT_PATH,\n            LV_FREETYPE_FONT_RENDER_MODE_BITMAP, ${size}, LV_FREETYPE_FONT_STYLE_NORMAL);\n    }\n    if(s_lvglui_font) lv_obj_set_style_text_font(root, s_lvglui_font, 0);\n}\n#else\nvoid lvglui_apply_font(lv_obj_t *root)\n{\n    (void)root;\n}\n#endif\n`, 'utf8');
 
     const warnings = [];
-    const hasTheme = fs.existsSync(themePath);
     if (hasTheme) {
       const originalTheme = fs.readFileSync(themePath, 'utf8');
       const patched = patchTheme(originalTheme, '');
@@ -460,11 +573,11 @@ export function fontAdd(ctx, options = {}) {
       warnings.push('未找到 src/ui_theme.c；已生成 src/ui_font_apply.c，预览会自动应用，固件需在 ui_start 后调用 lvglui_apply_font(lv_screen_active())');
     }
 
-    const cmakePath = path.join(uiDir, 'CMakeLists.txt');
-    if (fs.existsSync(cmakePath)) {
+    if (cmakeSource !== null) {
       const cmake = fs.readFileSync(cmakePath, 'utf8');
-      const next = patchCMake(cmake, toPosix(path.relative(uiDir, applyPath))).text;
-      if (next !== cmake) fs.writeFileSync(cmakePath, next, 'utf8');
+      const plan = patchCMake(cmake, toPosix(path.relative(uiDir, applyPath)));
+      if (!plan.ok) return fontFailure(plan.problem);
+      if (plan.text !== cmake) fs.writeFileSync(cmakePath, plan.text, 'utf8');
     } else {
       warnings.push(`未找到 ${cmakePath}；请把 src/ui_font_apply.c 加入 UI 组件 SRCS`);
     }
@@ -489,13 +602,7 @@ export function fontAdd(ctx, options = {}) {
       chars: 0, glyphs: 0, missing: [], warnings, problems: [], config: nextConfig,
     };
   }
-  removeGeneratedArtifacts(uiDir);
-  const hasTheme = fs.existsSync(themePath);
-  const originalTheme = hasTheme ? fs.readFileSync(themePath, 'utf8') : '';
-  if (hasTheme && !findFunctionBody(originalTheme)) {
-    return fontFailure('无法自动接入字体：ui_theme.c 中没有 void ui_theme_init(lv_obj_t *root)');
-  }
-
+  // ---- Project-font preflight (still read-only) -----------------------
   const ui = collectUiCharacters(uiDir);
   const symbols = new Set([...asciiChars(), ...ui.chars]);
   if (dynamic === 'common') {
@@ -520,16 +627,23 @@ export function fontAdd(ctx, options = {}) {
     : `ui_font_${text(options.fontPath) === '' ? 'noto_sc' : 'custom'}_${size}${dynamic === 'common' ? '_common' : ''}`;
   if (!/^[A-Za-z_]\w*$/.test(suggested)) return fontFailure(`字体符号名不合法: ${suggested}`);
 
-  const fontsDir = path.join(uiDir, FONT_DIR);
   const cfile = path.join(fontsDir, `${suggested}.c`);
-  const header = path.join(uiDir, 'include', HEADER_NAME);
-  fs.mkdirSync(fontsDir, { recursive: true });
-  fs.mkdirSync(path.dirname(header), { recursive: true });
-
   const conv = lvFontConvPath(ctx.toolDir);
   if (!fs.existsSync(conv)) {
     return fontFailure('缺少 lv_font_conv，请先在工具目录运行 npm install');
   }
+  const cmakeIssue = cmakeProblem([
+    toPosix(path.relative(uiDir, cfile)),
+    toPosix(path.relative(uiDir, applyPath)),
+  ]);
+  if (cmakeIssue) return fontFailure(cmakeIssue);
+
+  // ---- Write phase ----------------------------------------------------
+  // The preflight above proved the theme/CMake edits are possible, so nothing
+  // below can reject the request after the old artifacts are already gone.
+  removeGeneratedArtifacts(uiDir);
+  fs.mkdirSync(fontsDir, { recursive: true });
+  fs.mkdirSync(path.dirname(header), { recursive: true });
 
   const args = [
     conv,
@@ -567,13 +681,14 @@ export function fontAdd(ctx, options = {}) {
   // Preview compiles ui_entry.c with -DLVGLUI_FONT_NAME and calls this hook
   // after the entry function creates the screen. Firmware can either use
   // ui_theme.c (when present) or call lvglui_apply_font() itself.
-  const applyPath = path.join(uiDir, 'src', 'ui_font_apply.c');
   fs.mkdirSync(path.dirname(applyPath), { recursive: true });
   fs.writeFileSync(applyPath, `/* Generated by lvglui font add. Do not edit. */\n#include "ui_font.h"\n\nvoid lvglui_apply_font(lv_obj_t *root)\n{\n    if (root != NULL) lv_obj_set_style_text_font(root, &${suggested}, 0);\n}\n`, 'utf8');
 
   const warnings = [...ui.warnings];
   if (hasTheme) {
-    const patched = patchTheme(originalTheme, suggested);
+    // Re-read after removeGeneratedArtifacts(): it strips the old font block
+    // before we insert the new one.
+    const patched = patchTheme(fs.readFileSync(themePath, 'utf8'), suggested);
     if (!patched.ok) {
       return fontFailure(patched.reason);
     }
@@ -582,14 +697,14 @@ export function fontAdd(ctx, options = {}) {
     warnings.push('未找到 src/ui_theme.c；已生成 src/ui_font_apply.c，预览会自动应用，固件需在 ui_start 后调用 lvglui_apply_font(lv_screen_active())');
   }
 
-  const cmakePath = path.join(uiDir, 'CMakeLists.txt');
   if (missing.length > 0) warnings.push(`字体缺字: ${missing.map((cp) => `U+${cp.toString(16).toUpperCase()}`).join(', ')}`);
-  if (fs.existsSync(cmakePath)) {
+  if (cmakeSource !== null) {
     const cmake = fs.readFileSync(cmakePath, 'utf8');
     let nextCmake = cmake;
     for (const abs of [cfile, applyPath]) {
-      const relFile = toPosix(path.relative(uiDir, abs));
-      nextCmake = patchCMake(nextCmake, relFile).text;
+      const plan = patchCMake(nextCmake, toPosix(path.relative(uiDir, abs)));
+      if (!plan.ok) return fontFailure(plan.problem);
+      nextCmake = plan.text;
     }
     if (nextCmake !== cmake) fs.writeFileSync(cmakePath, nextCmake, 'utf8');
   } else {

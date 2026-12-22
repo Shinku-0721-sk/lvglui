@@ -327,7 +327,7 @@ Common options:
   optimisation before delivery); cannot be combined with `--all-pages`
 - `--all-pages`: render every page and an additional `shot-sheet.png` overview
 - `--topmost`: keep the `preview` window on top (while it is open, `Ctrl+Alt+T` toggles this too)
-- `--json`: `render/build/doctor/new` write JSON only to stdout, logs go to stderr
+- `--json`: `render/build/doctor/new/preview` write JSON only to stdout, logs go to stderr
 - `--no-render`: skip rendering a blank page after `init`
 - `--dry-run`: `new` only reports which files would be created/modified, writes nothing
 - `--preset noto-sans-sc`: use the bundled font in `font add`

@@ -101,7 +101,10 @@ export function translate(kconfig, templateSet) {
     if (value === '') { droppedEmpty.push(name); continue; }
 
     let v;
-    if (typeof value === 'string') v = `"${value.replace(/"/g, '\\"')}"`;
+    // Backslashes first: the value already had its sdkconfig escapes decoded,
+    // so every remaining `\` needs re-escaping before quotes. Doing it in the
+    // other order would emit `"C:\path\x"`, an invalid C escape.
+    if (typeof value === 'string') v = `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
     else if (value === 1) v = '1';
     else if (value === 0) v = '0';
     else v = String(value);

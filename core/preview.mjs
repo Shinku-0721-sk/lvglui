@@ -88,13 +88,15 @@ function failure(stage, message, args = []) {
 // host sources change (a new release, a fix like the draggable window), an
 // existing preview.exe would silently keep the old behaviour, so compare the
 // mtimes of the files that make up the launcher.
-const LAUNCHER_SOURCES = [
+export const LAUNCHER_SOURCES = [
   'CMakeLists.txt',
   'host/preview_main.c',
   'host/ui_entry.c',
   'host/ui_host.h',
   'host/shot_main.c',
   'host/png_write.c',
+  'host/png_write.h',
+  'host/ui.def',
 ];
 
 function toolSourcesNewer(exePath, toolDir) {
