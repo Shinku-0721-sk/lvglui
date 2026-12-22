@@ -290,7 +290,13 @@ function listPages(shotPath, buildDir) {
   return { names };
 }
 
-function resolvePageIndex(requested, names) {
+/**
+ * Resolve `--page` for render. Numeric values are 0-based indexes into the
+ * render order (the same number `--all-pages` passes to shot.exe); page names
+ * win when they collide with a numeric string. Preview's window uses 1-based
+ * numbers instead, because the title bar and the 1-9 keys count from 1.
+ */
+export function resolvePageIndex(requested, names) {
   if (Number.isInteger(requested)) {
     return requested >= 0 && requested < names.length ? requested : -1;
   }

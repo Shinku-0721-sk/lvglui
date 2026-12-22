@@ -405,6 +405,57 @@ test('gestures CLI: drag vs swipe scrolling, slider drag and tree scroll offsets
   assert.ok(sliderNode.value > 50, `slider drag did not move value: ${sliderNode.value}`);
 });
 
+test('gestures: durations that are not multiples of 33ms interpolate by elapsed time', {
+  skip: SKIP,
+  timeout: 15 * 60 * 1000,
+}, () => {
+  ensureBuilt();
+  const out = path.join(fx.outDir, 'gestures-rem');
+
+  // 65ms = 33ms + 32ms. The endpoint is only reached on the final 32ms partial
+  // tick, and the release keeps the per-ms velocity (no extra zero-velocity
+  // read), so a wait must keep scrolling the container.
+  const swiped = render(out, [
+    '--gesture', 'swipe:70,190,70,50,65ms',
+    '--gesture', 'wait:300ms',
+  ]);
+  const swipeStep = swiped.interaction.steps[0];
+  assert.equal(swipeStep.durationMs, 65);
+  assert.equal(swipeStep.releaseMs, 33 + 65);
+  assert.equal(swipeStep.captureMs, 33 + 65);
+  const swipeRelease = requireNamed(stepTree(out, swipeStep).root, 'scroll.box');
+  const swipeFinal = requireNamed(readTree(swiped.treePath).root, 'scroll.box');
+  assert.equal(swipeRelease.scrollX, 0);
+  assert.ok(swipeRelease.scrollY > 0, `65ms swipe did not scroll: scrollY=${swipeRelease.scrollY}`);
+  assert.ok(
+    swipeFinal.scrollY > swipeRelease.scrollY,
+    `65ms swipe lost its release velocity: ${swipeRelease.scrollY} -> ${swipeFinal.scrollY}`,
+  );
+
+  // The same short duration still triggers LVGL's direction gesture on the
+  // non-scrollable area, proving the endpoint was delivered on the partial tick.
+  const direction = render(out, ['--gesture', 'swipe:185,145,185,215,65ms']);
+  assert.equal(direction.interaction.steps[0].durationMs, 65);
+  assert.equal(requireNamed(readTree(direction.treePath).root, 'ctrl.gesture_status').text, 'down');
+
+  // A drag at the same short duration keeps the precise-landing contract: after
+  // the endpoint is reached, the 132ms settle kills the throw, so a 300ms wait
+  // must not move the container any further.
+  const dragged = render(out, [
+    '--gesture', 'drag:70,200,70,60,65ms',
+    '--gesture', 'wait:300ms',
+  ]);
+  const dragStep = dragged.interaction.steps[0];
+  assert.equal(dragStep.durationMs, 65);
+  assert.equal(dragStep.settleMs, 132);
+  assert.equal(dragStep.releaseMs, 33 + 65 + 132);
+  const dragRelease = requireNamed(stepTree(out, dragStep).root, 'scroll.box');
+  const dragFinal = requireNamed(readTree(dragged.treePath).root, 'scroll.box');
+  assert.ok(dragRelease.scrollY > 0, `65ms drag did not scroll: scrollY=${dragRelease.scrollY}`);
+  assert.equal(dragFinal.scrollY, dragRelease.scrollY, '65ms drag drifted after release');
+  assert.equal(dragFinal.scrollX, 0);
+});
+
 test('MCP render_ui drives gestures end to end and rejects taps+gestures', {
   skip: SKIP,
   timeout: 15 * 60 * 1000,

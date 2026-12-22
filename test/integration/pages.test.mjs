@@ -58,4 +58,16 @@ test('fixture multi-page: one PNG per page plus a contact sheet', {
     '--page must render exactly the page that --all-pages rendered',
   );
   assert.equal(single.names.includes('settings.title'), true);
+
+  // Numeric --page is a 0-based index into the render order; page 0 must be
+  // byte-identical to the first page of --all-pages. The preview window is the
+  // only surface that counts from 1 (it shows "page 1/N").
+  const first = renderProject(ctx, { page: 0, rebuild: false });
+  assert.equal(first.ok, true, `--page 0 failed: ${first.error?.message ?? 'unknown error'}`);
+  assert.equal(first.page, 'home');
+  assert.equal(first.meta.png.sha256, all.pages[0].sha256, '--page 0 must be the first page');
+
+  const second = renderProject(ctx, { page: '1', rebuild: false });
+  assert.equal(second.ok, true, `--page 1 failed: ${second.error?.message ?? 'unknown error'}`);
+  assert.equal(second.page, 'settings');
 });

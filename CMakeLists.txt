@@ -120,7 +120,11 @@ if(APP_UI_COUNT EQUAL 0)
   message(FATAL_ERROR "${LVGLUI_UI_DIR} 里没有 .c 文件")
 endif()
 
-add_library(ui_obj OBJECT "${LVGLUI_TOOL_DIR}/host/ui_entry.c" ${APP_UI_SOURCES})
+add_library(ui_obj OBJECT
+  "${LVGLUI_TOOL_DIR}/host/ui_entry.c"
+  "${LVGLUI_TOOL_DIR}/host/path_utf8.c"
+  ${APP_UI_SOURCES}
+)
 target_include_directories(ui_obj PUBLIC
   "${LVGLUI_TOOL_DIR}/host"
   "${LVGLUI_UI_DIR}/include"

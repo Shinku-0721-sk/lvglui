@@ -7,6 +7,7 @@
  * 230 KB, which is irrelevant for a local preview file.
  */
 #include "png_write.h"
+#include "path_utf8.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,7 +119,7 @@ int png_write_rgb565(const char *path, const unsigned char *fb, int w, int h)
     put32(z + zi, adler32_buf(raw, raw_len));
     zi += 4;
 
-    FILE *f = fopen(path, "wb");
+    FILE *f = lvglui_fopen_utf8(path, L"wb");
     if(!f) { free(raw); free(z); return -1; }
 
     static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };

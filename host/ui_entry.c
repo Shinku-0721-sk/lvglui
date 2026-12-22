@@ -17,6 +17,7 @@
 
 #include "lvgl.h"
 #include "ui_host.h"
+#include "path_utf8.h"
 #include "core/lv_obj_class_private.h"
 
 #ifndef LVGLUI_ENTRY
@@ -129,10 +130,17 @@ static void json_string(FILE * f, const char * s)
 /*
  * 递归写一个节点。返回是否写入了内容：调用方只在实际写入的兄弟节点之间
  * 写逗号，这样深度/数量上限触发时不会留下悬空逗号。
+ *
+ * `truncated` 在任何一个子节点因为深度或数量上限被丢弃时置 true：宿主静默
+ * 截断会让 core/render.mjs 误以为拿到的是完整树。
  */
-static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count)
+static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count, bool * truncated)
 {
-    if(!obj || depth > MAX_TREE_DEPTH || *count >= MAX_TREE_NODES) return false;
+    if(!obj) return false;
+    if(depth > MAX_TREE_DEPTH || *count >= MAX_TREE_NODES) {
+        if(truncated) *truncated = true;
+        return false;
+    }
     (*count)++;
 
     const lv_obj_class_t * cls = lv_obj_get_class(obj);
@@ -184,11 +192,20 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count)
     uint32_t n = lv_obj_get_child_count(obj);
     for(uint32_t i = 0; i < n; i++) {
         lv_obj_t * child = lv_obj_get_child(obj, (int32_t)i);
-        /* 与 dump_node 的早退条件保持一致，保证下面这行逗号后一定有节点。 */
-        if(!child || depth + 1 > MAX_TREE_DEPTH || *count >= MAX_TREE_NODES) continue;
+        if(!child) continue;
+        /* 与 dump_node 的早退条件保持一致，保证下面这行逗号后一定有节点；
+           跳过的子节点意味着这棵树不是完整的。 */
+        if(depth + 1 > MAX_TREE_DEPTH) {
+            if(truncated) *truncated = true;
+            break;
+        }
+        if(*count >= MAX_TREE_NODES) {
+            if(truncated) *truncated = true;
+            break;
+        }
         if(!first) fputc(',', f);
         first = false;
-        dump_node(f, child, depth + 1, count);
+        dump_node(f, child, depth + 1, count, truncated);
     }
     fputs("]}", f);
     return true;
@@ -197,15 +214,16 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count)
 void ui_dump_tree(const char * path)
 {
     if(!path) return;
-    FILE * f = fopen(path, "wb");
+    FILE * f = lvglui_fopen_utf8(path, L"wb");
     if(!f) return;
 
     int count = 0;
+    bool truncated = false;
     fputs("{\"root\":", f);
     lv_obj_t * root = lv_screen_active();
-    if(root) dump_node(f, root, 0, &count);
+    if(root) dump_node(f, root, 0, &count, &truncated);
     else fputs("null", f);
-    fprintf(f, ",\"nodes\":%d}", count);
+    fprintf(f, ",\"nodes\":%d,\"truncated\":%s}", count, truncated ? "true" : "false");
     fclose(f);
 }
 
@@ -526,21 +544,28 @@ int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms)
     int frame = 33;
     int full = duration_ms / frame;
     int rem = duration_ms % frame;
+    int elapsed = 0;
     if(full >= 1) {
+        /* 按累计虚拟时间插值，而不是按整帧数均分：duration 不是 33 的整数倍时
+           （默认 200ms、短滑 65ms），终点必须在最后一拍补 rem ms 时才抵达，
+           否则会在 full*33ms 就冲到终点、剩下的 rem ms 原地干等。 */
         for(int i = 1; i <= full; i++) {
-            if(i == full) {
-                s_pointer_point.x = x2;
-                s_pointer_point.y = y2;
-            }
-            else {
-                s_pointer_point.x = (lv_coord_t)(x1 + (int)(((long long)(x2 - x1) * i) / full));
-                s_pointer_point.y = (lv_coord_t)(y1 + (int)(((long long)(y2 - y1) * i) / full));
-            }
+            elapsed += frame;
+            s_pointer_point.x = (lv_coord_t)(x1 + (int)(((long long)(x2 - x1) * elapsed) / duration_ms));
+            s_pointer_point.y = (lv_coord_t)(y1 + (int)(((long long)(y2 - y1) * elapsed) / duration_ms));
             ui_tick((uint32_t)frame);
         }
-        /* Keep the endpoint without an extra zero-velocity read here: a fast
-           swipe keeps its velocity for the release (inertia / gesture). */
-        if(rem > 0) ui_tick((uint32_t)rem);
+        /* The read timer runs on the 33 ms frame grid, so the partial tick does
+           not sample the endpoint on its own. Read it explicitly: this is a
+           real move sample (not a duplicate of the previous point), which both
+           delivers the destination to LVGL and leaves the correct per-ms
+           velocity for the release (inertia / gesture). */
+        if(rem > 0) {
+            s_pointer_point.x = x2;
+            s_pointer_point.y = y2;
+            ui_tick((uint32_t)rem);
+            lv_indev_read(s_pointer);
+        }
     }
     else {
         s_pointer_point.x = x2;

@@ -92,7 +92,7 @@ const DEFAULT_SERVE_PORT = 8765;
 // serve tries 8765-8774, matching the documented "port busy -> +1" behaviour.
 const SERVE_PORT_ATTEMPTS = 10;
 
-const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
+export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
 
 用法:
   node cli/lvglui.mjs <command> [options]
@@ -121,7 +121,8 @@ const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --no-build        渲染时跳过编译，直接复用已有 shot.exe
   --topmost        实时预览窗口置顶（Ctrl+Alt+T 也可以随时切换）
   --stop           关闭本工具启动的预览窗口（只用于 preview）
-  --page <name>     render 只渲染某一页；preview 用它作为启动页（需要 ui_page_* 契约）
+  --page <name|n>   render 只渲染某一页（数字页号从 0 开始，与 --all-pages 顺序一致）；
+                    preview 用它作为启动页（数字页号从 1 开始，与标题栏和 1-9 键一致）
   --scroll <spec>   render 先滚动再截图：<y>、<name>=<y>、<name>=bottom（不能和 --all-pages 同用）
   --tap <x,y[,Nf|Nms]>  render 按绝对坐标点击后等待并截图；可按顺序重复，不能与 --all-pages 同用
   --gesture <spec>  render 执行手势后等待并截图：tap:<x>,<y>[,<wait>]、

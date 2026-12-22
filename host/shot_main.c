@@ -35,8 +35,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <wchar.h>
 #include "ui_host.h"
 #include "png_write.h"
+#include "path_utf8.h"
 
 #define FRAME_MS 33
 #define MAX_STEPS 32
@@ -159,7 +162,7 @@ static void tick_advance(int ms)
 
 static int write_raw(const char *path, const void *pixels, int w, int h)
 {
-    FILE *f = fopen(path, "wb");
+    FILE *f = lvglui_fopen_utf8(path, L"wb");
     if(!f) return -1;
     size_t n = (size_t)w * (size_t)h * 2u;
     size_t written = fwrite(pixels, 1, n, f);
@@ -192,7 +195,7 @@ static int list_pages(const char *path)
         fprintf(stderr, "this UI has no ui_page_count/ui_page_name/ui_page_show contract\n");
         return 2;
     }
-    FILE * f = fopen(path, "wb");
+    FILE * f = lvglui_fopen_utf8(path, L"wb");
     if(!f) {
         fprintf(stderr, "cannot write %s\n", path);
         return 1;
@@ -206,8 +209,44 @@ static int list_pages(const char *path)
     return 0;
 }
 
-int main(int argc, char **argv)
+#if defined(_WIN32)
+/* wmain hands us the real Unicode command line. The rest of the file keeps
+ * working on UTF-8 so every path can be reopened through
+ * lvglui_fopen_utf8(); argv itself is never interpreted in the ANSI code
+ * page, which is what used to mangle non-ACP project paths. */
+static char ** argv_utf8(int argc, wchar_t ** argv)
 {
+    char ** out = (char **)calloc((size_t)argc, sizeof(*out));
+    int i;
+    if(!out) return NULL;
+    for(i = 0; i < argc; ++i) {
+        /* UTF-8 needs at most 4 bytes per UTF-16 code unit, plus the NUL. */
+        size_t cap = wcslen(argv[i]) * 4u + 1u;
+        if(cap > (size_t)INT_MAX) break;
+        out[i] = (char *)malloc(cap);
+        if(!out[i] || lvglui_wide_to_utf8(argv[i], out[i], (int)cap) != 0) break;
+    }
+    if(i == argc) return out;
+    for(i = 0; i < argc; ++i) free(out[i]);
+    free(out);
+    return NULL;
+}
+#endif
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t ** wargv)
+#else
+int main(int argc, char ** argv)
+#endif
+{
+#if defined(_WIN32)
+    /* Process lifetime: argv is only released when the process exits. */
+    char ** argv = argv_utf8(argc, wargv);
+    if(!argv) {
+        fprintf(stderr, "cannot convert the command line to UTF-8\n");
+        return 2;
+    }
+#endif
     const char *out = "preview.png";
     const char *raw = NULL;
     const char *tree_path = NULL;

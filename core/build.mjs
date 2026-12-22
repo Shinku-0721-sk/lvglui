@@ -209,7 +209,12 @@ function renderScript(values, buildDir, cacheScript) {
     'if errorlevel 1 exit /b 1',
     `${cmdQuote(values.cmake, 'toolchain.cmake')} --build ${cmdQuote(buildDir, 'buildDir')} --target ui shot preview`,
   ];
-  return `${lines.join('\n')}\n`;
+  // CRLF matters: cmd.exe's batch parser loses its place on LF-only files as
+  // soon as `chcp 65001` is active and the file contains multi-byte characters
+  // (it reports "'\Program' is not recognized" / "ailed" and the build dies
+  // before vcvars runs). The script is UTF-8 without BOM; CRLF is the native
+  // batch line ending and keeps non-ASCII project paths intact.
+  return `${lines.join('\r\n')}\r\n`;
 }
 
 function text(value) {

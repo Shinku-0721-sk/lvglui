@@ -82,6 +82,7 @@ static wchar_t g_vsenv_path[PATH_CAP];  /* <build-dir>\vsenv.txt             */
 static wchar_t g_fast_cmd_path[PATH_CAP]; /* <build-dir>\build-fast.cmd      */
 static int     g_env_ready;
 static HANDLE  g_env_proc;              /* background vcvars capture         */
+static DWORD   g_env_pid;
 static DWORD   g_build_started;
 
 /* window quality-of-life */
@@ -99,6 +100,7 @@ static wchar_t g_title_state[128] = L"starting";
 static char g_fp[32];                  /* last fingerprint we reacted to   */
 static char g_build_fp[32];            /* sources the running build sees   */
 static HANDLE g_build_proc;
+static DWORD  g_build_pid;
 static int    g_building;
 
 /* Cross-process build lock, shared with the Node CLI/MCP tooling. A directory
@@ -475,6 +477,7 @@ static void start_env_capture(void)
     }
     CloseHandle(pi.hThread);
     g_env_proc = pi.hProcess;
+    g_env_pid = pi.dwProcessId;
 }
 
 static void poll_env_capture(void)
@@ -486,8 +489,50 @@ static void poll_env_capture(void)
     GetExitCodeProcess(g_env_proc, &code);
     CloseHandle(g_env_proc);
     g_env_proc = NULL;
+    g_env_pid = 0;
     if(code == 0 && write_fast_cmd() == 0) {
         printf("[host] build environment cached - later rebuilds skip vcvars\n");
+    }
+}
+
+/* Stop a background cmd.exe and everything it started (cmake -> ninja -> cl,
+ * not to mention the vcvars probe). Closing the window must never leave those
+ * writing into the build directory while the lock is being released: a
+ * concurrent cmake/ninja is exactly what corrupts .ninja_deps/CMakeCache.txt.
+ * taskkill /T walks the child tree; TerminateProcess is the fallback when
+ * taskkill is unavailable or refuses. The caller owns the handle. */
+static void stop_process_tree(HANDLE proc, DWORD pid, DWORD wait_ms)
+{
+    wchar_t cmd[PATH_CAP + 64];
+    wchar_t exe[PATH_CAP];
+    wchar_t sys[PATH_CAP];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    UINT sys_len;
+
+    if(!proc) return;
+    if(WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) return;
+
+    /* Absolute path: never let a taskkill.exe planted in the build directory
+     * be picked up by CreateProcess's search order. */
+    sys_len = GetSystemDirectoryW(sys, PATH_CAP);
+    if(pid != 0 && sys_len > 0 && sys_len < PATH_CAP
+       && join_path(exe, sys, L"taskkill.exe") == 0
+       && swprintf(cmd, PATH_CAP + 64, L"\"%ls\" /T /F /PID %lu",
+                   exe, (unsigned long)pid) > 0) {
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        if(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                          NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            WaitForSingleObject(pi.hProcess, wait_ms);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    if(WaitForSingleObject(proc, wait_ms) != WAIT_OBJECT_0) {
+        TerminateProcess(proc, 1);
+        WaitForSingleObject(proc, wait_ms);
     }
 }
 
@@ -995,6 +1040,9 @@ static int start_build(const char *fp)
                 L"cmd.exe /c \"\"%ls\" > \"%ls\" 2>&1\"",
                 g_build_cmd, g_log_path) < 0) {
         printf("[host] build command is too long\n");
+        /* The lock was taken above; returning without releasing it would
+         * block every other build for the full stale-lock timeout. */
+        release_build_lock();
         set_title(L"build failed (see build.log)");
         return -1;
     }
@@ -1012,6 +1060,7 @@ static int start_build(const char *fp)
 
     CloseHandle(pi.hThread);
     g_build_proc = pi.hProcess;
+    g_build_pid = pi.dwProcessId;
     g_building = 1;
     g_change_pending = 0;
     g_build_started = GetTickCount();
@@ -1028,12 +1077,14 @@ static void finish_build(void)
 
     if(!g_build_proc) {
         g_building = 0;
+        g_build_pid = 0;
         release_build_lock();
         return;
     }
     GetExitCodeProcess(g_build_proc, &code);
     CloseHandle(g_build_proc);
     g_build_proc = NULL;
+    g_build_pid = 0;
     g_building = 0;
     release_build_lock();
     if(g_build_started) {
@@ -1421,9 +1472,21 @@ int wmain(int argc, wchar_t **argv)
     }
 done:
     g_building = 0;
+    /* Kill the compiler before releasing the lock: it must not keep writing
+     * .ninja_deps / CMakeCache.txt after the directory is handed to someone
+     * else. Both handles are also closed here, including a still-running
+     * background vcvars capture. */
     if(g_build_proc) {
+        stop_process_tree(g_build_proc, g_build_pid, 5000);
         CloseHandle(g_build_proc);
         g_build_proc = NULL;
+        g_build_pid = 0;
+    }
+    if(g_env_proc) {
+        stop_process_tree(g_env_proc, g_env_pid, 5000);
+        CloseHandle(g_env_proc);
+        g_env_proc = NULL;
+        g_env_pid = 0;
     }
     release_build_lock();
     unload_ui();

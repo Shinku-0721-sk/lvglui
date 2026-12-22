@@ -40,6 +40,9 @@ test('fixture renders a deterministic PNG and the named tree', {
 
   assert.equal(hasName(first.tree?.root, 'home.title'), true);
   assert.ok(first.tree.nodes > 0, `nodes: ${first.tree.nodes}`);
+  assert.equal(first.tree.truncated, false);
+  assert.equal(first.meta.tree.truncated, false);
+  assert.equal(JSON.parse(fs.readFileSync(first.treePath, 'utf8')).truncated, false);
   assert.equal(first.diagnostics.summary.errors, 0);
   assert.equal(first.diagnostics.summary.warnings, 0);
   assert.equal(first.meta.display.width, 240);

@@ -231,7 +231,7 @@ const TOOLS = [
         outDir: { type: 'string', description: '输出目录（默认工程的 .lvglui/out）' },
         page: {
           type: 'string',
-          description: '只渲染某一页（界面需实现 ui_page_count/ui_page_name/ui_page_show）',
+          description: '只渲染某一页：页名或从 0 开始的页号（与 allPages 顺序一致；界面需实现 ui_page_* 契约）',
         },
         allPages: {
           type: 'boolean',

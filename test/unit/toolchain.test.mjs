@@ -372,7 +372,7 @@ test('build.cmd has the exact command sequence with backslash paths', (t) => {
     String.raw`"C:\cmake\bin\cmake.exe" -S "D:\LVGL_preview" -B "${winBuild}" -G Ninja "-DCMAKE_MAKE_PROGRAM=C:\ninja\ninja.exe" -C "${winCache}"`,
     'if errorlevel 1 exit /b 1',
     String.raw`"C:\cmake\bin\cmake.exe" --build "${winBuild}" --target ui shot preview`,
-  ].join('\n')}\n`;
+  ].join('\r\n')}\r\n`;
   assert.equal(script, expected);
 });
 
@@ -388,8 +388,8 @@ test('build.cmd keeps vcvars probe noise out of stderr unless vcvars fails', (t)
   assert.ok(vcvarsCall, vcvarsCall);
   assert.ok(!/>nul/.test(vcvarsCall), 'vcvars stdout-only redirection would leak stderr');
   // A real vcvars failure still surfaces its log instead of vanishing.
-  assert.match(script, /if errorlevel 1 \(\n  echo \[lvglui\] vcvars64\.bat failed/);
-  assert.match(script, /  type ".*\\tmp\\vcvars\.log"\n  exit \/b 1/);
+  assert.match(script, /if errorlevel 1 \(\r\n  echo \[lvglui\] vcvars64\.bat failed/);
+  assert.match(script, /  type ".*\\tmp\\vcvars\.log"\r\n  exit \/b 1/);
 });
 
 test('quotes paths that contain spaces', (t) => {
@@ -785,9 +785,12 @@ test('build.cmd is UTF-8 without BOM and switches cmd.exe to code page 65001', (
   assert.notEqual(scriptBuf[0], 0xef, 'build.cmd must not start with a UTF-8 BOM');
   assert.equal(scriptBuf[0], 0x40, "build.cmd must start with '@echo off'");
   assert.ok(
-    script.startsWith('@echo off\nchcp 65001 >nul\n'),
+    script.startsWith('@echo off\r\nchcp 65001 >nul\r\n'),
     `code page switch must follow @echo off:\n${script.slice(0, 80)}`,
   );
+  // cmd.exe mis-parses LF-only batch files once chcp 65001 is active and the
+  // file contains non-ASCII paths; every LF must be part of a CRLF pair.
+  assert.equal(/(^|[^\r])\n/.test(script), false, 'build.cmd must use CRLF only');
   // Non-ASCII paths survive as UTF-8 in both generated files.
   assert.ok(script.includes('D:\\工具\\lvglui'), script);
   const cacheBuf = fs.readFileSync(r.cacheScript);

@@ -310,8 +310,10 @@ Common options:
 - `--frames <n>`: number of rendered frames, 12 by default
 - `--out <dir>`: output **directory** (not a PNG file path)
 - `--no-build`: reuse an existing `shot.exe` (it is built automatically when missing)
-- `--page <name|n>`: for `render`, render only that page; for `preview`, use it as the start page
-  (page name, or a 1-based page number; requires the `ui_page_*` contract)
+- `--page <name|n>`: for `render`, render only that page (numeric page numbers start
+  at 0, matching the `--all-pages` render order); for `preview`, use it as the start page
+  (page name, or a 1-based page number matching the title bar and the `1`–`9` keys;
+  requires the `ui_page_*` contract)
 - `--scroll <spec>`: `render` scrolls before capturing and records the offset in `meta.json.scroll`;
   `120` scrolls the first vertically scrollable object on the current screen, `name=120` names the
   object, `name=bottom` / `name=top` jump to an end (the object needs `lv_obj_set_name`); cannot be

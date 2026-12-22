@@ -119,6 +119,7 @@ test('host build renders the fixture and dumps a widget tree', {
   assert.ok(tree.root && typeof tree.root === 'object', 'tree.root is missing');
   assert.ok(tree.nodes > 0, `tree.nodes must be > 0, got ${tree.nodes}`);
   assert.equal(countNodes(tree.root), tree.nodes, 'tree.nodes does not match the node count');
+  assert.equal(tree.truncated, false, 'this tree fits the caps, so truncated must be false');
 
   const homeTitle = findByName(tree.root, 'home.title');
   assert.ok(homeTitle, 'no object named "home.title" in the tree');
