@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { buildHost, writeBuildScript } from '../core/build.mjs';
+import { buildErrors, buildHost, writeBuildScript } from '../core/build.mjs';
 import { loadContext } from '../core/context.mjs';
 import { doctor as runDoctor } from '../core/doctor.mjs';
 import { initProject } from '../core/init.mjs';
@@ -180,7 +180,8 @@ const TOOLS = [
     name: 'init_ui',
     description:
       '在已有 ESP-IDF 工程里注入 UI 组件骨架（components/app_ui 与 lvglui.json），' +
-      '不改任何现有文件，并返回需要粘到 main 的接入片段。已有 lvglui.json 时拒绝。',
+      '不改任何现有文件，并返回需要粘到 main 的接入片段。已有 lvglui.json 时拒绝；' +
+      '已有 components/ui_port/ 时原样保留（零字节改动），在 skipped 中报告并继续生成缺失的 app_ui。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -244,7 +245,9 @@ const TOOLS = [
   },
   {
     name: 'build_ui',
-    description: '只编译不渲染（ui.dll / preview.exe / shot.exe），返回退出码和 build.log 路径。',
+    description:
+      '只编译不渲染（ui.dll / preview.exe / shot.exe），返回退出码和 build.log 路径。' +
+      '冷启动也可直接调用：构建前会自动生成 .lvglui/build/lv_conf.h；成功时 errors 一定为空数组。',
     inputSchema: {
       type: 'object',
       properties: { project: PROJECT_ARG, width: WIDTH_ARG, height: HEIGHT_ARG },
@@ -477,7 +480,7 @@ async function callTool(name, args = {}, serverOptions = {}) {
       durationMs: r.durationMs,
       logPath: r.logPath,
       script,
-      errors: r.stderr ? [r.stderr.trim()].filter(Boolean) : [],
+      errors: buildErrors(r),
     };
     if (!r.ok) {
       payload.error = r.busy

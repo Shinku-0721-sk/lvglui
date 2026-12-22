@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { findToolchain } from '../../core/toolchain.mjs';
-import { writeBuildScript, buildHost } from '../../core/build.mjs';
+import { writeBuildScript, buildHost, buildErrors } from '../../core/build.mjs';
 
 function tempDir(t, prefix = 'lvglui-tc-') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -308,7 +308,7 @@ test('writes a quoted build script and cache for plan-style paths', (t) => {
   assert.match(script, /--target ui shot preview/);
   assert.match(script, /set "TMP=.*\\tmp"/);
   assert.match(script, /set "TEMP=%TMP%"/);
-  assert.match(script, /call "C:\\vs\\vcvars64\.bat" >nul/);
+  assert.match(script, /call "C:\\vs\\vcvars64\.bat" >"/);
   assert.match(script, /"-DCMAKE_MAKE_PROGRAM=C:\\ninja\\ninja\.exe"/);
   assert.match(cache, /set\(LVGLUI_WIDTH "240" CACHE STRING ""\)/);
   assert.match(cache, /set\(LVGLUI_HEIGHT "320" CACHE STRING ""\)/);
@@ -362,13 +362,31 @@ test('build.cmd has the exact command sequence with backslash paths', (t) => {
     String.raw`set "TMP=${winBuild}\tmp"`,
     'set "TEMP=%TMP%"',
     'if not exist "%TMP%" mkdir "%TMP%"',
-    String.raw`call "C:\vs\vcvars64.bat" >nul`,
-    'if errorlevel 1 exit /b 1',
+    String.raw`call "C:\vs\vcvars64.bat" >"${winBuild}\tmp\vcvars.log" 2>&1`,
+    'if errorlevel 1 (',
+    '  echo [lvglui] vcvars64.bat failed; output follows:',
+    String.raw`  type "${winBuild}\tmp\vcvars.log"`,
+    '  exit /b 1',
+    ')',
     String.raw`"C:\cmake\bin\cmake.exe" -S "D:\LVGL_preview" -B "${winBuild}" -G Ninja "-DCMAKE_MAKE_PROGRAM=C:\ninja\ninja.exe" -C "${winCache}"`,
     'if errorlevel 1 exit /b 1',
     String.raw`"C:\cmake\bin\cmake.exe" --build "${winBuild}" --target ui shot preview`,
   ].join('\n')}\n`;
   assert.equal(script, expected);
+});
+
+test('build.cmd keeps vcvars probe noise out of stderr unless vcvars fails', (t) => {
+  const buildDir = tempDir(t, 'lvglui-script-noise-');
+  const script = fs.readFileSync(writeBuildScript(planCtx(buildDir)).script, 'utf8');
+
+  // Both streams go to the scratch log: VsDevCmd.bat probes vswhere.exe with a
+  // bare name, which fails (harmlessly) under
+  // NoDefaultCurrentDirectoryInExePath=1 and used to leak into build stderr.
+  assert.match(script, />".*\\tmp\\vcvars\.log" 2>&1/);
+  assert.ok(!/>nul\r?\n/.test(script), 'vcvars stdout-only redirection would leak stderr');
+  // A real vcvars failure still surfaces its log instead of vanishing.
+  assert.match(script, /if errorlevel 1 \(\n  echo \[lvglui\] vcvars64\.bat failed/);
+  assert.match(script, /  type ".*\\tmp\\vcvars\.log"\n  exit \/b 1/);
 });
 
 test('quotes paths that contain spaces', (t) => {
@@ -391,7 +409,7 @@ test('quotes paths that contain spaces', (t) => {
   assert.ok(script.includes('"D:\\Prog Files\\lvglui tool"'));
   assert.ok(cache.includes('set(LVGLUI_TOOL_DIR "D:/Prog Files/lvglui tool" CACHE PATH "")'));
   assert.ok(cache.includes('set(LVGLUI_TOOL_DIR "D:/Prog Files/lvglui tool" CACHE PATH "")'));
-  assert.ok(script.includes('call "D:\\Program Files\\VS\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul'));
+  assert.ok(script.includes('call "D:\\Program Files\\VS\\VC\\Auxiliary\\Build\\vcvars64.bat" >"'));
   assert.ok(script.includes('"D:\\Program Files\\cmake\\bin\\cmake.exe" -S'));
   assert.ok(script.includes('"-DCMAKE_MAKE_PROGRAM=D:\\Program Files\\ninja\\ninja.exe"'));
   assert.ok(script.includes('"D:\\Program Files\\cmake\\bin\\cmake.exe" --build'));
@@ -531,6 +549,84 @@ test('buildHost reports a deliberately missing cmake as a failed build with a lo
   assert.equal(fs.existsSync(r.logPath), true);
   const log = fs.readFileSync(r.logPath, 'utf8');
   assert.match(log, /cmake/);
+});
+
+test('buildHost generates lv_conf.h on a cold start before running the script', (t) => {
+  const base = tempDir(t, 'lvglui-cold-');
+  const buildDir = path.join(base, 'build');
+  const sdkconfig = path.join(base, 'sdkconfig');
+  fs.writeFileSync(sdkconfig, 'CONFIG_LV_USE_FLEX=y\nCONFIG_LV_COLOR_DEPTH=16\n');
+  const lvglDir = path.join(base, 'lvgl');
+  fs.mkdirSync(lvglDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(lvglDir, 'lv_conf_template.h'),
+    '#define LV_USE_FLEX 0\n#define LV_USE_GRID 0\n#define LV_COLOR_FORMAT_DEFAULT 0\n',
+  );
+
+  // This is the shared seam behind CLI `build` and MCP `build_ui`: a fresh
+  // project has no .lvglui/build at all, so the CMake configure step would
+  // otherwise abort with "找不到配置文件".
+  const ctx = planCtx(buildDir);
+  ctx.sdkconfig = sdkconfig;
+  ctx.lvgl = { dir: lvglDir };
+  ctx.lvConfPath = path.join(buildDir, 'lv_conf.h');
+  ctx.config = { font: { mode: 'off' } };
+
+  let existedWhenScriptRan = false;
+  const r = buildHost(ctx, {
+    run: () => {
+      existedWhenScriptRan = fs.existsSync(ctx.lvConfPath);
+      // A real vcvars probe can still write non-fatal noise on stderr.
+      return {
+        status: 0,
+        stdout: 'built\n',
+        stderr: "'vswhere.exe' 不是内部或外部命令，也不是可运行的程序\n",
+      };
+    },
+  });
+
+  assert.equal(r.ok, true);
+  assert.equal(r.exitCode, 0);
+  assert.equal(existedWhenScriptRan, true, 'lv_conf.h must exist before cmd.exe runs');
+  const text = fs.readFileSync(ctx.lvConfPath, 'utf8');
+  assert.match(text, /^#define LV_USE_FLEX 1$/m);
+  assert.match(text, /^#define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565$/m);
+  assert.doesNotMatch(text, /LV_COLOR_DEPTH/);
+  // ok === true and exitCode === 0 means no errors, even with probe noise.
+  assert.deepEqual(buildErrors(r), []);
+});
+
+test('buildHost reports a failed lv_conf.h preparation instead of running the script', (t) => {
+  const base = tempDir(t, 'lvglui-cold-fail-');
+  const ctx = planCtx(path.join(base, 'build'));
+  ctx.sdkconfig = path.join(base, 'missing-sdkconfig');
+  ctx.lvgl = { dir: path.join(base, 'lvgl') };
+  ctx.lvConfPath = path.join(base, 'build', 'lv_conf.h');
+  let ran = false;
+
+  const r = buildHost(ctx, {
+    run: () => {
+      ran = true;
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  assert.equal(r.ok, false);
+  assert.equal(r.exitCode, null);
+  assert.match(r.stderr, /lv_conf\.h/);
+  assert.equal(ran, false);
+  assert.equal(fs.existsSync(ctx.lvConfPath), false);
+});
+
+test('buildErrors only reports stderr for a failed build', () => {
+  assert.deepEqual(
+    buildErrors({ ok: true, exitCode: 0, stderr: "'vswhere.exe' 不是内部或外部命令\n" }),
+    [],
+  );
+  assert.deepEqual(buildErrors({ ok: true, exitCode: 0, stderr: '' }), []);
+  assert.deepEqual(buildErrors({ ok: false, exitCode: 1, stderr: 'error C2065\n' }), ['error C2065']);
+  assert.deepEqual(buildErrors({ ok: false, exitCode: null, stderr: '  ' }), []);
+  assert.deepEqual(buildErrors(null), []);
 });
 
 test('buildHost never throws on a spawn error and logs the message', (t) => {

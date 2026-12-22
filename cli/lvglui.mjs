@@ -100,7 +100,7 @@ const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   watch        监听 UI 源码变化并持续重渲
   serve        启动 HTTP 预览（127.0.0.1:8765，端口占用时自动 +1）
   preview      打开实时预览窗口（多页可用 PgUp/PgDn 或 1-9 切换）
-  init         在现有 ESP-IDF 工程中创建 UI 组件
+  init         在现有 ESP-IDF 工程中创建 UI 组件（已有 ui_port 原样保留）
   new <name>   在模板工程里新增一个页面，并注册到页面表
   doctor       检查工程 / 工具链 / 显示配置
   font add     生成工程字体子集（默认 tools 内置 Noto Sans SC）
@@ -673,6 +673,12 @@ async function runInit(flags) {
 
   console.log(`[lvglui] init 创建了 ${result.created.length} 个文件（${ctx.root}）：`);
   for (const created of result.created) console.log(`  + ${created}`);
+  if (Array.isArray(result.skipped) && result.skipped.length > 0) {
+    // Existing components/ui_port is project-owned hardware code: init keeps
+    // every byte and only scaffolds what was missing.
+    console.log(`[lvglui] 保留已存在的 ui_port 组件（未改动，${result.skipped.length} 个路径）：`);
+    for (const skipped of result.skipped) console.log(`  = ${skipped}`);
+  }
   console.log('');
   console.log(result.snippet);
   console.error('[lvglui] 把上面的代码放到 LVGL 显示/触摸初始化完成之后');

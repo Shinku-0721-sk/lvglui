@@ -56,10 +56,15 @@ node cli/lvglui.mjs preview --project D:/my_project
 
 `init` will:
 
-- create `components/app_ui/` (or the `uiDir` in `lvglui.json`) and a sibling `components/ui_port/`
+- create `components/app_ui/` (or the `uiDir` in `lvglui.json`) and `components/ui_port/`
 - create `lvglui.json`
 - print an integration snippet to stdout; paste it into `main` (usually replacing the existing
   `lv_screen_load(...)`)
+
+When `components/ui_port/` already exists (typical for a real board project that already wired its
+sensors), `init` / MCP `init_ui` **keeps it byte for byte**, reports the path in `skipped`, and only
+creates the missing `app_ui` and `lvglui.json`. A conflicting `app_ui` is still rejected; nothing
+existing is ever overwritten.
 
 If width/height can be inferred unambiguously from `sdkconfig`, `--width/--height` may be
 omitted; otherwise the command fails instead of silently assuming 240×320.
@@ -285,7 +290,7 @@ TTF, the apply code and the config entries.
 | Command | Purpose |
 | --- | --- |
 | `render` | Compile + run 12 frames + write PNG/tree/meta (default command) |
-| `build` | Compile the host renderer only |
+| `build` | Compile the host renderer only (generates `.lvglui/build/lv_conf.h` on a cold start) |
 | `watch` | Watch `.c/.h` under `uiDir`, re-render after a 300ms debounce |
 | `serve` | HTTP + SSE preview (`127.0.0.1:8765`, auto-increments when taken) |
 | `preview` | Open the live window; save → rebuild → swap `ui.dll`, keep the old frame on failure; the window can be dragged anywhere and remembers it; multi-page UIs switch with `PgUp`/`PgDn`, `←`/`→` or `1`–`9`; `--topmost` keeps it on top |

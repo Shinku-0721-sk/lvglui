@@ -46,9 +46,13 @@ node cli/lvglui.mjs preview --project D:/my_project
 
 `init` 会：
 
-- 创建 `components/app_ui/`（或 `lvglui.json` 指定的 `uiDir`）和旁边的 `components/ui_port/`
+- 创建 `components/app_ui/`（或 `lvglui.json` 指定的 `uiDir`）和 `components/ui_port/`
 - 创建 `lvglui.json`
 - 在 stdout 打印一段接入代码；需要你把它粘到 `main` 里（通常替换原来的 `lv_screen_load(...)`）
+
+如果 `components/ui_port/` 已经存在（真实硬件工程通常已经写了传感器/业务代码），`init` / MCP `init_ui`
+会**原样保留它（零字节修改）**，把路径记在返回的 `skipped` 里，只补齐缺失的 `app_ui` 与 `lvglui.json`；
+`app_ui` 里已有冲突文件时仍然拒绝，不会覆盖任何已有源码。
 
 如果 `sdkconfig` 里能唯一推断出宽高，可以省略 `--width/--height`；推断不出时命令会失败，不会偷偷用 240×320。
 
@@ -217,7 +221,7 @@ FreeType 不生成 `.c` 字库，工程体积小，但运行时占 RAM、首次�
 | 命令 | 作用 |
 | --- | --- |
 | `render` | 编译 + 跑 12 帧 + 输出 PNG/tree/meta（默认命令） |
-| `build` | 只编译 host 渲染器 |
+| `build` | 只编译 host 渲染器（冷启动会自动生成 `.lvglui/build/lv_conf.h`） |
 | `watch` | 监听 `uiDir` 的 `.c/.h`，防抖 300ms 后重渲 |
 | `serve` | HTTP + SSE 预览（`127.0.0.1:8765`，占用自动 +1） |
 | `preview` | 打开实时窗口；保存→重编→换 `ui.dll`，失败保留旧画面；窗口可拖到任意位置并记住；多页可用 `PgUp/PgDn`、`←/→` 或 `1`–`9` 切换；`--topmost` 置顶 |

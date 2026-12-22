@@ -24,7 +24,7 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
    - 工具链缺失：让用户装 VS2022 Build Tools / CMake / Ninja；
    - 平台头文件：UI 里只能 include LVGL 和 UI 自己的头；
    - 缺分辨率：让用户给 `--width/--height` 或在 `lvglui.json` 写 `display`。
-3. 工程还没有 UI 骨架时，调 `init_ui`（显式传 width/height，除非已有 `lvglui.json`/sdkconfig）。它只新增 `uiDir` 和 `lvglui.json`，返回接入片段；把片段交给用户粘到 `main`，**不要**自己改 `main/`。
+3. 工程还没有 UI 骨架时，调 `init_ui`（显式传 width/height，除非已有 `lvglui.json`/sdkconfig）。它只新增 `uiDir` 和 `lvglui.json`，返回接入片段；把片段交给用户粘到 `main`，**不要**自己改 `main/`。若工程已有 `components/ui_port/`（真实硬件工程的业务代码），`init_ui` 会原样保留、零字节修改，并在 `skipped` 里报告，只补缺失的 `app_ui`/`lvglui.json`；`uiDir` 里已有冲突源码时仍会被拒绝。
 
 ## 写页面的流程
 

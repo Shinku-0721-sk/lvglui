@@ -7,6 +7,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -16,6 +18,26 @@ import { ensureFixture, runCli } from './helpers/fixture.mjs';
 const fx = ensureFixture();
 const SERVER = path.resolve(import.meta.dirname, '../../cli/lvglui-mcp.mjs');
 const ROOT = path.resolve(import.meta.dirname, '../..');
+const FIXTURE_SOURCE = path.resolve(import.meta.dirname, '../fixtures/basic');
+
+// A throwaway copy of the fixture with no .lvglui state at all: the cold-start
+// test must not inherit the shared fixture's warm build directory.
+function makeColdProject() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-cold-'));
+  const projectDir = path.join(base, 'project');
+  fs.cpSync(FIXTURE_SOURCE, projectDir, { recursive: true });
+  const config = {
+    schema: 1,
+    idfPath: fx.idfDir,
+    lvglDir: fx.lvglDir,
+    uiDir: 'components/app_ui',
+    entry: 'ui_start',
+    display: { width: 240, height: 320, colorDepth: 16 },
+    build: { dir: '.lvglui/build' },
+  };
+  fs.writeFileSync(path.join(projectDir, 'lvglui.json'), `${JSON.stringify(config, null, 2)}\n`);
+  return { base, projectDir, buildDir: path.join(projectDir, '.lvglui', 'build') };
+}
 
 function startServer() {
   const child = spawn(process.execPath, [SERVER], {
@@ -55,13 +77,13 @@ function startServer() {
     get lines() {
       return lines;
     },
-    request(method, params) {
+    request(method, params, timeoutMs = 120_000) {
       const id = nextId++;
       const promise = new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error(`timeout waiting for ${method}; stderr=${stderr}`));
-        }, 120_000);
+        }, timeoutMs);
         pending.set(id, {
           resolve: (msg) => {
             clearTimeout(timer);
@@ -221,5 +243,47 @@ test('MCP render_ui returns an image plus tree metadata', {
     assert.equal(tapped.result.content[0].type, 'image');
   } finally {
     await srv.close();
+  }
+});
+
+test('MCP build_ui works on a cold project: no .lvglui, no prior render', {
+  skip: fx.skip,
+  timeout: 20 * 60 * 1000,
+}, async () => {
+  const cold = makeColdProject();
+  const srv = startServer();
+  try {
+    assert.equal(
+      fs.existsSync(path.join(cold.projectDir, '.lvglui')),
+      false,
+      'the cold-start project must not carry any render/build state',
+    );
+
+    await srv.request('initialize', { protocolVersion: '2025-03-26', capabilities: {} });
+    const res = await srv.request('tools/call', {
+      name: 'build_ui',
+      arguments: { project: cold.projectDir },
+    }, 18 * 60 * 1000);
+
+    assert.equal(res.error, undefined, JSON.stringify(res));
+    const text = res.result.content.find((part) => part.type === 'text');
+    assert.ok(text, 'missing text content');
+    const body = JSON.parse(text.text);
+    assert.equal(res.result.isError, false, JSON.stringify(body));
+    assert.equal(body.ok, true, JSON.stringify(body));
+    assert.equal(body.exitCode, 0);
+    // A successful build must never surface vcvars/vswhere probe noise here.
+    assert.deepEqual(body.errors, []);
+    assert.ok(!JSON.stringify(body.errors).includes('vswhere'), 'probe noise leaked into errors');
+
+    const lvConf = path.join(cold.buildDir, 'lv_conf.h');
+    assert.ok(fs.existsSync(lvConf), 'build_ui did not generate lv_conf.h before configuring CMake');
+    assert.match(fs.readFileSync(lvConf, 'utf8'), /LV_CONF_H/);
+    for (const name of ['ui.dll', 'preview.exe', 'shot.exe']) {
+      assert.ok(fs.existsSync(path.join(cold.buildDir, name)), `missing build artifact ${name}`);
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(cold.base, { recursive: true, force: true });
   }
 });

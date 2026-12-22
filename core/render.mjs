@@ -12,13 +12,13 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 import { buildHost } from './build.mjs';
-import { writeLvConf, applyOverrides } from './kconfig.mjs';
+import { ensureLvConf } from './lvconf.mjs';
 import { findToolchain } from './toolchain.mjs';
 import { parseDiagnostics } from './diagnostics.mjs';
 import { readTree, compactTree, collectNames, clipWarnings } from './tree.mjs';
 import { writeIfChanged, sha256File, readText } from './fsutil.mjs';
 import { encodeRgb565Png } from './png.mjs';
-import { fontStatus, previewOverrides } from './font.mjs';
+import { fontStatus } from './font.mjs';
 import { detectPages, pageFileStems } from './pages.mjs';
 import { composeSheet } from './sheet.mjs';
 import { FRAME_MS, normalizeTaps } from './taps.mjs';
@@ -356,30 +356,6 @@ function resolveToolchain(ctx) {
     ok: true,
     toolchain: { vcvars: found.vcvars, cmake: found.cmake, ninja: found.ninja },
   };
-}
-
-// The build only needs lv_conf.h before buildHost; either translate sdkconfig
-// or fall back to the tool's bundled host config (warning, not failure).
-function ensureLvConf(ctx, warnings) {
-  if (typeof ctx.sdkconfig === 'string' && ctx.sdkconfig !== '' && ctx.lvgl.dir) {
-    writeLvConf({
-      sdkconfig: ctx.sdkconfig,
-      lvglDir: ctx.lvgl.dir,
-      out: ctx.lvConfPath,
-      overrides: previewOverrides(ctx.config),
-    });
-    return;
-  }
-
-  const fallback = path.join(ctx.toolDir, 'host', 'lv_conf.h');
-  const fallbackText = fs.readFileSync(fallback, 'utf8');
-  fs.mkdirSync(path.dirname(ctx.lvConfPath), { recursive: true });
-  writeIfChanged(ctx.lvConfPath, applyOverrides(fallbackText, previewOverrides(ctx.config)));
-  warnings.push(
-    ctx.sdkconfig
-      ? `sdkconfig is set but ctx.lvgl.dir is missing; copied ${fallback} to ${ctx.lvConfPath}`
-      : `no sdkconfig; copied ${fallback} to ${ctx.lvConfPath}`,
-  );
 }
 
 function errorLines(diagnostics, limit = 8) {

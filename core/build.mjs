@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { writeIfChanged } from './fsutil.mjs';
 import { acquireBuildLock, describeHolder } from './buildlock.mjs';
+import { ensureLvConf } from './lvconf.mjs';
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 
@@ -173,13 +174,23 @@ function renderCache(values, buildDir) {
 
 function renderScript(values, buildDir, cacheScript) {
   const tmp = `${cmdPath(buildDir, 'buildDir')}\\tmp`;
+  // vcvars64.bat probes the installation with tools it expects on PATH; under
+  // `NoDefaultCurrentDirectoryInExePath=1` (some IDE/agent shells set it) that
+  // probing writes a harmless "'vswhere.exe' is not recognized" line to stderr.
+  // Redirect both streams into a scratch log and replay it only when vcvars
+  // really fails, so a successful build's stderr stays empty.
+  const vcvarsLog = `${tmp}\\vcvars.log`;
   const lines = [
     '@echo off',
     `set "TMP=${tmp}"`,
     'set "TEMP=%TMP%"',
     'if not exist "%TMP%" mkdir "%TMP%"',
-    `call ${cmdQuote(values.vcvars, 'toolchain.vcvars')} >nul`,
-    'if errorlevel 1 exit /b 1',
+    `call ${cmdQuote(values.vcvars, 'toolchain.vcvars')} >"${vcvarsLog}" 2>&1`,
+    'if errorlevel 1 (',
+    '  echo [lvglui] vcvars64.bat failed; output follows:',
+    `  type "${vcvarsLog}"`,
+    '  exit /b 1',
+    ')',
     `${cmdQuote(values.cmake, 'toolchain.cmake')} -S ${cmdQuote(values.toolDir, 'toolDir')}`
       + ` -B ${cmdQuote(buildDir, 'buildDir')} -G Ninja`
       + ` "-DCMAKE_MAKE_PROGRAM=${cmdPath(values.ninja, 'toolchain.ninja')}"`
@@ -260,9 +271,26 @@ function clearStaleCmakeCache(buildDir, values) {
 }
 
 /**
+ * `errors` entries for a build result: a successful build (`ok` and exit 0)
+ * has none, even when the toolchain emitted non-fatal probe noise on stderr
+ * (for example vcvars looking for `vswhere.exe`). A failed build keeps the
+ * captured stderr as a single entry; the parsed diagnostics come from the log.
+ *
+ * @param {{ok?: boolean, exitCode?: number|null, stderr?: string}|null|undefined} result
+ * @returns {string[]}
+ */
+export function buildErrors(result) {
+  if (result && result.ok === true && result.exitCode === 0) return [];
+  const text = typeof result?.stderr === 'string' ? result.stderr.trim() : '';
+  return text ? [text] : [];
+}
+
+/**
  * Run the generated build script. Never throws: spawn failures and invalid
  * contexts become `ok:false` with a message in `stderr`. A UTF-8 log with the
- * exact command plus combined stdout/stderr is always attempted.
+ * exact command plus combined stdout/stderr is always attempted. When the
+ * context carries `lvConfPath`, `lv_conf.h` is generated before the script runs
+ * so a cold project builds on the first call.
  *
  * @param {object} ctx same shape as `writeBuildScript`
  * @param {{quiet?: boolean, run?: Function}} [options] `quiet` is accepted for
@@ -310,6 +338,25 @@ export function buildHost(ctx, options = {}) {
       stderr: e.message,
       logPath: null,
     };
+  }
+
+  // CMake refuses to configure without lv_conf.h. Preparing it at this seam
+  // keeps every caller (CLI `build`, MCP `build_ui`, render, preview) working
+  // on a cold start; ensureLvConf writes through writeIfChanged, so a warm
+  // project keeps the same mtime and does not trigger a mass rebuild.
+  if (typeof ctx?.lvConfPath === 'string' && ctx.lvConfPath !== '') {
+    try {
+      ensureLvConf(ctx);
+    } catch (e) {
+      return {
+        ok: false,
+        exitCode: null,
+        durationMs: elapsed(),
+        stdout: '',
+        stderr: `cannot create lv_conf.h: ${e.message}`,
+        logPath: null,
+      };
+    }
   }
 
   const buildDir = path.dirname(script);

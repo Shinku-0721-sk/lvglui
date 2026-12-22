@@ -74,6 +74,17 @@ function statOrNull(target) {
   }
 }
 
+// lstat-based existence check. Unlike stat, a dangling symlink or junction is
+// still "present": init must preserve it rather than follow it or write through.
+function lstatOrNull(target) {
+  try {
+    return fs.lstatSync(target);
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+    throw new Error(`failed to inspect ${target}: ${e.message}`);
+  }
+}
+
 // `rel` is inside `root` when it is neither the root itself nor an escape.
 function insideRoot(rel) {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -202,8 +213,10 @@ export function integrationSnippet(config) {
  * @param {number} [options.width] display width override
  * @param {number} [options.height] display height override
  * @param {boolean} [options.force] accepted but ignored; v1 never overwrites
- * @returns {{ok:boolean, created:string[], configFile:string|null,
- *   snippet:string, problems:string[]}}
+ * @returns {{ok:boolean, created:string[], skipped:string[],
+ *   configFile:string|null, snippet:string, problems:string[]}} `skipped`
+ *   lists pre-existing paths this call deliberately left untouched (currently
+ *   an existing `components/ui_port`)
  */
 // Shared pre-flight for both target directories: inside the root, no symlink
 // in the path, no existing .c files and no file we would overwrite.
@@ -244,6 +257,7 @@ export function initProject(ctx, { width, height, force = false } = {}) {
 
   const created = [];
   const createdDirs = [];
+  const skipped = [];
   const problems = [];
   let rootAbs = null;
   let configFile = null;
@@ -253,6 +267,7 @@ export function initProject(ctx, { width, height, force = false } = {}) {
   const fail = () => ({
     ok: false,
     created: [...created],
+    skipped: [...skipped],
     configFile: null,
     snippet: '',
     problems: [...new Set(problems)],
@@ -282,17 +297,41 @@ export function initProject(ctx, { width, height, force = false } = {}) {
       );
     }
 
-    // ---- Templates (the checkout that owns this module).
+    // ---- Target directories: the UI component (config.uiDir, then ctx.uiDir,
+    // then the default) and the ui_port component at a fixed path. The port
+    // must be its own component so that libapp_ui.a can resolve ui_port_*
+    // symbols: anything living in `main` is linked *before* app_ui and is
+    // scanned only once, so its archive members are never pulled in.
+    const configuredUiDir = isNonEmptyString(ctx.config?.uiDir) ? ctx.config.uiDir : null;
+    const contextUiDir = isNonEmptyString(ctx.uiDir) ? ctx.uiDir : null;
+    const uiDirSpec = configuredUiDir ?? contextUiDir ?? DEFAULT_UI_DIR;
+    const targetAbs = path.resolve(rootAbs, uiDirSpec);
+    const relTarget = path.relative(rootAbs, targetAbs);
+    const portRel = PORT_REL;
+    const portAbs = path.resolve(rootAbs, portRel);
+
+    // An existing ui_port component is hardware/business code owned by the
+    // project: never inspect, rewrite or delete anything below it. When only
+    // app_ui/lvglui.json are missing (a real board project that already wired
+    // its sensors), skip the port scaffold, keep going with the rest and report
+    // the preserved path in `skipped`.
+    const portExists = lstatOrNull(portAbs) !== null;
+    if (portExists) skipped.push(portRel);
+
+    // ---- Templates (the checkout that owns this module). A skipped ui_port
+    // needs no template, so a checkout missing ui-port-template files must not
+    // block the app_ui/lvglui.json scaffold in that case.
     const toolDir = path.resolve(
       isNonEmptyString(ctx.toolDir) ? ctx.toolDir : path.join(import.meta.dirname, '..'),
     );
     const groups = [
-      { dir: TEMPLATE_DIR, files: TEMPLATE_FILES, kind: 'UI' },
-      { dir: PORT_TEMPLATE_DIR, files: PORT_FILES, kind: 'ui_port' },
+      { dir: TEMPLATE_DIR, files: TEMPLATE_FILES, kind: 'UI', needed: true },
+      { dir: PORT_TEMPLATE_DIR, files: PORT_FILES, kind: 'ui_port', needed: !portExists },
     ];
     const templateSources = groups.map((group) => {
-      const dir = path.join(toolDir, group.dir);
       const files = new Map();
+      if (!group.needed) return files;
+      const dir = path.join(toolDir, group.dir);
       for (const rel of group.files) {
         const source = path.join(dir, rel);
         if (statOrNull(source) === null) problems.push(`${group.kind} 模板缺失: ${source}`);
@@ -310,19 +349,6 @@ export function initProject(ctx, { width, height, force = false } = {}) {
       problems.push('ctx.lvgl.dir 未设置；无法确定 UI 组件的 REQUIRES 名称（init 未写入任何文件）');
     }
 
-    // ---- Target directories: the UI component (config.uiDir, then ctx.uiDir,
-    // then the default) and the ui_port component at a fixed path. The port
-    // must be its own component so that libapp_ui.a can resolve ui_port_*
-    // symbols: anything living in `main` is linked *before* app_ui and is
-    // scanned only once, so its archive members are never pulled in.
-    const configuredUiDir = isNonEmptyString(ctx.config?.uiDir) ? ctx.config.uiDir : null;
-    const contextUiDir = isNonEmptyString(ctx.uiDir) ? ctx.uiDir : null;
-    const uiDirSpec = configuredUiDir ?? contextUiDir ?? DEFAULT_UI_DIR;
-    const targetAbs = path.resolve(rootAbs, uiDirSpec);
-    const relTarget = path.relative(rootAbs, targetAbs);
-    const portRel = PORT_REL;
-    const portAbs = path.resolve(rootAbs, portRel);
-
     if (sameOrNested(targetAbs, portAbs) || sameOrNested(portAbs, targetAbs)) {
       problems.push(
         `uiDir 与 ui_port 组件路径冲突（不能相同或互相包含）: uiDir="${toPosix(relTarget)}" (${targetAbs})，` +
@@ -331,16 +357,18 @@ export function initProject(ctx, { width, height, force = false } = {}) {
     }
 
     checkTarget({ problems, rootAbs, abs: targetAbs, rel: relTarget, files: TEMPLATE_FILES, label: 'uiDir' });
-    checkTarget({ problems, rootAbs, abs: portAbs, rel: portRel, files: PORT_FILES, label: 'ui_port 组件' });
+    if (!portExists) {
+      checkTarget({ problems, rootAbs, abs: portAbs, rel: portRel, files: PORT_FILES, label: 'ui_port 组件' });
+    }
 
     if (problems.length > 0) return fail();
 
     // ---- Write. Validation is complete; failures here roll back the files
     // and directories this call created before reporting the error.
-    const targets = [
-      { abs: targetAbs, files: TEMPLATE_FILES, sources: templateSources[0] },
-      { abs: portAbs, files: PORT_FILES, sources: templateSources[1] },
-    ];
+    const targets = [{ abs: targetAbs, files: TEMPLATE_FILES, sources: templateSources[0] }];
+    if (!portExists) {
+      targets.push({ abs: portAbs, files: PORT_FILES, sources: templateSources[1] });
+    }
     for (const target of targets) {
       mkdirTracked(rootAbs, target.abs, createdDirs);
       for (const rel of target.files) {
@@ -379,6 +407,7 @@ export function initProject(ctx, { width, height, force = false } = {}) {
     return {
       ok: true,
       created,
+      skipped,
       configFile,
       snippet: integrationSnippet(config),
       problems: [],

@@ -33,7 +33,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
                                 │
                                 ▼
   工具链与构建：toolchain.mjs → kconfig.mjs (sdkconfig→lv_conf.h)
-              → build.mjs (lvglui.cmake + build.cmd) + buildlock.mjs (.build-lock)
+              → build.mjs (lvglui.cmake + build.cmd) + lvconf.mjs (冷启动 lv_conf.h) + buildlock.mjs (.build-lock)
                                 │
                                 ▼
   CMakeLists.txt + host/ (MSVC + Ninja) ──► 被测工程/.lvglui/build/
@@ -75,7 +75,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | | `pages.mjs` | 静态正则检测可选多页契约（`ui_page_count` / `ui_page_name` / `ui_page_show`），只实现部分时直接报错；提供安全文件名生成（`pageFileStems`）。 |
 | **配置与构建** | `kconfig.mjs` | `sdkconfig` → `lv_conf.h` 翻译器。以 `lv_conf_template.h` 为白名单过滤，过滤 `BUILD_ONLY`、`DEPRECATED`（`LV_COLOR_DEPTH`）与空字符串宏；通过 `writeIfChanged` 避免无变化写盘触发全量重编。 |
 | | `toolchain.mjs` | 发现 `vcvars64.bat`、`cmake.exe`、`ninja.exe`。单项顺序：显式配置 → 环境变量（`LVGLUI_VCVARS`/`CMAKE`/`NINJA`）→ 自动发现（`VCINSTALLDIR`/`vswhere.exe`/`where.exe`/ESP-IDF tools 目录）。显式路径失效时不静默回退。 |
-| | `build.mjs` | 生成 `lvglui.cmake` 与 `build.cmd`，检测并清理过期 CMakeCache（`clearStaleCmakeCache`），获取构建锁后调用构建并写 UTF-8 `build.log`。 |
+| | `build.mjs` | 生成 `lvglui.cmake` 与 `build.cmd`，检测并清理过期 CMakeCache（`clearStaleCmakeCache`），获取构建锁后调用构建并写 UTF-8 `build.log`。编译前调用 `lvconf.mjs` 确保 `lv_conf.h` 存在（冷启动自动生成），`build.cmd` 把 vcvars 的探测输出重定向到 `tmp/vcvars.log`，成功构建的 stderr 保持干净。 |
 | | `buildlock.mjs` | 基于原子 `mkdir` 的跨进程目录锁 `<buildDir>/.build-lock` + `owner.json`（记录 pid/purpose/startedAt），死进程或超 10 分钟可回收。 |
 | | `diagnostics.mjs` | 解析 MSVC/GCC 编译与链接错误（含无行号的 `LNK2019` 和 `undefined reference`），归一化相对路径并附带中文修复建议（如平台头、`snprintf`、`ui_port_`）。 |
 | | `fsutil.mjs` | UTF-8 读取（无效序列自动回退 GBK）、原子临时文件 `writeIfChanged`、`sha256File`。 |
@@ -86,7 +86,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | | `tree.mjs` | 控件树读取、面向 Agent 的裁剪压缩（`compactTree`，默认上限 200 节点 / 64 字符文本，保留可滚动控件的 `scrollX`/`scrollY`）、名称收集（`collectNames`）及几何裁剪告警（`clipWarnings`）。 |
 | | `png.mjs` / `sheet.mjs` | 零依赖 RGB565 → RGB888 PNG 编码器（与 `lv_color_to32()` 对齐）；多页 contact sheet 拼接器（≤4 页 2 列，否则 4 列，间距 8px，背景 `#101820`，最大宽度 2048）。 |
 | **预览与工具** | `preview.mjs` | 构造 `preview.exe` 参数、检测工具侧 C 源码是否比已有 `preview.exe` 更新（自动重编）、以 `detached: true` 启动并记录 PID，支持 `stopPreview`。 |
-| | `init.mjs` | 预检全部通过后再写入 `ui-template`、`ui-port-template` 和 `lvglui.json`，拒绝覆盖已有文件或穿越符号链接；打印 `main` 接入片段。 |
+| | `init.mjs` | 预检全部通过后再写入 `ui-template`、`ui-port-template` 和 `lvglui.json`，拒绝覆盖已有文件或穿越符号链接；已有 `components/ui_port/` 时原样保留（零字节修改，记入返回的 `skipped`）并继续生成缺失的 `app_ui`/`lvglui.json`；打印 `main` 接入片段。 |
 | | `newpage.mjs` | 严格解析 `init` 模板的 `s_pages[]` 表和组件 `CMakeLists.txt`，生成 `include/pages/<name>.h` 与 `src/pages/<name>.c`；改前备份到 `.lvglui/backup/`，失败自动回滚。 |
 | | `font.mjs` | 字体管理：`labels`（扫描 UI 字面量生成子集）、`common`（额外合并 `assets/fonts/common-gb2312-level1.txt` 3755 常用字）、`freetype`（复制 TTF 并生成 `ui_font_apply.c`）。通过 `/* lvglui:font:begin/end */` 标记安全修改 `ui_theme.c` 和 `CMakeLists.txt`。 |
 | | `doctor.mjs` | 只读全面自检：tool/project/idf/lvgl/display/uiDir/entry/srces/platformHeaders/toolchain/uiPort（检测 `ui_port.h` 与 `ui_port_impl.c` 声明实现漂移）/writable/appendOnly/readonly（UI 写入边界）/font/objName。 |
@@ -123,7 +123,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 6. **双组件 `ui_port` 链接规则**：`ui_port_impl.c` 必须在独立的 `components/ui_port/` 组件中，由 `app_ui` 的 `REQUIRES` 依赖；绝不能放进 `main/`（静态库单遍扫描会导致链接期 `undefined reference`）。
 7. **安全与破坏性操作边界**：
    - 仓库内永远不引入烧录/串口/eFuse/分区表能力。
-   - `init` 不覆盖已有文件；`new` 遇到非模板格式的 `ui_pages.c` 或 `CMakeLists.txt` 必须拒绝而不是猜着改。
+   - `init` 不覆盖已有文件；已有 `components/ui_port/` 时只跳过该组件的脚手架、原样保留并在 `skipped` 中报告，`uiDir` 下的冲突文件仍必须拒绝；`new` 遇到非模板格式的 `ui_pages.c` 或 `CMakeLists.txt` 必须拒绝而不是猜着改。
    - `host/preview_main.c` 等宿主 C 文件变更后，记得检查 `core/preview.mjs` 中的 `LAUNCHER_SOURCES` 列表，确保旧工程能自动检测到宿主源码更新并重建 `preview.exe`。
 8. **文档与 Skill 同步**：改动 CLI 选项、MCP 工具 schema、返回字段或行为边界时，需同步检查并更新：
    - `cli/lvglui.mjs`（`USAGE` / `VALUE_FLAGS` / `KNOWN_FLAGS` / `validationProblem`）
@@ -141,7 +141,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 npm test
 ```
 
-执行 `test/unit/*.test.mjs`（共 28 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY`）、通用 MCP 启动参数/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
+执行 `test/unit/*.test.mjs`（共 29 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY`）、通用 MCP 启动参数/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
 
 ### 5.2 集成测试（真实编译与渲染，需 MSVC + CMake + Ninja + LVGL 9.6）
 
@@ -149,7 +149,7 @@ npm test
 # 1. 下载并缓存 LVGL 9.6.0 到 test/.tmp/lvgl（幂等；也可用环境变量 LVGLUI_TEST_LVGL 指定已有路径）
 npm run test:fixture:fetch
 
-# 2. 串行运行全量集成测试（含编译、渲染、多页、点击回放、MCP、生命周期夹具）
+# 2. 串行运行全量集成测试（含编译、渲染、多页、点击回放、MCP、冷启动构建、生命周期夹具）
 npm run test:integration
 
 # 可选：强校验模式（与 CI 一致，缺前置条件时直接失败而非 skip）

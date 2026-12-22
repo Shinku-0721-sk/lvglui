@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { initProject, integrationSnippet } from '../../core/init.mjs';
+import { sha256File } from '../../core/fsutil.mjs';
 import { doctor } from '../../core/doctor.mjs';
 import { detectPages } from '../../core/pages.mjs';
 
@@ -73,6 +74,7 @@ test('initProject creates the template files and config, then refuses a second r
       ...PORT_FILES.map((rel) => `components/ui_port/${rel}`),
     ];
     assert.deepEqual([...result.created].sort(), expectedCreated.sort());
+    assert.deepEqual(result.skipped, []);
     assert.equal(result.configFile, path.join(root, 'lvglui.json'));
 
     const config = JSON.parse(fs.readFileSync(result.configFile, 'utf8'));
@@ -204,23 +206,78 @@ test('initProject rejects an existing uiDir containing a .c file', () => {
   }
 });
 
-test('initProject refuses to overwrite an existing ui_port component', () => {
+test('initProject preserves an existing ui_port and scaffolds the missing app_ui', () => {
+  const { base, root } = makeRoot();
+  try {
+    // A real board project: hardware/business code already lives in
+    // components/ui_port, while app_ui and lvglui.json are missing.
+    const portDir = path.join(root, 'components', 'ui_port');
+    const portFiles = {
+      'CMakeLists.txt': 'idf_component_register(SRCS "ui_port_impl.c" INCLUDE_DIRS "include")\n',
+      'include/ui_port.h': '#pragma once\nfloat ui_port_get_temperature(void);\n',
+      'ui_port_impl.c': 'float ui_port_get_temperature(void) { return 42.0f; }\n',
+    };
+    const before = new Map();
+    for (const [rel, text] of Object.entries(portFiles)) {
+      const file = path.join(portDir, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+      before.set(rel, sha256File(file));
+    }
+
+    const result = initProject(fixtureCtx(root));
+
+    assert.equal(result.ok, true, result.problems.join('; '));
+    assert.deepEqual(result.skipped, ['components/ui_port']);
+
+    // Zero-byte change: every existing ui_port file keeps its SHA-256.
+    for (const [rel, hash] of before) {
+      assert.equal(sha256File(path.join(portDir, rel)), hash, `ui_port/${rel} changed`);
+    }
+
+    // The missing pieces are still generated.
+    assert.ok(fs.existsSync(path.join(root, 'lvglui.json')));
+    const uiDir = path.join(root, 'components', 'app_ui');
+    for (const rel of TEMPLATE_FILES) {
+      assert.ok(fs.existsSync(path.join(uiDir, rel)), `missing app_ui/${rel}`);
+    }
+    const createdSet = new Set(result.created);
+    assert.ok(createdSet.has('components/app_ui/src/ui.c'));
+    assert.ok(!result.created.some((rel) => rel.startsWith('components/ui_port/')));
+
+    // app_ui keeps depending on the preserved port component.
+    const cmake = fs.readFileSync(path.join(uiDir, 'CMakeLists.txt'), 'utf8');
+    assert.match(cmake, /REQUIRES\s+lvgl__lvgl\s+ui_port/);
+    const config = JSON.parse(fs.readFileSync(result.configFile, 'utf8'));
+    assert.equal(config.uiDir, 'components/app_ui');
+  } finally {
+    cleanup(base);
+  }
+});
+
+test('initProject still rejects a conflicting app_ui when ui_port is preserved', () => {
   const { base, root } = makeRoot();
   try {
     const portDir = path.join(root, 'components', 'ui_port');
-    fs.mkdirSync(portDir, { recursive: true });
-    fs.writeFileSync(path.join(portDir, 'ui_port_impl.c'), 'float ui_port_get_temperature(void){return 1;}\n');
+    fs.mkdirSync(path.join(portDir, 'include'), { recursive: true });
+    fs.writeFileSync(path.join(portDir, 'ui_port_impl.c'), 'int port_impl;\n');
+    fs.writeFileSync(path.join(portDir, 'include', 'ui_port.h'), '#pragma once\n');
+    const portHash = sha256File(path.join(portDir, 'ui_port_impl.c'));
+
+    const uiDir = path.join(root, 'components', 'app_ui');
+    fs.mkdirSync(path.join(uiDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(uiDir, 'src', 'legacy.c'), 'int legacy;\n');
 
     const result = initProject(fixtureCtx(root));
 
     assert.equal(result.ok, false);
-    assert.ok(result.problems.some((p) => p.includes('ui_port') && p.includes('.c')));
+    assert.ok(result.problems.some((p) => p.includes('.c')), result.problems.join('; '));
+    assert.deepEqual(result.skipped, ['components/ui_port']);
+    assert.deepEqual(result.created, []);
     assert.ok(!fs.existsSync(path.join(root, 'lvglui.json')));
-    assert.ok(!fs.existsSync(path.join(root, 'components', 'app_ui')));
-    assert.equal(
-      fs.readFileSync(path.join(portDir, 'ui_port_impl.c'), 'utf8'),
-      'float ui_port_get_temperature(void){return 1;}\n',
-    );
+    assert.ok(!fs.existsSync(path.join(uiDir, 'CMakeLists.txt')));
+    assert.equal(fs.readFileSync(path.join(uiDir, 'src', 'legacy.c'), 'utf8'), 'int legacy;\n');
+    assert.equal(sha256File(path.join(portDir, 'ui_port_impl.c')), portHash);
   } finally {
     cleanup(base);
   }
@@ -359,10 +416,12 @@ test('generated ui_pages documents screen ownership and stays detectable', () =>
 test('initProject rolls back files and newly created dirs when a mid-write step fails', () => {
   const { base, root } = makeRoot();
   try {
-    const portDir = path.join(root, 'components', 'ui_port');
-    fs.mkdirSync(portDir, { recursive: true });
-    const placeholder = path.join(portDir, 'include');
-    fs.writeFileSync(placeholder, 'placeholder\n');
+    // A pre-existing regular file where the template needs a directory makes a
+    // later write fail after some app_ui files were already created.
+    const uiDir = path.join(root, 'components', 'app_ui');
+    fs.mkdirSync(uiDir, { recursive: true });
+    const blockerPath = path.join(uiDir, 'src');
+    fs.writeFileSync(blockerPath, 'not a directory\n');
 
     const result = initProject(fixtureCtx(root));
 
@@ -371,18 +430,18 @@ test('initProject rolls back files and newly created dirs when a mid-write step 
     assert.deepEqual(result.created, []);
     assert.ok(!fs.existsSync(path.join(root, 'lvglui.json')));
 
-    const uiDir = path.join(root, 'components', 'app_ui');
     for (const rel of TEMPLATE_FILES) {
       assert.ok(!fs.existsSync(path.join(uiDir, rel)), `left behind app_ui/${rel}`);
     }
-    assert.ok(!fs.existsSync(uiDir), 'newly created app_ui directory was not removed');
+    const portDir = path.join(root, 'components', 'ui_port');
     assert.ok(!fs.existsSync(path.join(portDir, 'CMakeLists.txt')));
     assert.ok(!fs.existsSync(path.join(portDir, 'ui_port_impl.c')));
     assert.ok(!fs.existsSync(path.join(portDir, 'include', 'ui_port.h')));
 
-    assert.ok(fs.statSync(portDir).isDirectory());
-    assert.ok(fs.statSync(placeholder).isFile());
-    assert.equal(fs.readFileSync(placeholder, 'utf8'), 'placeholder\n');
+    // Pre-existing paths survive the rollback byte for byte.
+    assert.ok(fs.statSync(uiDir).isDirectory());
+    assert.ok(fs.statSync(blockerPath).isFile());
+    assert.equal(fs.readFileSync(blockerPath, 'utf8'), 'not a directory\n');
   } finally {
     cleanup(base);
   }
