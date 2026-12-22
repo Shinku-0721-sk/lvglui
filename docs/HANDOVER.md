@@ -12,7 +12,7 @@
 - **核心理念**：把被测工程的同一份 UI C 源码与同一份 LVGL 源码在 PC 上编译为原生程序：
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
-  - 对外接口：CLI（`cli/lvglui.mjs`）、MCP stdio Server（`cli/lvglui-mcp.mjs`）以及 DeepSeek Harness Bundle（`dsh/`）。
+  - 对外接口：CLI（`cli/lvglui.mjs`）、通用标准 MCP stdio Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）、通用 AI Skill（`skills/lvglui/SKILL.md`）以及可选的 DeepSeek Harness 薄适配层（`dsh/`）。
 - **当前仓库状态**（截至 `8cd94ef` / `release: 1.0.0`）：
   - 主分支 `main` 处于 `1.0.0` 稳定版，公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
   - 本地可能存在历史 `.claude/worktrees/` 及未跟踪的 `.dsh/`，改动前先确认所在 worktree 与 `git status`。
@@ -22,7 +22,7 @@
 ## 2. 整体架构与数据流
 
 ```text
-CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
+CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optional DSH adapter (dsh/)
                                 │
                                 ▼
             唯一上下文组合缝：core/context.mjs (loadContext)
@@ -56,8 +56,9 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
 | 文件/目录 | 职责 |
 | --- | --- |
 | `cli/lvglui.mjs` | CLI 入口。只做参数解析（`parseArgs`）、参数校验（`validationProblem`）、命令编排、退出码映射（`0` 成功 / `1` 构建渲染失败 / `2` 用法配置错误 / `3` 运行时 IO 错误）和文本/JSON 输出，**不复制核心逻辑**。包含 `render`/`build`/`watch`/`serve`/`preview`/`init`/`new`/`doctor`/`font *`/`dsh install`/`help`。 |
-| `cli/lvglui-mcp.mjs` | stdio 换行分隔 JSON-RPC 2.0 MCP Server（支持协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`）。暴露 7 个工具：`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`。stdout 严格只输出 JSON-RPC。 |
-| `dsh/` | DeepSeek Harness 插件包：`lib/index.js` 注册 `skills/lvglui/SKILL.md`；`cordis.patch.template.yml` 由 `dsh install` 渲染为被 `.gitignore` 忽略的 `cordis.patch.yml`。 |
+| `cli/lvglui-mcp.mjs` | 通用标准 stdio 换行分隔 JSON-RPC 2.0 MCP Server（协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`），`package.json` 的 `bin` 暴露 `lvglui-mcp`（Windows 另有根目录 `lvglui-mcp.cmd`）。启动参数支持 `--project <dir>` / `--project=<dir>`、`--help`/`-h`；未知选项写 stderr 并退出 2，stdout 严格只输出 JSON-RPC。暴露 7 个工具：`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`。默认工程目录优先级：单次调用 `project` 参数 → 启动参数 `--project` → 环境变量 `LVGLUI_PROJECT` → Server cwd。 |
+| `skills/lvglui/SKILL.md` | 通用 AI Skill 唯一真源（含 frontmatter），工具名不写死客户端前缀；指导任意 MCP 客户端按“探测 → 编写 → 渲染 → 看图/树/内存 → 修正”的视觉验收闭环工作，并覆盖手势、字体、多页与工程边界。 |
+| `dsh/` | 可选 DeepSeek Harness 薄适配层：`lib/index.js` 直接读取顶层 `skills/lvglui/SKILL.md` 注册 skill（不再保存副本）；`cordis.patch.template.yml` 由 `dsh install` 渲染为被 `.gitignore` 忽略的 `cordis.patch.yml`，拉起同一个 `cli/lvglui-mcp.mjs`。 |
 | `ui-template/` & `ui-port-template/` | `init` 注入的双组件骨架：`components/app_ui`（含 `ui.h`、`ui_pages.h`、`ui_theme.*`、`ui_port_stub.c`、`pages/home.*`）和独立的 `components/ui_port`（`ui_port.h` + `ui_port_impl.c`）。 |
 | `examples/demo-sensor/` | 240×320 环境监测面板示例 UI。 |
 
@@ -126,8 +127,8 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
    - `host/preview_main.c` 等宿主 C 文件变更后，记得检查 `core/preview.mjs` 中的 `LAUNCHER_SOURCES` 列表，确保旧工程能自动检测到宿主源码更新并重建 `preview.exe`。
 8. **文档与 Skill 同步**：改动 CLI 选项、MCP 工具 schema、返回字段或行为边界时，需同步检查并更新：
    - `cli/lvglui.mjs`（`USAGE` / `VALUE_FLAGS` / `KNOWN_FLAGS` / `validationProblem`）
-   - `cli/lvglui-mcp.mjs`（`TOOLS` schema 与返回结构）
-   - `dsh/skills/lvglui/SKILL.md`
+   - `cli/lvglui-mcp.mjs`（`TOOLS` schema、返回结构、启动参数与 `resolveProjectDir` 优先级）
+   - `skills/lvglui/SKILL.md`（通用唯一真源；`dsh/lib/index.js` 复用，不再保留 `dsh/skills/` 副本）
    - `README.md` 与 `README.en.md`
 
 ---
@@ -140,7 +141,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs) / DSH Bundle (dsh/)
 npm test
 ```
 
-执行 `test/unit/*.test.mjs`（共 27 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY`）、字体/页面脚手架等。
+执行 `test/unit/*.test.mjs`（共 28 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY`）、通用 MCP 启动参数/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
 
 ### 5.2 集成测试（真实编译与渲染，需 MSVC + CMake + Ninja + LVGL 9.6）
 
@@ -167,7 +168,7 @@ npm run test:fixture:clean
 npm pack --dry-run
 ```
 
-确保 `package.json` 的 `files` 白名单包含所有需要分发的目录与文件，且不含临时产物（如 `dsh/cordis.patch.yml`、`.lvglui/`、`test/.tmp/`）。
+确保 `package.json` 的 `files` 白名单包含所有需要分发的目录与文件（包括 `skills/lvglui/SKILL.md` 与 `lvglui-mcp.cmd`，且不再包含已迁出的 `dsh/skills`），且不含临时产物（如 `dsh/cordis.patch.yml`、`.lvglui/`、`test/.tmp/`、`docs/HANDOVER.md`）。
 
 ---
 

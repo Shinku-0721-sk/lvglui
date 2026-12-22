@@ -7,20 +7,24 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
 
 当用户要在 ESP32 工程里新增/修改 LVGL 页面、布局、控件、字体，或要看当前 UI 的 PC 预览时使用本技能。UI 是 C，写在工程的 `uiDir` 里；同一份源码会同时编进固件和 PC 预览。业务逻辑归用户，UI 只通过 `ui_port.h` 取数/发命令。
 
+> 工具名说明：下文用通用工具名（`detect_project`、`doctor`、`init_ui`、`render_ui`、`build_ui`、`font`、`preview_ui`）；不同客户端可能会为工具名自动加上服务器前缀（例如 `lvglui:render_ui` 或 `mcp__<server>__render_ui`），以客户端实际显示的名称为准。
+
+跨目录调用：每次工具调用都可显式传 `project` 参数（字符串，工程根目录）；也可以在启动 MCP Server 时通过 `--project <dir>` 或环境变量 `LVGLUI_PROJECT` 指定默认工程目录。默认工程目录的优先级是：`project` 参数 → `--project <dir>` → `LVGLUI_PROJECT` → Server 的当前工作目录。
+
 ## 先确认工具看到了正确的工程
 
-1. 调 `mcp__lvglui__detect_project`，确认：
+1. 调 `detect_project`，确认：
    - `root` 是目标工程；
    - `uiDir` 是 UI 目录；
    - `entry` 是入口函数（如 `sensor_ui_create`）；
    - `idf` 是 6.x，`lvgl` 是 9.x，`display` 是预期分辨率。
-2. 调 `mcp__lvglui__doctor`。有 `fail` 先修：
+2. 调 `doctor`。有 `fail` 先修：
    - `uiDir`/`entry` 只是 `warn` 且提示 `lvglui init` 时，说明 UI 还没注入，继续第 3 步即可；
    - IDF/LVGL 版本不对：让用户改工程，不要自己拉组件；
    - 工具链缺失：让用户装 VS2022 Build Tools / CMake / Ninja；
    - 平台头文件：UI 里只能 include LVGL 和 UI 自己的头；
    - 缺分辨率：让用户给 `--width/--height` 或在 `lvglui.json` 写 `display`。
-3. 工程还没有 UI 骨架时，调 `mcp__lvglui__init_ui`（显式传 width/height，除非已有 `lvglui.json`/sdkconfig）。它只新增 `uiDir` 和 `lvglui.json`，返回接入片段；把片段交给用户粘到 `main`，**不要**自己改 `main/`。
+3. 工程还没有 UI 骨架时，调 `init_ui`（显式传 width/height，除非已有 `lvglui.json`/sdkconfig）。它只新增 `uiDir` 和 `lvglui.json`，返回接入片段；把片段交给用户粘到 `main`，**不要**自己改 `main/`。
 
 ## 写页面的流程
 
@@ -34,7 +38,7 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
 4. 布局用 flex/grid；尺寸用 `lv_pct` 或相对常量；不要写死与屏幕分辨率无关的像素；屏幕尺寸以 `ctx.display`/`lvglui.json` 为准。
 5. 每个业务要读/改的控件用 `lv_obj_set_name()` 起名（契约）；名字用英文 snake_case，如 `val_temp`、`btn_save`。
 6. 中文文本不要依赖 LVGL 自带的 CJK 子集；用 MCP 的 `font` 工具生成工程字体（`action:"add"`，参数同 `lvglui font add`，默认 `--preset noto-sans-sc --size 16`；工程默认 `font.mode=off`）。动态中文（设备名/用户输入）用 `dynamic:"common"`；任意中文/大字符集用 `dynamic:"freetype"`（用户需自带 `esp_freetype` 与文件系统，TTF 走 `fsPath`）。工具会返回 `created/updated/removed`，报告里说明改了哪些文件；字号是全局的，改完重新 render 看布局。缺字看 `font` 的 `status`。不要在 UI 里 include 字体源文件。
-7. 调 `mcp__lvglui__render_ui`（第一次 `rebuild:true`，之后可 `rebuild:false`），看返回的 `image` 和 `tree`：
+7. 调 `render_ui`（第一次 `rebuild:true`，之后可 `rebuild:false`），看返回的 `image` 和 `tree`：
    - `tree` 的 `name/cls/x/y/w/h/text/value` 用来核对布局和文字；`absX/absY` 是相对屏幕的绝对坐标（`x/y` 相对父容器）；可滚动容器另有 `scrollX`/`scrollY` 偏移，用来确认拖拽/滑动是否真的滚动了容器；
    - 图片用来看溢出、对齐、颜色、中文是否正确；
    - 有编译错误先按 `diagnostics` 第一条修，不要猜 LVGL API；
@@ -43,7 +47,7 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
    - `--frames` 每帧推进 33 ms：70 帧≈2.3 s，足以看到 1 s 定时器的第二次触发；验证周期刷新就多跑几帧，不要只看默认 12 帧的首屏。
 8. 改完再 render，直到截图合理；最后报告改了哪些文件、截图路径、剩余 warning。
 9. 多页界面：如果 UI 组件实现了 `ui_page_count/ui_page_name/ui_page_show`，用 `render_ui` 的 `allPages:true` 一次看全部页（返回 contact sheet，每页图在 `pages[]`），或用 `page:"<name>"` 单看一页。页面表在 `<uiDir>/src/ui_pages.c`，新增页只往表里加一行 + 加 `include/pages/x.h` 与 `src/pages/x.c`。页面里创建的 `lv_timer` 不随屏幕对象销毁，清理规则见“业务边界”。
-10. 用户想边改边看时调 `mcp__lvglui__preview_ui`（需要看得见就传 `topmost:true` 让它置顶）；保存 UI 源码后窗口约 1 秒自动重建并刷新，失败会保留上一版画面。若返回 `BUILD_BUSY`（预览 watcher 与 CLI/MCP 共用一把构建锁），用 `preview_ui {stop:true}` 关窗后重试；不要杀进程或删 `.lvglui/build/`。
+10. 用户想边改边看时调 `preview_ui`（需要看得见就传 `topmost:true` 让它置顶）；保存 UI 源码后窗口约 1 秒自动重建并刷新，失败会保留上一版画面。若返回 `BUILD_BUSY`（预览 watcher 与 CLI/MCP 共用一把构建锁），用 `preview_ui {stop:true}` 关窗后重试；不要杀进程或删 `.lvglui/build/`。
 
 ## 业务边界（硬约束）
 
@@ -105,4 +109,4 @@ lv_obj_t *page_home_create(lv_obj_t *parent) {
 - `BUILD_BUSY`：另一个构建（通常是预览 watcher）正在写同一个 build 目录；`preview_ui {stop:true}` 后重试，不要删目录、不要归因于文件权限。
 - 链接错误 `ui_port_*`：说明 `components/ui_port/ui_port_impl.c` 还没实现（或实现被挪进了 `main/`，链接顺序拉不进来）；报告缺失符号和需要补的那一行，不要替用户写业务，也不要改 `ui_port_impl.c`。
 - 渲染成功但图片不对：先查 `tree` 的尺寸/文本，再查字体和 flex 参数；一次只改一个变量。
-- 工具不可用：让用户跑 `node cli/lvglui.mjs doctor --project <path>` 或 `dsh install` 后重启。
+- 工具不可用：确认客户端的 MCP 配置指向正确的 `cli/lvglui-mcp.mjs`（Node 路径、`--project` 或 `LVGLUI_PROJECT`），重启客户端后再试；也可以直接回退到 `lvglui` CLI 命令（例如 `node cli/lvglui.mjs doctor --project <path>`、`node cli/lvglui.mjs render --project <path>`）。

@@ -8,6 +8,8 @@
 
 它面向**已有的 ESP-IDF 6.x + LVGL 9.x 工程**：LVGL 组件、显示驱动、触摸 BSP 都由工程自己准备好；`lvglui` 只负责 UI 层的搭建、预览、截图和控件树。
 
+它既是命令行工具，也是通用标准 MCP Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）与通用 AI Skill（[`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md)），可以接入 Claude Code、Orca、Codex、Cursor、Antigravity 等任意支持 stdio MCP 的客户端。
+
 <p align="center">
   <img src="docs/showcase/sensor-dashboard.png" width="320" alt="lvglui 渲染的 240×320 环境监测面板">
 </p>
@@ -53,13 +55,14 @@ node cli/lvglui.mjs preview --project D:/my_project
 ## 目录
 
 ```
-cli/                 CLI 入口 + MCP stdio server
-core/                工程发现、配置、IDF/LVGL、构建、渲染、诊断、DSH 安装
+cli/                 CLI 入口 + 通用标准 MCP stdio Server（lvglui-mcp）
+core/                工程发现、配置、IDF/LVGL、构建、渲染、诊断、DSH 适配安装
 host/                PC 壳：窗口、计时、PNG、UI 树、ABI
+skills/lvglui/       通用 AI Skill（SKILL.md，唯一真源）：LVGL UI 开发与视觉验收闭环
 ui-template/         init 注入的 UI 组件模板
 examples/            可复制的示例 UI（demo-sensor 等）
 assets/              内置字体与第三方素材
-dsh/                 DeepSeek Harness bundle（skill + MCP client）
+dsh/                 可选 DeepSeek Harness 薄适配器（复用顶层 Skill 与同一个 MCP Server）
 test/                node:test 单测 + 集成测试
 ```
 
@@ -224,7 +227,7 @@ FreeType 不生成 `.c` 字库，工程体积小，但运行时占 RAM、首次�
 | `font off` | 移除工程字体、主题挂载和 CMake 条目 |
 | `font status` | 查看字体模式、字符数和缺字 |
 | `doctor` | 检查工程、IDF/LVGL 版本、工具链、显示配置、平台头、UI 写入边界（可以在 `init` 之前跑：UI 还没注入时给 warn 和下一步提示） |
-| `dsh install` | 生成 DSH bundle 用的 `dsh/cordis.patch.yml` 并打印安装命令 |
+| `dsh install` | 生成可选 DeepSeek Harness 适配器用的 `dsh/cordis.patch.yml` 并打印安装命令 |
 | `help` | 帮助 |
 
 常用选项：
@@ -327,24 +330,74 @@ MCP `render_ui` 用 `gestures` 数组传同构的扁平对象（`{type:"longpres
 - preview 在 attach 后和每次切页后打印同一行，并追加到 `.lvglui/build/preview-mem.log`（CLI 启动窗口时 stdout 被忽略，日志文件是给人和脚本看的落点）；
 - `LV_USE_STDLIB_MALLOC` 换成 clib 或自定义分配器时没有 monitor，`memory` 直接省略，不伪造数字。
 
-## 在 DSH 里用
+## 在 AI 客户端里用（MCP + Skill）
+
+`cli/lvglui-mcp.mjs`（npm `bin` 命令 `lvglui-mcp`；Windows 也可直接用仓库根目录的 `lvglui-mcp.cmd`）是一个标准 stdio MCP Server，不绑定任何特定 AI 客户端。它暴露 7 个工具：`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`。部分客户端会自动给工具名加服务器前缀（例如 `lvglui:render_ui` 或 `mcp__<server>__render_ui`），以客户端实际显示为准。
+
+启动方式与默认工程目录：
+
+```bash
+node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs
+node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs --project <path-to-your-esp-idf-project>
+# 或设置环境变量 LVGLUI_PROJECT=<path-to-your-esp-idf-project>
+```
+
+默认工程目录优先级：工具调用参数 `project` → 启动参数 `--project <dir>`（也支持 `--project=<dir>`）→ 环境变量 `LVGLUI_PROJECT` → MCP Server 进程的 cwd。跨目录使用时，推荐每次工具调用都显式传 `project`，或在客户端配置里固定 `--project` / `LVGLUI_PROJECT`；`node cli/lvglui-mcp.mjs --help` 可查看用法。
+
+### 接入示例
+
+**Claude Code**
+
+```bash
+claude mcp add lvglui -- node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs
+# 固定默认工程：在命令末尾追加 --project <path-to-your-esp-idf-project>
+```
+
+**Orca**
+
+```bash
+orca bot tools add "node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs" --name lvglui
+```
+
+**Codex / Cursor / Antigravity / 其他标准 MCP 客户端**
+
+把下面这段（与 [`mcp.example.json`](mcp.example.json) 相同）合并到客户端的 MCP 配置（`mcpServers`），并把占位符换成本机路径：
+
+```json
+{
+  "mcpServers": {
+    "lvglui": {
+      "command": "node",
+      "args": ["<path-to-LVGL_preview>/cli/lvglui-mcp.mjs"],
+      "env": {
+        "LVGLUI_PROJECT": "<path-to-your-esp-idf-project>"
+      }
+    }
+  }
+}
+```
+
+不写 `env.LVGLUI_PROJECT` 时，可以在 `args` 里追加 `"--project", "<path-to-your-esp-idf-project>"`（优先于环境变量），或者两者都不写、由每次工具调用传 `project` 参数。
+
+**搭配通用 Skill**
+
+把顶层 [`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md) 加入客户端的 Skill / 规则目录（或作为提示词/项目规则引用）。它要求模型先 `detect_project` / `doctor`，只改 `uiDir`（含同级 `ui_port` 组件），不改 `main`/BSP/`sdkconfig`/工程 CMakeLists，不 include 平台头，业务只走 `ui_port`；每次改完用 `render_ui` 看截图、控件树和内存占用量，必要时用 `taps` / `gestures` 验证交互，形成“编写 → 渲染 → 看图 → 修正”的视觉验收闭环。Skill 的约束是文字约定：没有强制写入围栏，也没有自动审计。
+
+然后在任意接入的客户端里直接说：
+
+> 在 D:/my_project 里把 home 页改成三个传感器卡片，数据走 ui_port，改完截图给我看。
+
+### 可选：DeepSeek Harness (DSH) 适配器
+
+仓库里的 `dsh/` 是可选薄适配层：它把顶层 `skills/lvglui/SKILL.md` 注册为 DSH skill，并通过 `dsh/cordis.patch.template.yml` 拉起同一个 `lvglui-mcp` Server。使用 DSH 时：
 
 ```bash
 node cli/lvglui.mjs dsh install
 # 输出里会给你：
-# plugin_manager install_bundle target="file:D:/LVGL_preview/dsh"
+# plugin_manager install_bundle target="file:<path-to-LVGL_preview>/dsh"
 ```
 
-然后重启 DSH。重启后：
-
-- 技能列表里出现 `lvglui`
-- 工具里出现 `mcp__lvglui__*`（`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`）
-
-直接说：
-
-> 在 D:/my_project 里把 home 页改成三个传感器卡片，数据走 ui_port，改完截图给我看。
-
-skill 的约束是文字约定：只改 `uiDir`（含同级的 `ui_port` 组件）、不改 `main`/BSP/`sdkconfig`/工程 CMakeLists、不 include 平台头、业务只走 `ui_port`。没有强制写入围栏，也没有自动审计。
+然后重启 DSH。重启后技能列表里出现 `lvglui`，工具列表出现带 DSH 自动前缀的 `lvglui` MCP 工具（`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`）。
 
 > 移动工具目录后必须重新跑 `dsh install`，再重新安装 bundle；`dsh/cordis.patch.yml` 是生成文件，已被 `.gitignore` 忽略。
 
@@ -385,11 +438,6 @@ skill 的约束是文字约定：只改 `uiDir`（含同级的 `ui_port` 组件�
 ## 贡献者
 
 - Shinku_721 — 项目所有者、需求与验收
-- **DeepSeek** — AI 编程协作：架构、实现、测试、文档与发布工程
-
-  <img src="assets/contributors/deepseek.png" alt="DeepSeek avatar" width="72" />
-
-完整名单见 [`CONTRIBUTORS.md`](CONTRIBUTORS.md)。
 
 ## 许可证
 

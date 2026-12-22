@@ -3,7 +3,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const skillDir = path.resolve(here, '..', 'skills', 'lvglui');
+// Single source of truth lives at the repository root; the DSH bundle is only
+// a thin optional adapter over the same generic skill.
+const skillDir = path.resolve(here, '..', '..', 'skills', 'lvglui');
 const skillPath = path.join(skillDir, 'SKILL.md');
 
 const DESCRIPTION =
@@ -49,7 +51,12 @@ export function apply(ctx) {
         ];
       },
       async get() {
-        const raw = fs.readFileSync(skillPath, 'utf8');
+        let raw;
+        try {
+          raw = fs.readFileSync(skillPath, 'utf8');
+        } catch (e) {
+          throw new Error(`lvglui skill not found at ${skillPath}: ${e.message}`);
+        }
         const content = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
         return definition(content);
       },

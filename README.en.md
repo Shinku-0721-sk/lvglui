@@ -11,6 +11,10 @@ It targets **existing ESP-IDF 6.x + LVGL 9.x projects**: the LVGL component, dis
 and touch BSP are already in place; `lvglui` only handles the UI layer — scaffolding, preview,
 screenshots and the widget tree.
 
+It is both a command-line tool and a generic standard MCP server (`cli/lvglui-mcp.mjs`, `bin`
+name `lvglui-mcp`) with a reusable AI skill ([`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md)),
+so it plugs into Claude Code, Orca, Codex, Cursor, Antigravity or any other stdio MCP client.
+
 <p align="center">
   <img src="docs/showcase/sensor-dashboard.png" width="320" alt="A 240×320 environmental dashboard rendered by lvglui">
 </p>
@@ -63,13 +67,14 @@ omitted; otherwise the command fails instead of silently assuming 240×320.
 ## Layout
 
 ```
-cli/                CLI entry + MCP stdio server
-core/               project discovery, config, IDF/LVGL, build, render, diagnostics, DSH install
+cli/                CLI entry + generic standard MCP stdio server (lvglui-mcp)
+core/               project discovery, config, IDF/LVGL, build, render, diagnostics, DSH adapter install
 host/               PC shell: window, timing, PNG, UI tree, ABI
+skills/lvglui/      generic AI skill (SKILL.md, single source of truth): LVGL UI development and visual acceptance loop
 ui-template/        UI component template injected by init
 examples/           copyable example UIs (demo-sensor etc.)
 assets/             bundled fonts and third-party assets
-dsh/                DeepSeek Harness bundle (skill + MCP client)
+dsh/                optional thin DeepSeek Harness adapter (reuses the top-level skill and the same MCP server)
 test/               node:test unit + integration tests
 ```
 
@@ -290,7 +295,7 @@ TTF, the apply code and the config entries.
 | `font off` | Remove the project font, theme hook and CMake entries |
 | `font status` | Show font mode, character counts and missing glyphs |
 | `doctor` | Check project, IDF/LVGL versions, toolchain, display config, platform headers and the UI write boundary (may run before `init`: warns and suggests the next step when no UI exists yet) |
-| `dsh install` | Generate `dsh/cordis.patch.yml` for the DSH bundle and print the install command |
+| `dsh install` | Generate `dsh/cordis.patch.yml` for the optional DeepSeek Harness adapter and print the install command |
 | `help` | Help |
 
 Common options:
@@ -455,30 +460,98 @@ as `memory` / `budget`, so an assistant can be held to a limit without guessing.
 - with `LV_USE_STDLIB_MALLOC` set to clib or a custom allocator there is no monitor, so `memory`
   is omitted instead of faking numbers.
 
-## Using it from DSH
+## Using with AI Clients (MCP + Skill)
+
+`cli/lvglui-mcp.mjs` (npm `bin` command `lvglui-mcp`; on Windows you can also call
+`lvglui-mcp.cmd` in the repository root) is a standard stdio MCP server with no tie to a
+particular AI client. It exposes seven tools: `detect_project`, `init_ui`, `render_ui`,
+`build_ui`, `doctor`, `font` and `preview_ui`. Some clients automatically prefix tool names
+with the server name (for example `lvglui:render_ui` or `mcp__<server>__render_ui`); use
+whatever the client shows.
+
+Starting the server and choosing the default project directory:
 
 ```bash
-node cli/lvglui.mjs dsh install
-# the output gives you:
-# plugin_manager install_bundle target="file:D:/LVGL_preview/dsh"
+node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs
+node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs --project <path-to-your-esp-idf-project>
+# or set the environment variable LVGLUI_PROJECT=<path-to-your-esp-idf-project>
 ```
 
-Then restart DSH. After the restart:
+Default project directory precedence: per-call `project` argument → startup `--project <dir>`
+(also accepts `--project=<dir>`) → `LVGLUI_PROJECT` environment variable → the MCP server
+process's cwd. When working across directories, pass `project` on each tool call or pin
+`--project` / `LVGLUI_PROJECT` in the client configuration; `node cli/lvglui-mcp.mjs --help`
+prints the usage.
 
-- `lvglui` appears in the skill list
-- `mcp__lvglui__*` tools appear (`detect_project`, `init_ui`, `render_ui`, `build_ui`, `doctor`,
-  `font`,
-  `preview_ui`)
+### Wiring it up
 
-Just ask:
+**Claude Code**
+
+```bash
+claude mcp add lvglui -- node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs
+# Pin the default project: append --project <path-to-your-esp-idf-project>
+```
+
+**Orca**
+
+```bash
+orca bot tools add "node <path-to-LVGL_preview>/cli/lvglui-mcp.mjs" --name lvglui
+```
+
+**Codex / Cursor / Antigravity / other standard MCP clients**
+
+Merge this snippet (the same as [`mcp.example.json`](mcp.example.json)) into the client's MCP
+configuration (`mcpServers`) and replace the placeholders with local paths:
+
+```json
+{
+  "mcpServers": {
+    "lvglui": {
+      "command": "node",
+      "args": ["<path-to-LVGL_preview>/cli/lvglui-mcp.mjs"],
+      "env": {
+        "LVGLUI_PROJECT": "<path-to-your-esp-idf-project>"
+      }
+    }
+  }
+}
+```
+
+If you leave out `env.LVGLUI_PROJECT`, append `"--project", "<path-to-your-esp-idf-project>"`
+to `args` (it takes precedence over the environment variable), or omit both and pass `project`
+on every tool call.
+
+**Pairing it with the generic Skill**
+
+Add the top-level [`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md) to the client's
+skills/rules directory (or reference it as a prompt / project rule). It asks the model to run
+`detect_project` / `doctor` first, touch only `uiDir` (including the sibling `ui_port`
+component), never `main`/BSP/`sdkconfig`/the project CMakeLists, never include platform headers
+and route business data only through `ui_port`; after each change it uses `render_ui` to check
+the screenshot, widget tree and memory usage, and `taps` / `gestures` when interaction needs
+verifying — a full "write → render → look → fix" visual acceptance loop. The skill's
+constraints are prose agreements: there is no enforced write fence and no automatic audit.
+
+Then just ask in any connected client:
 
 > Turn the home page in D:/my_project into three sensor cards, get the data through ui_port,
 > and show me a screenshot when you are done.
 
-The skill's constraints are prose agreements: only touch `uiDir` (including the sibling
-`ui_port` component), never `main`/BSP/`sdkconfig`/project CMakeLists, never include platform
-headers, and route business data only through `ui_port`. There is no enforced write fence and
-no automatic audit.
+### Optional: DeepSeek Harness (DSH) Adapter
+
+`dsh/` is an optional thin adapter: it registers the top-level `skills/lvglui/SKILL.md` as a
+DSH skill and starts the same `lvglui-mcp` server through `dsh/cordis.patch.template.yml`. For
+DSH:
+
+```bash
+node cli/lvglui.mjs dsh install
+# the output gives you:
+# plugin_manager install_bundle target="file:<path-to-LVGL_preview>/dsh"
+```
+
+Then restart DSH. After the restart `lvglui` appears in the skill list, and the lvglui MCP
+tools appear under the DSH-added prefix (`detect_project`, `init_ui`, `render_ui`, `build_ui`,
+`doctor`, `font`, `preview_ui`).
 
 > Moving the tool directory requires re-running `dsh install` and reinstalling the bundle;
 > `dsh/cordis.patch.yml` is generated and git-ignored.
@@ -558,12 +631,6 @@ tolerance when comparing across machines.
 ## Contributors
 
 - Shinku_721 — project owner, requirements and acceptance
-- **DeepSeek** — AI programming collaboration: architecture, implementation, tests, docs and
-  release engineering
-
-  <img src="assets/contributors/deepseek.png" alt="DeepSeek avatar" width="72" />
-
-See [`CONTRIBUTORS.md`](CONTRIBUTORS.md) for the full list.
 
 ## License
 

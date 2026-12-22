@@ -7,6 +7,7 @@ import { installDsh } from '../../core/dsh.mjs';
 import { apply } from '../../dsh/lib/index.js';
 
 const REAL_DSH = path.resolve(import.meta.dirname, '../../dsh');
+const TOP_SKILL = path.resolve(import.meta.dirname, '../../skills/lvglui/SKILL.md');
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-dsh-'));
@@ -79,13 +80,23 @@ test('the bundle registers one skill and reads the SKILL.md body', async () => {
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].name, 'lvglui');
   assert.equal(candidates[0].source, 'bundled');
+  assert.equal(
+    path.resolve(candidates[0].locator.path),
+    TOP_SKILL,
+    'the DSH adapter must reuse the top-level generic skill',
+  );
   assert.ok(candidates[0].locator.path.endsWith(path.join('skills', 'lvglui', 'SKILL.md')));
 
   const definition = await provider.get(candidates[0]);
   assert.equal(definition.name, 'lvglui');
+  assert.equal(path.resolve(definition.path), TOP_SKILL);
   assert.ok(definition.content.includes('ui_port'));
   assert.ok(!definition.content.startsWith('---'), 'frontmatter leaked into the skill body');
-  assert.ok(definition.content.includes('mcp__lvglui__render_ui'));
+  assert.ok(definition.content.includes('render_ui'), 'generic render_ui tool name is missing');
+  assert.ok(definition.content.includes('preview_ui'), 'generic preview_ui tool name is missing');
+  assert.ok(definition.content.includes('longpress'), 'gesture guidance is missing');
+  assert.ok(definition.content.includes('业务边界'), 'boundary section is missing');
+  assert.ok(!definition.content.includes('mcp__lvglui__'), 'client-specific tool prefix leaked into the skill');
   assert.equal(disposed, false);
 });
 
@@ -93,6 +104,9 @@ test('the bundle points at the generated patch file', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REAL_DSH, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-lvglui');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
+  assert.ok(pkg.files.includes('lib/'));
   assert.ok(pkg.files.includes('cordis.patch.template.yml'));
   assert.ok(pkg.files.includes('cordis.patch.yml'));
+  assert.ok(!pkg.files.includes('skills/'), 'skills moved to the repository root');
+  assert.equal(fs.existsSync(path.join(REAL_DSH, 'skills')), false, 'duplicate dsh/skills copy still exists');
 });

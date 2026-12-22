@@ -2,10 +2,9 @@
   "mcpServers": {
     "lvglui": {
       "command": "node",
-      "args": ["D:/LVGL_preview/cli/lvglui-mcp.mjs"],
-      "cwd": "D:/LVGL_preview",
+      "args": ["<path-to-LVGL_preview>/cli/lvglui-mcp.mjs"],
       "env": {
-        "LVGLUI_PROJECT": "D:/my_project"
+        "LVGLUI_PROJECT": "<path-to-your-esp-idf-project>"
       }
     }
   }

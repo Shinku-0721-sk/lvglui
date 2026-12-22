@@ -1,0 +1,242 @@
+// Generic MCP / Skill decoupling guards: the top-level skill is the single
+// source of truth, package/config files are client-agnostic, and the MCP
+// server accepts startup flags without leaking non-JSON-RPC text to stdout.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn, spawnSync } from 'node:child_process';
+
+import { parseServerArgs, resolveProjectDir } from '../../cli/lvglui-mcp.mjs';
+
+const ROOT = path.resolve(import.meta.dirname, '../..');
+const SERVER = path.join(ROOT, 'cli', 'lvglui-mcp.mjs');
+const SKILL = path.join(ROOT, 'skills', 'lvglui', 'SKILL.md');
+const TOOL_NAMES = ['detect_project', 'doctor', 'init_ui', 'render_ui', 'build_ui', 'font', 'preview_ui'];
+
+function samePath(actual, expected) {
+  const a = path.resolve(actual);
+  const b = path.resolve(expected);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test('top-level skills/lvglui/SKILL.md is the generic single source of truth', () => {
+  assert.ok(fs.existsSync(SKILL), `missing ${SKILL}`);
+  assert.equal(fs.existsSync(path.join(ROOT, 'dsh', 'skills')), false, 'duplicate dsh/skills copy still exists');
+
+  const raw = fs.readFileSync(SKILL, 'utf8');
+  const frontmatter = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  assert.ok(frontmatter, 'SKILL.md must start with a YAML frontmatter block');
+  assert.match(frontmatter[1], /^name:\s*lvglui\s*$/m);
+  assert.match(frontmatter[1], /^description:\s*\S+/m);
+
+  const body = raw.slice(frontmatter[0].length);
+  assert.ok(!body.includes('mcp__lvglui__'), 'client-specific mcp__lvglui__ prefix must not be hard-coded');
+  assert.ok(!body.includes('dsh install'), 'DSH-only install instructions must not be bound into the generic skill');
+
+  for (const tool of TOOL_NAMES) {
+    assert.ok(body.includes(tool), `generic tool name ${tool} is missing`);
+  }
+  for (const token of ['project', '--project', 'LVGLUI_PROJECT']) {
+    assert.ok(body.includes(token), `cross-directory guidance token ${token} is missing`);
+  }
+  for (const phrase of ['手势', 'longpress', 'ui_port', '业务边界']) {
+    assert.ok(body.includes(phrase), `core guidance section ${phrase} is missing`);
+  }
+});
+
+test('package.json exposes lvglui-mcp bin and ships the generic skill + wrapper', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.bin.lvglui, 'cli/lvglui.mjs');
+  assert.ok(pkg.bin['lvglui-mcp'], 'package.json bin is missing lvglui-mcp');
+  assert.equal(pkg.bin['lvglui-mcp'].replace(/^\.\//, ''), 'cli/lvglui-mcp.mjs');
+  assert.ok(fs.existsSync(path.join(ROOT, 'cli', 'lvglui-mcp.mjs')));
+  assert.match(pkg.description, /MCP/i);
+  assert.match(pkg.description, /skill/i);
+  assert.ok(!/DSH/.test(pkg.description), 'description should not be DSH-centric');
+
+  for (const entry of ['skills', 'lvglui-mcp.cmd', 'dsh/lib', 'dsh/package.json', 'dsh/cordis.patch.template.yml']) {
+    assert.ok(pkg.files.includes(entry), `package.json files is missing ${entry}`);
+  }
+  assert.ok(!pkg.files.includes('dsh/skills'), 'stale dsh/skills entry still in package.json files');
+
+  const cmd = fs.readFileSync(path.join(ROOT, 'lvglui-mcp.cmd'), 'utf8');
+  assert.match(cmd, /@echo off/);
+  assert.match(cmd, /node "%~dp0cli\\lvglui-mcp\.mjs" %\*/);
+
+  const dshPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'dsh', 'package.json'), 'utf8'));
+  assert.ok(!dshPkg.files.includes('skills/'), 'dsh/package.json still ships the removed skills/ copy');
+});
+
+test('mcp.example.json is valid and free of machine-specific paths', () => {
+  const file = path.join(ROOT, 'mcp.example.json');
+  const text = fs.readFileSync(file, 'utf8');
+  const config = JSON.parse(text);
+  const server = config.mcpServers?.lvglui;
+  assert.ok(server, 'mcpServers.lvglui is missing');
+  assert.equal(server.command, 'node');
+  assert.ok(Array.isArray(server.args) && server.args.length >= 1);
+  assert.match(server.args[0], /cli[\\/]lvglui-mcp\.mjs$/);
+  assert.ok(!text.includes('D:/LVGL_preview'), 'hard-coded checkout path leaked into mcp.example.json');
+  assert.ok(!text.includes('D:/my_project'), 'hard-coded project path leaked into mcp.example.json');
+  assert.ok(
+    text.includes('--project') || server.env?.LVGLUI_PROJECT,
+    'example should show --project or env.LVGLUI_PROJECT',
+  );
+});
+
+test('parseServerArgs accepts --project forms, help, and rejects unknown flags', () => {
+  assert.deepEqual(parseServerArgs([]), { ok: true, help: false, project: undefined });
+  assert.deepEqual(parseServerArgs(['--project', 'D:/proj']), { ok: true, help: false, project: 'D:/proj' });
+  assert.deepEqual(parseServerArgs(['--project=D:/proj2']), { ok: true, help: false, project: 'D:/proj2' });
+  assert.deepEqual(parseServerArgs(['--help']), { ok: true, help: true, project: undefined });
+  assert.deepEqual(parseServerArgs(['-h']), { ok: true, help: true, project: undefined });
+
+  for (const argv of [['--unknown'], ['--project'], ['--project='], ['--project', '--help']]) {
+    const parsed = parseServerArgs(argv);
+    assert.equal(parsed.ok, false, `expected rejection for ${argv.join(' ')}`);
+    assert.ok(parsed.error, 'rejection must carry a message');
+  }
+  assert.match(parseServerArgs(['--unknown']).error, /未知选项/);
+});
+
+test('resolveProjectDir precedence: call project > --project > LVGLUI_PROJECT > cwd', () => {
+  const cwd = path.resolve('/tmp/lvglui-cwd');
+  const arg = path.resolve('/tmp/lvglui-call');
+  const startup = path.resolve('/tmp/lvglui-startup');
+  const envDir = path.resolve('/tmp/lvglui-env');
+  const env = { LVGLUI_PROJECT: envDir };
+  const server = { project: startup };
+
+  assert.equal(resolveProjectDir({ project: arg }, server, env, cwd), arg);
+  assert.equal(resolveProjectDir({}, server, env, cwd), startup);
+  assert.equal(resolveProjectDir({}, {}, env, cwd), envDir);
+  assert.equal(resolveProjectDir({}, {}, {}, cwd), cwd);
+  assert.equal(resolveProjectDir({ project: 'relative' }, server, env, cwd), path.resolve(cwd, 'relative'));
+});
+
+test('MCP invalid startup flags exit 2 with a clean stdout', () => {
+  const bad = spawnSync(process.execPath, [SERVER, '--bogus'], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  assert.equal(bad.status, 2, `stderr: ${bad.stderr}`);
+  assert.equal(bad.stdout, '', 'stdout must not carry non-JSON-RPC text');
+  assert.match(bad.stderr, /--bogus/);
+
+  const missing = spawnSync(process.execPath, [SERVER, '--project'], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  assert.equal(missing.status, 2);
+  assert.equal(missing.stdout, '');
+
+  const help = spawnSync(process.execPath, [SERVER, '--help'], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--project/);
+});
+
+function startServer(args, { cwd, env }) {
+  const child = spawn(process.execPath, [SERVER, ...args], {
+    cwd,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const pending = new Map();
+  let nextId = 1;
+  let stderr = '';
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (msg && Object.prototype.hasOwnProperty.call(msg, 'id') && pending.has(msg.id)) {
+      const resolve = pending.get(msg.id);
+      pending.delete(msg.id);
+      resolve(msg);
+    }
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+  return {
+    get stderr() {
+      return stderr;
+    },
+    request(method, params) {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`timeout waiting for ${method}; stderr=${stderr}`));
+        }, 30_000);
+        pending.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    },
+    close() {
+      child.stdin.end();
+      return new Promise((resolve) => child.once('exit', resolve));
+    },
+  };
+}
+
+test('MCP server --project startup default beats env/cwd and call project beats --project', async () => {
+  const base = tempDir('lvglui-mcp-generic-');
+  const cwd = path.join(base, 'cwd');
+  const envDir = path.join(base, 'env');
+  const startupDir = path.join(base, 'startup');
+  const callDir = path.join(base, 'call');
+  for (const dir of [cwd, envDir, startupDir, callDir]) fs.mkdirSync(dir, { recursive: true });
+
+  const srv = startServer(['--project', startupDir], {
+    cwd,
+    env: { ...process.env, LVGLUI_PROJECT: envDir },
+  });
+  try {
+    const init = await srv.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+    });
+    assert.equal(init.result.protocolVersion, '2025-03-26');
+
+    const viaStartup = await srv.request('tools/call', { name: 'detect_project', arguments: {} });
+    assert.equal(viaStartup.error, undefined, JSON.stringify(viaStartup));
+    assert.equal(viaStartup.result.isError, false);
+    const startupBody = JSON.parse(viaStartup.result.content.find((part) => part.type === 'text').text);
+    assert.ok(samePath(startupBody.root, startupDir), `expected ${startupDir}, got ${startupBody.root}`);
+
+    const viaCall = await srv.request('tools/call', {
+      name: 'detect_project',
+      arguments: { project: callDir },
+    });
+    assert.equal(viaCall.error, undefined, JSON.stringify(viaCall));
+    assert.equal(viaCall.result.isError, false);
+    const callBody = JSON.parse(viaCall.result.content.find((part) => part.type === 'text').text);
+    assert.ok(samePath(callBody.root, callDir), `expected ${callDir}, got ${callBody.root}`);
+  } finally {
+    await srv.close();
+    assert.equal(srv.stderr, '', `server wrote to stderr:\n${srv.stderr}`);
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

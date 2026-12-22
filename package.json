@@ -2,7 +2,7 @@
   "name": "lvglui",
   "version": "1.0.0",
   "private": true,
-  "description": "Preview, render, and author LVGL 9.x UIs for ESP-IDF 6.x projects, with MCP and DSH integration.",
+  "description": "Headless native rendering and live preview for LVGL 9.x UIs on ESP-IDF 6.x projects, with a CLI, a standard stdio MCP server and a reusable AI skill.",
   "license": "AGPL-3.0-or-later",
   "contributors": [
     "Shinku_721",
@@ -18,7 +18,8 @@
   ],
   "type": "module",
   "bin": {
-    "lvglui": "cli/lvglui.mjs"
+    "lvglui": "cli/lvglui.mjs",
+    "lvglui-mcp": "./cli/lvglui-mcp.mjs"
   },
   "scripts": {
     "test": "node --test \"test/unit/*.test.mjs\"",
@@ -34,13 +35,13 @@
     "cli",
     "core",
     "dsh/lib",
-    "dsh/skills",
     "dsh/package.json",
     "dsh/cordis.patch.template.yml",
     "docs",
     "!docs/HANDOVER.md",
     "examples",
     "host",
+    "skills",
     "ui-template",
     "ui-port-template",
     "CMakeLists.txt",
@@ -51,7 +52,8 @@
     "LICENSE-EXCEPTION",
     "NOTICE",
     "mcp.example.json",
-    "lvglui.cmd"
+    "lvglui.cmd",
+    "lvglui-mcp.cmd"
   ],
   "dependencies": {
     "lv_font_conv": "^1.5.3"

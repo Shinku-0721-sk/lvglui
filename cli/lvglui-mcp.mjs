@@ -9,6 +9,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { buildHost, writeBuildScript } from '../core/build.mjs';
 import { loadContext } from '../core/context.mjs';
 import { doctor as runDoctor } from '../core/doctor.mjs';
@@ -25,9 +26,77 @@ const FALLBACK_PROTOCOL = PROTOCOL_VERSIONS[0];
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const SERVER_INFO = { name: 'lvglui', version: PKG.version };
 
+const USAGE = `lvglui-mcp —— 通用标准 MCP Server（stdio，换行分隔 JSON-RPC 2.0）
+
+用法:
+  node cli/lvglui-mcp.mjs [--project <dir>] [--help]
+
+选项:
+  --project <dir>   默认 ESP-IDF 工程目录（也支持 --project=<dir>）
+  -h, --help        显示本帮助并退出
+
+默认工程目录优先级:
+  工具调用参数 project → --project <dir> → 环境变量 LVGLUI_PROJECT → 当前工作目录
+
+stdout 只输出 JSON-RPC 消息；诊断与用法错误写到 stderr。`;
+
+/**
+ * Parse startup flags for the MCP server. Pure: does not start the server or
+ * touch the environment. Unknown flags are rejected rather than silently
+ * ignored, so a typo cannot print non-JSON-RPC text to stdout.
+ *
+ * @param {string[]} argv
+ * @returns {{ok: boolean, help?: boolean, project?: string, error?: string}}
+ */
+export function parseServerArgs(argv = []) {
+  let project;
+  let help = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (typeof arg !== 'string') continue;
+    if (arg === '--help' || arg === '-h') {
+      help = true;
+      continue;
+    }
+    if (arg === '--project') {
+      const next = argv[i + 1];
+      if (typeof next !== 'string' || next === '' || next.startsWith('-')) {
+        return { ok: false, error: '--project 需要一个目录路径' };
+      }
+      project = next;
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--project=')) {
+      const value = arg.slice('--project='.length);
+      if (value === '') return { ok: false, error: '--project 需要一个目录路径' };
+      project = value;
+      continue;
+    }
+    return { ok: false, error: `未知选项: ${arg}` };
+  }
+
+  return { ok: true, help, project };
+}
+
+/**
+ * Resolve the project directory: per-call `project` → startup `--project` →
+ * `LVGLUI_PROJECT` → cwd.
+ */
+export function resolveProjectDir(
+  toolArgs = {},
+  serverOptions = {},
+  env = process.env,
+  cwd = process.cwd(),
+) {
+  const raw = toolArgs?.project ?? serverOptions?.project ?? env?.LVGLUI_PROJECT ?? cwd;
+  return path.resolve(cwd, String(raw));
+}
+
 const PROJECT_ARG = {
   type: 'string',
-  description: 'ESP-IDF 工程目录（默认 LVGLUI_PROJECT 或当前工作目录）',
+  description: 'ESP-IDF 工程目录（默认：启动参数 --project，其次 LVGLUI_PROJECT，最后当前工作目录）',
 };
 
 const WIDTH_ARG = { type: 'number', description: '屏幕宽；缺省用 lvglui.json/sdkconfig' };
@@ -252,9 +321,8 @@ function errorResult(message, extra = {}) {
   return toolResult({ ok: false, message, ...extra }, true);
 }
 
-function projectArg(args) {
-  const raw = args?.project ?? process.env.LVGLUI_PROJECT ?? process.cwd();
-  return path.resolve(raw);
+function projectArg(args, serverOptions = {}) {
+  return resolveProjectDir(args, serverOptions, process.env, process.cwd());
 }
 
 function load(project, requireUi, args = {}) {
@@ -291,8 +359,8 @@ function resolveToolchain(ctx) {
   };
 }
 
-async function callTool(name, args = {}) {
-  const project = projectArg(args);
+async function callTool(name, args = {}, serverOptions = {}) {
+  const project = projectArg(args, serverOptions);
 
   if (name === 'detect_project') {
     const ctx = load(project, false, args);
@@ -486,7 +554,7 @@ function rpcError(id, code, message) {
   return { jsonrpc: '2.0', id, error: { code, message } };
 }
 
-async function handle(msg) {
+async function handle(msg, serverOptions = {}) {
   const { id, method, params } = msg ?? {};
   const isNotification = id === undefined;
 
@@ -526,7 +594,7 @@ async function handle(msg) {
       }
       const args = params.arguments ?? {};
       try {
-        const out = await callTool(params.name, args);
+        const out = await callTool(params.name, args, serverOptions);
         return reply(id, { content: out.content, isError: !!out.isError });
       } catch (e) {
         const detail = e && e.stack ? e.message : String(e);
@@ -538,39 +606,60 @@ async function handle(msg) {
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+export function startServer(serverOptions = {}) {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-rl.on('line', (line) => {
-  const s = line.trim();
-  if (!s) return;
+  rl.on('line', (line) => {
+    const s = line.trim();
+    if (!s) return;
 
-  let msg;
-  try {
-    msg = JSON.parse(s);
-  } catch {
-    process.stdout.write(`${JSON.stringify(rpcError(null, -32700, 'parse error'))}\n`);
-    return;
+    let msg;
+    try {
+      msg = JSON.parse(s);
+    } catch {
+      process.stdout.write(`${JSON.stringify(rpcError(null, -32700, 'parse error'))}\n`);
+      return;
+    }
+
+    if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
+      process.stdout.write(`${JSON.stringify(rpcError(msg?.id ?? null, -32600, 'invalid request'))}\n`);
+      return;
+    }
+
+    if (msg.jsonrpc !== '2.0') {
+      process.stdout.write(`${JSON.stringify(rpcError(msg.id ?? null, -32600, 'invalid request: jsonrpc must be 2.0'))}\n`);
+      return;
+    }
+
+    handle(msg, serverOptions)
+      .then((out) => {
+        if (out) process.stdout.write(`${JSON.stringify(out)}\n`);
+      })
+      .catch((e) => {
+        if (msg.id !== undefined) {
+          process.stdout.write(`${JSON.stringify(rpcError(msg.id, -32603, String(e?.message ?? e)))}\n`);
+        }
+      });
+  });
+
+  rl.on('close', () => process.exit(0));
+  return rl;
+}
+
+export function main(argv = process.argv.slice(2)) {
+  const parsed = parseServerArgs(argv);
+  if (!parsed.ok) {
+    process.stderr.write(`lvglui-mcp: ${parsed.error}\n用法见: node cli/lvglui-mcp.mjs --help\n`);
+    return 2;
   }
-
-  if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
-    process.stdout.write(`${JSON.stringify(rpcError(msg?.id ?? null, -32600, 'invalid request'))}\n`);
-    return;
+  if (parsed.help) {
+    process.stdout.write(`${USAGE}\n`);
+    return 0;
   }
+  startServer({ project: parsed.project });
+  return 0;
+}
 
-  if (msg.jsonrpc !== '2.0') {
-    process.stdout.write(`${JSON.stringify(rpcError(msg.id ?? null, -32600, 'invalid request: jsonrpc must be 2.0'))}\n`);
-    return;
-  }
-
-  handle(msg)
-    .then((out) => {
-      if (out) process.stdout.write(`${JSON.stringify(out)}\n`);
-    })
-    .catch((e) => {
-      if (msg.id !== undefined) {
-        process.stdout.write(`${JSON.stringify(rpcError(msg.id, -32603, String(e?.message ?? e)))}\n`);
-      }
-    });
-});
-
-rl.on('close', () => process.exit(0));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = main();
+}
