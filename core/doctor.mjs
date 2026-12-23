@@ -304,6 +304,46 @@ function checkToolchain(toolchain) {
     );
   }
 
+  const kind = typeof toolchain.kind === 'string' && toolchain.kind !== '' ? toolchain.kind : '';
+  const versionText = typeof toolchain.version === 'string' && toolchain.version.trim() !== ''
+    ? ` ${toolchain.version.trim()}`
+    : '';
+  const isNonMsvc = kind === 'gcc' || kind === 'clang' || kind === 'zig';
+
+  if (isNonMsvc) {
+    const names = ['cc', 'cmake', 'ninja'];
+    const explicitMissing = names.filter((key) => toolchain[key] === null);
+    if (explicitMissing.length > 0) {
+      return makeCheck(
+        'toolchain',
+        'fail',
+        `未找到：${explicitMissing.join(', ')}`,
+      );
+    }
+    const provided = names.filter((key) => typeof toolchain[key] === 'string' && toolchain[key] !== '');
+    if (provided.length < names.length) {
+      return makeCheck('toolchain', 'warn', '未完整检查工具链（只提供了部分路径或 ok 标记）');
+    }
+    const absent = provided.filter((key) => !fs.existsSync(toolchain[key]));
+    if (absent.length > 0) {
+      return makeCheck(
+        'toolchain',
+        'fail',
+        `工具链文件不存在：${absent.map((key) => toolchain[key]).join(', ')}`,
+      );
+    }
+    const labels = {
+      gcc: 'gcc (MinGW-w64)',
+      clang: 'clang',
+      zig: 'zig cc',
+    };
+    return makeCheck(
+      'toolchain',
+      'ok',
+      `工具链：${labels[kind]}${versionText}（cc=${toolchain.cc}, cmake=${toolchain.cmake}, ninja=${toolchain.ninja}）`,
+    );
+  }
+
   const names = ['vcvars', 'cmake', 'ninja'];
   const explicitMissing = names.filter((key) => toolchain[key] === null);
   if (explicitMissing.length > 0) {
@@ -328,7 +368,7 @@ function checkToolchain(toolchain) {
   return makeCheck(
     'toolchain',
     'ok',
-    `工具链：vcvars=${toolchain.vcvars}, cmake=${toolchain.cmake}, ninja=${toolchain.ninja}`,
+    `工具链：msvc${versionText}（vcvars=${toolchain.vcvars}, cmake=${toolchain.cmake}, ninja=${toolchain.ninja}）`,
   );
 }
 

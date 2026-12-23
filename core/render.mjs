@@ -402,8 +402,14 @@ function requiredContext(ctx) {
 function resolveToolchain(ctx) {
   const current = ctx.toolchain;
   if (isPlainObject(current)) {
-    const paths = ['vcvars', 'cmake', 'ninja'];
-    if (paths.every((key) => typeof current[key] === 'string' && current[key] !== '')) {
+    const hasBuildTools = typeof current.cmake === 'string' && current.cmake !== ''
+      && typeof current.ninja === 'string' && current.ninja !== '';
+    const kind = typeof current.kind === 'string' ? current.kind.toLowerCase() : '';
+    if (hasBuildTools && (kind === 'gcc' || kind === 'clang' || kind === 'zig')) {
+      if (typeof current.cc === 'string' && current.cc !== '') {
+        return { ok: true, toolchain: current };
+      }
+    } else if (hasBuildTools && typeof current.vcvars === 'string' && current.vcvars !== '') {
       return { ok: true, toolchain: current };
     }
   }
@@ -422,7 +428,16 @@ function resolveToolchain(ctx) {
   }
   return {
     ok: true,
-    toolchain: { vcvars: found.vcvars, cmake: found.cmake, ninja: found.ninja },
+    toolchain: {
+      kind: found.kind,
+      cc: found.cc,
+      ar: found.ar,
+      vcvars: found.vcvars,
+      cmake: found.cmake,
+      ninja: found.ninja,
+      version: found.version,
+      target: found.target,
+    },
   };
 }
 

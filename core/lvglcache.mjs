@@ -24,7 +24,7 @@ import { hashFileList, walkFiles } from './buildstamp.mjs';
 import { cacheDirectory, cacheDisabled } from './envcache.mjs';
 
 export const LVGL_CACHE_SCHEMA = 'lvgl-lib-cache-v2';
-export const LVGL_CACHE_RECIPE = 2;
+export const LVGL_CACHE_RECIPE = 3;
 export const LVGL_CACHE_SUBDIR = 'lvgl-lib';
 export const DEFAULT_MAX_ENTRIES = 4;
 export const DEFAULT_MAX_BYTES = 160 * 1024 * 1024;
@@ -303,6 +303,9 @@ function freetypeFingerprint(freetype, freetypeDir) {
  * @param {string} inputs.lvglDir
  * @param {string} inputs.lvConfPath
  * @param {string} inputs.toolDir
+ * @param {string} [inputs.toolchainKind='msvc']
+ * @param {string} [inputs.cc]
+ * @param {string} [inputs.ccVersion]
  * @param {string} [inputs.vcvars]
  * @param {string} [inputs.buildType='Release']
  * @param {string} [inputs.arch='x64']
@@ -333,15 +336,48 @@ export function computeLvglCacheKey(inputs, options = {}) {
   const env = isPlainObject(options.env) ? options.env : process.env;
   const compilerEnv = isPlainObject(options.compilerEnv) ? options.compilerEnv : env;
 
-  const clPath = resolveClPath({ ...options, env, compilerEnv });
-  if (!clPath) return null;
-  const clStat = statFileOrNull(clPath, statSync);
-  if (!clStat) return null;
+  const rawKind = text(inputs.toolchainKind).trim().toLowerCase();
+  const toolchainKind = rawKind !== ''
+    ? rawKind
+    : (text(inputs.cc).trim() !== '' ? 'gcc' : 'msvc');
 
-  const vcvarsPath = typeof inputs.vcvars === 'string' && inputs.vcvars.trim() !== ''
-    ? path.resolve(inputs.vcvars)
-    : '';
-  const vcvarsStat = vcvarsPath ? statFileOrNull(vcvarsPath, statSync) : null;
+  let compilerInfo;
+  if (toolchainKind === 'msvc') {
+    const clPath = resolveClPath({ ...options, env, compilerEnv });
+    if (!clPath) return null;
+    const clStat = statFileOrNull(clPath, statSync);
+    if (!clStat) return null;
+
+    const vcvarsPath = typeof inputs.vcvars === 'string' && inputs.vcvars.trim() !== ''
+      ? path.resolve(inputs.vcvars)
+      : '';
+    const vcvarsStat = vcvarsPath ? statFileOrNull(vcvarsPath, statSync) : null;
+
+    compilerInfo = {
+      toolchainKind: 'msvc',
+      clPath: normalizePath(clPath),
+      clSize: clStat.size,
+      clMtimeMs: clStat.mtimeMs,
+      vcvarsPath: vcvarsStat ? normalizeOptionalPath(vcvarsPath) : '',
+      vcvarsSize: vcvarsStat?.size ?? 0,
+      vcvarsMtimeMs: vcvarsStat?.mtimeMs ?? 0,
+    };
+  } else {
+    const ccPath = typeof inputs.cc === 'string' && inputs.cc.trim() !== ''
+      ? path.resolve(inputs.cc)
+      : '';
+    if (!ccPath) return null;
+    const ccStat = statFileOrNull(ccPath, statSync);
+    if (!ccStat) return null;
+
+    compilerInfo = {
+      toolchainKind,
+      ccPath: normalizePath(ccPath),
+      ccSize: ccStat.size,
+      ccMtimeMs: ccStat.mtimeMs,
+      ccVersion: text(inputs.ccVersion).trim(),
+    };
+  }
 
   let lvglInfo;
   let lvConfSha256;
@@ -367,12 +403,7 @@ export function computeLvglCacheKey(inputs, options = {}) {
     lvglSourcesCount: lvglInfo.count,
     lvConfSha256,
     compiler: {
-      clPath: normalizePath(clPath),
-      clSize: clStat.size,
-      clMtimeMs: clStat.mtimeMs,
-      vcvarsPath: vcvarsStat ? normalizeOptionalPath(vcvarsPath) : '',
-      vcvarsSize: vcvarsStat?.size ?? 0,
-      vcvarsMtimeMs: vcvarsStat?.mtimeMs ?? 0,
+      ...compilerInfo,
       arch,
       buildType,
       platform: process.platform,
@@ -386,11 +417,28 @@ export function computeLvglCacheKey(inputs, options = {}) {
   return { key, payload };
 }
 
-function entryPaths(cacheRoot, key) {
+function sanitizeLibName(value) {
+  return value === 'liblvgl.a' || value === 'lvgl.lib' ? value : null;
+}
+
+function resolveLibName(meta, sourceLibPath) {
+  const fromMeta = sanitizeLibName(meta?.libName);
+  if (fromMeta) return fromMeta;
+  const kind = text(meta?.toolchainKind).trim().toLowerCase();
+  if (kind === 'gcc' || kind === 'clang' || kind === 'zig') return 'liblvgl.a';
+  if (typeof sourceLibPath === 'string' && path.basename(sourceLibPath).toLowerCase() === 'liblvgl.a') {
+    return 'liblvgl.a';
+  }
+  return 'lvgl.lib';
+}
+
+function entryPaths(cacheRoot, key, libName = 'lvgl.lib') {
   const entryDir = path.join(cacheRoot, key);
+  const safeName = sanitizeLibName(libName) ?? 'lvgl.lib';
   return {
     entryDir,
-    libPath: path.join(entryDir, 'lvgl.lib'),
+    libName: safeName,
+    libPath: path.join(entryDir, safeName),
     manifestPath: path.join(entryDir, 'manifest.json'),
   };
 }
@@ -437,7 +485,7 @@ export function lookupLvglCache(key, options = {}) {
   if (typeof key !== 'string' || !KEY_RE.test(key)) return null;
 
   const cacheRoot = lvglCacheDirectory(env, options);
-  const { entryDir, libPath, manifestPath } = entryPaths(cacheRoot, key);
+  const { entryDir, manifestPath } = entryPaths(cacheRoot, key);
   if (!fs.existsSync(entryDir)) return null;
 
   let manifest;
@@ -451,6 +499,7 @@ export function lookupLvglCache(key, options = {}) {
     removeEntrySafe(entryDir);
     return null;
   }
+  const { libPath } = entryPaths(cacheRoot, key, manifest.libName);
 
   let st;
   try {
@@ -533,11 +582,12 @@ export function pruneLvglCache(cacheRoot, options = {}) {
   const valid = [];
   for (const dirent of dirents) {
     if (!dirent.isDirectory() || !KEY_RE.test(dirent.name)) continue;
-    const { entryDir, libPath, manifestPath } = entryPaths(cacheRoot, dirent.name);
+    const { entryDir, manifestPath } = entryPaths(cacheRoot, dirent.name);
     let manifest;
     let st;
     try {
       manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const { libPath } = entryPaths(cacheRoot, dirent.name, manifest.libName);
       st = fs.statSync(libPath);
     } catch {
       if (dirent.name !== keepKey) {
@@ -618,8 +668,9 @@ export function storeLvglCache(key, sourceLibPath, meta = {}, options = {}) {
     return { ok: false, reason: 'busy' };
   }
 
-  const { entryDir, libPath, manifestPath } = entryPaths(cacheRoot, key);
-  const libTmp = path.join(entryDir, `lvgl.lib.tmp.${process.pid}`);
+  const libName = resolveLibName(meta, sourceLibPath);
+  const { entryDir, libPath, manifestPath } = entryPaths(cacheRoot, key, libName);
+  const libTmp = path.join(entryDir, `${libName}.tmp.${process.pid}`);
   const manifestTmp = path.join(entryDir, `manifest.json.tmp.${process.pid}`);
 
   try {
@@ -627,7 +678,7 @@ export function storeLvglCache(key, sourceLibPath, meta = {}, options = {}) {
     fs.copyFileSync(sourceLibPath, libTmp);
     const { sha256, size } = sha256File(libTmp);
     if (size <= 0) {
-      throw new Error('copied lvgl.lib is empty');
+      throw new Error(`copied ${libName} is empty`);
     }
 
     fs.renameSync(libTmp, libPath);
@@ -636,6 +687,8 @@ export function storeLvglCache(key, sourceLibPath, meta = {}, options = {}) {
     const manifest = {
       schema: LVGL_CACHE_SCHEMA,
       key,
+      libName,
+      toolchainKind: text(meta?.toolchainKind).trim().toLowerCase() || (libName === 'liblvgl.a' ? 'gcc' : 'msvc'),
       sha256,
       size,
       createdAt: now,

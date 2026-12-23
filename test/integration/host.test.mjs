@@ -75,7 +75,16 @@ test('host build renders the fixture and dumps a widget tree', {
 
   const buildCtx = {
     ...ctx,
-    toolchain: { vcvars: tc.vcvars, cmake: tc.cmake, ninja: tc.ninja },
+    toolchain: {
+      kind: tc.kind,
+      cc: tc.cc,
+      ar: tc.ar,
+      vcvars: tc.vcvars,
+      cmake: tc.cmake,
+      ninja: tc.ninja,
+      version: tc.version,
+      target: tc.target,
+    },
   };
   const build = buildHost(buildCtx);
   if (!build.ok) {

@@ -158,7 +158,8 @@ test('shared precompiled lvgl.lib cache speeds up Project B and invalidates on s
     assert.equal(manifestA.key, keyA);
     assert.match(manifestA.lvglVersion, /^\d+\.\d+\.\d+$/);
     assert.match(manifestA.sha256, /^[0-9a-f]{64}$/);
-    const libAPath = path.join(lvglCacheRoot, keyA, 'lvgl.lib');
+    const expectedLibName = manifestA.libName ?? (tc.kind === 'msvc' ? 'lvgl.lib' : 'liblvgl.a');
+    const libAPath = path.join(lvglCacheRoot, keyA, expectedLibName);
     assert.equal(fs.statSync(libAPath).size, manifestA.size);
 
     // 2. Project B cold build (cache hit -> uses LVGLUI_PREBUILT_LVGL).

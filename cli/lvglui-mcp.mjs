@@ -438,7 +438,16 @@ function resolveToolchain(ctx) {
   if (!found.ok) return { ok: false, problems: found.problems };
   return {
     ok: true,
-    toolchain: { vcvars: found.vcvars, cmake: found.cmake, ninja: found.ninja },
+    toolchain: {
+      kind: found.kind,
+      cc: found.cc,
+      ar: found.ar,
+      vcvars: found.vcvars,
+      cmake: found.cmake,
+      ninja: found.ninja,
+      version: found.version,
+      target: found.target,
+    },
     source: found.source,
   };
 }

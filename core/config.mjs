@@ -17,7 +17,7 @@ const DEFAULTS = {
   uiDir: '',
   entry: '',
   display: null,
-  build: { dir: '.lvglui/build', cmake: '', ninja: '', vcvars: '' },
+  build: { dir: '.lvglui/build', toolchain: 'auto', cc: '', cmake: '', ninja: '', vcvars: '' },
   font: { mode: 'off', dynamic: 'labels', file: '', size: 16, name: '', cjk: false, fsPath: '', freetypeDir: '' },
 };
 
@@ -141,7 +141,12 @@ export function normalizeConfig(data, root) {
     config.build = { ...DEFAULTS.build };
   } else {
     const build = { ...DEFAULTS.build, ...(data.build || {}) };
-    for (const key of ['cmake', 'ninja', 'vcvars']) {
+    build.toolchain = stringField(build.toolchain, 'auto', 'build.toolchain', problems);
+    if (!['auto', 'gcc', 'clang', 'zig', 'msvc'].includes(build.toolchain)) {
+      problems.push(`build.toolchain must be auto, gcc, clang, zig or msvc, got ${JSON.stringify(build.toolchain)}`);
+      build.toolchain = 'auto';
+    }
+    for (const key of ['cc', 'cmake', 'ninja', 'vcvars']) {
       build[key] = stringField(build[key], '', `build.${key}`, problems);
     }
     build.dir = stringField(build.dir, DEFAULTS.build.dir, 'build.dir', problems);

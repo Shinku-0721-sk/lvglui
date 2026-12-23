@@ -15,8 +15,6 @@ import { LAUNCHER_SOURCES } from './hostsources.mjs';
 
 export { LAUNCHER_SOURCES };
 
-const TOOLCHAIN_FIELDS = ['vcvars', 'cmake', 'ninja'];
-
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -55,8 +53,30 @@ function projectProblem(ctx) {
 
 function validToolchain(value) {
   if (!isPlainObject(value)) return null;
-  if (!TOOLCHAIN_FIELDS.every((field) => text(value[field]) !== '')) return null;
-  return { vcvars: value.vcvars, cmake: value.cmake, ninja: value.ninja };
+  if (text(value.cmake) === '' || text(value.ninja) === '') return null;
+  const kind = text(value.kind).toLowerCase();
+  if (kind === 'gcc' || kind === 'clang' || kind === 'zig') {
+    if (text(value.cc) === '') return null;
+    return {
+      kind,
+      cc: value.cc,
+      ar: text(value.ar) || null,
+      vcvars: '',
+      cmake: value.cmake,
+      ninja: value.ninja,
+      version: text(value.version) || null,
+    };
+  }
+  if (text(value.vcvars) === '') return null;
+  return {
+    kind: kind || 'msvc',
+    cc: null,
+    ar: null,
+    vcvars: value.vcvars,
+    cmake: value.cmake,
+    ninja: value.ninja,
+    version: text(value.version) || null,
+  };
 }
 
 function resolveToolchain(ctx) {
@@ -79,7 +99,7 @@ function resolveToolchain(ctx) {
   }
   return {
     ok: true,
-    toolchain: { vcvars: found.vcvars, cmake: found.cmake, ninja: found.ninja },
+    toolchain: validToolchain(found),
   };
 }
 
@@ -148,8 +168,9 @@ export function previewArgs(ctx, options = {}) {
 
   // Optional fast-rebuild path: with cmake and vcvars the window captures the
   // MSVC environment once and then skips vcvars on every later save.
+  // Non-MSVC backends (gcc/clang/zig) have no vcvars and invoke build.cmd directly.
   const toolchain = validToolchain(opts.toolchain);
-  if (toolchain) {
+  if (toolchain && toolchain.vcvars) {
     args.push('--cmake', toolchain.cmake, '--vcvars', toolchain.vcvars);
   }
 

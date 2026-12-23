@@ -228,8 +228,9 @@ test('named gestures: compiles and fails cleanly at runtime when LV_USE_OBJ_NAME
     const ninjaText = fs.readFileSync(path.join(buildDir, 'build.ninja'), 'utf8');
     const linkMatch = ninjaText.match(/build shot\.exe:[\s\S]*?LINK_LIBRARIES = ([^\r\n]+)/);
     const linkLine = linkMatch ? linkMatch[1] : '';
-    const lvglLib = linkLine.match(/"([^"]*lvgl\.lib)"/)?.[1] ?? linkLine.match(/(\S*lvgl\.lib)/)?.[1];
-    assert.ok(lvglLib, `could not locate lvgl.lib in build.ninja: ${linkLine}`);
+    const lvglLib = linkLine.match(/"([^"]*(?:lvgl\.lib|liblvgl\.a))"/)?.[1]
+      ?? linkLine.match(/(\S*(?:lvgl\.lib|liblvgl\.a))/)?.[1];
+    assert.ok(lvglLib, `could not locate lvgl static library in build.ninja: ${linkLine}`);
     const objFiles = [
       uiEntryObj,
       path.join(buildDir, 'CMakeFiles', 'ui_obj.dir', 'host', 'path_utf8.c.obj'),
@@ -247,28 +248,63 @@ test('named gestures: compiles and fails cleanly at runtime when LV_USE_OBJ_NAME
     };
     walkObjs(uiObjDir);
     // Copy ui_entry.c and its non-conf headers into a directory without host/lv_conf.h,
-    // because MSVC searches the including source file's directory before /I for quoted
-    // #include "lv_conf.h" (when LVGL's headers use quoted include from lv_conf_internal.h).
+    // because compilers search the including source file's directory before include flags
+    // for quoted #include "lv_conf.h".
     const srcCopyDir = path.join(tmpDir, 'host-copy');
     fs.mkdirSync(srcCopyDir, { recursive: true });
     for (const file of ['ui_entry.c', 'ui_host.h', 'path_utf8.h']) {
       fs.copyFileSync(path.join(repoRoot, 'host', file), path.join(srcCopyDir, file));
     }
-    const defs = '/DLVGLUI_HOST=1 /DLVGLUI_WIDTH=240 /DLVGLUI_HEIGHT=320 /DLVGLUI_ENTRY=ui_start /DLV_CONF_INCLUDE_SIMPLE /D_CRT_SECURE_NO_WARNINGS';
-    const cmdLines = [
-      '@echo off',
-      `call "${tc.vcvars}" >nul`,
-      'if errorlevel 1 exit /b %errorlevel%',
-      `cl.exe /nologo /utf-8 /O2 /MD /c ${defs} ${incOverride} /I"${srcCopyDir}" ${incUiInc} ${incUi} ${incPort} ${incLvgl} "${path.join(srcCopyDir, 'ui_entry.c')}" /Fo"${uiEntryObj}"`,
-      'if errorlevel 1 exit /b %errorlevel%',
-      `link.exe /nologo /OUT:"${shotExe}" ${objFiles.map((f) => `"${f}"`).join(' ')} "${lvglLib}"`,
-    ];
-    fs.writeFileSync(buildCmd, `${cmdLines.join('\r\n')}\r\n`);
-    const rebuild = spawnSync(
-      'cmd.exe',
-      ['/d', '/c', buildCmd],
-      { encoding: 'utf8', windowsHide: true, timeout: 10 * 60 * 1000 },
-    );
+    let rebuild;
+    if (tc.kind === 'msvc') {
+      const defs = '/DLVGLUI_HOST=1 /DLVGLUI_WIDTH=240 /DLVGLUI_HEIGHT=320 /DLVGLUI_ENTRY=ui_start /DLV_CONF_INCLUDE_SIMPLE /D_CRT_SECURE_NO_WARNINGS';
+      const cmdLines = [
+        '@echo off',
+        `call "${tc.vcvars}" >nul`,
+        'if errorlevel 1 exit /b %errorlevel%',
+        `cl.exe /nologo /utf-8 /O2 /MD /c ${defs} ${incOverride} /I"${srcCopyDir}" ${incUiInc} ${incUi} ${incPort} ${incLvgl} "${path.join(srcCopyDir, 'ui_entry.c')}" /Fo"${uiEntryObj}"`,
+        'if errorlevel 1 exit /b %errorlevel%',
+        `link.exe /nologo /OUT:"${shotExe}" ${objFiles.map((f) => `"${f}"`).join(' ')} "${lvglLib}"`,
+      ];
+      fs.writeFileSync(buildCmd, `${cmdLines.join('\r\n')}\r\n`);
+      rebuild = spawnSync(
+        'cmd.exe',
+        ['/d', '/c', buildCmd],
+        { encoding: 'utf8', windowsHide: true, timeout: 10 * 60 * 1000 },
+      );
+    } else {
+      const ccEnv = { ...process.env, PATH: `${path.dirname(tc.cc)};${process.env.PATH ?? ''}` };
+      const ccFlags = [
+        '-O2', '-std=gnu11',
+        ...(tc.kind === 'gcc' ? ['-finput-charset=UTF-8'] : []),
+        '-DLVGLUI_HOST=1', '-DLVGLUI_WIDTH=240', '-DLVGLUI_HEIGHT=320',
+        '-DLVGLUI_ENTRY=ui_start', '-DLV_CONF_INCLUDE_SIMPLE',
+        '-I', overrideDir,
+        '-I', srcCopyDir,
+        '-I', path.join(tmpDir, 'components', 'app_ui', 'include'),
+        '-I', path.join(tmpDir, 'components', 'app_ui'),
+        '-I', path.join(tmpDir, 'components', 'ui_port', 'include'),
+        '-I', path.join(fx.lvglDir, 'include'),
+        '-I', path.join(fx.lvglDir, 'include', 'lvgl'),
+        '-I', path.join(fx.lvglDir, 'src'),
+        '-c', path.join(srcCopyDir, 'ui_entry.c'),
+        '-o', uiEntryObj,
+      ];
+      const ccBin = tc.kind === 'zig' ? tc.cc : tc.cc;
+      const ccArgs = tc.kind === 'zig' ? ['cc', ...ccFlags] : ccFlags;
+      rebuild = spawnSync(ccBin, ccArgs, { env: ccEnv, encoding: 'utf8', windowsHide: true, timeout: 10 * 60 * 1000 });
+      if (rebuild.status === 0) {
+        const linkFlags = [
+          '-municode',
+          ...(tc.kind === 'gcc' ? ['-static-libgcc', '-static'] : []),
+          '-o', shotExe,
+          ...objFiles,
+          lvglLib,
+        ];
+        const linkArgs = tc.kind === 'zig' ? ['cc', ...linkFlags] : linkFlags;
+        rebuild = spawnSync(ccBin, linkArgs, { env: ccEnv, encoding: 'utf8', windowsHide: true, timeout: 10 * 60 * 1000 });
+      }
+    }
     assert.equal(
       rebuild.status,
       0,

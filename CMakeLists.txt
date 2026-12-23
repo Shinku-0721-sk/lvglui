@@ -33,6 +33,11 @@ project(lvglui C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+if(NOT MSVC)
+  set(CMAKE_C_EXTENSIONS ON)
+endif()
+
+set(LVGLUI_TOOLCHAIN_KIND "msvc" CACHE STRING "工具链类型 (gcc|clang|zig|msvc)")
 
 set(LVGLUI_TOOL_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "工具根目录")
 set(LVGLUI_PROJECT_DIR "" CACHE PATH "被测工程根目录")
@@ -137,6 +142,12 @@ else()
   endif()
   if(MSVC)
     target_compile_options(lvgl PRIVATE /utf-8 /W1 $<$<CONFIG:Release>:/O2>)
+  else()
+    target_compile_options(lvgl PRIVATE
+      $<$<CONFIG:Release>:-O2>
+      -w
+      $<$<C_COMPILER_ID:GNU>:-finput-charset=UTF-8>
+    )
   endif()
 endif()
 
@@ -183,6 +194,11 @@ if(LVGLUI_HAS_PAGES)
 endif()
 if(MSVC)
   target_compile_options(ui_obj PRIVATE /utf-8)
+else()
+  target_compile_options(ui_obj PRIVATE
+    $<$<CONFIG:Release>:-O2>
+    $<$<C_COMPILER_ID:GNU>:-finput-charset=UTF-8>
+  )
 endif()
 target_link_libraries(ui_obj PUBLIC lvgl)
 
@@ -192,12 +208,26 @@ target_link_libraries(ui PRIVATE lvgl)
 set_target_properties(ui PROPERTIES PREFIX "" OUTPUT_NAME "ui")
 if(MSVC)
   target_compile_options(ui PRIVATE /utf-8)
+elseif(WIN32)
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    target_link_options(ui PRIVATE -static-libgcc)
+  endif()
 endif()
 
 # ---- 窗口壳 ---------------------------------------------------------------
 add_executable(preview "${LVGLUI_TOOL_DIR}/host/preview_main.c")
 if(MSVC)
   target_compile_options(preview PRIVATE /utf-8)
+elseif(WIN32)
+  target_compile_options(preview PRIVATE
+    $<$<CONFIG:Release>:-O2>
+    $<$<C_COMPILER_ID:GNU>:-finput-charset=UTF-8>
+  )
+  target_link_libraries(preview PRIVATE gdi32 user32 shell32 ole32)
+  target_link_options(preview PRIVATE -municode)
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    target_link_options(preview PRIVATE -static-libgcc -static)
+  endif()
 endif()
 
 # ---- 无头渲染 -------------------------------------------------------------
@@ -212,4 +242,13 @@ target_compile_definitions(shot PRIVATE
 target_link_libraries(shot PRIVATE lvgl)
 if(MSVC)
   target_compile_options(shot PRIVATE /utf-8)
+elseif(WIN32)
+  target_compile_options(shot PRIVATE
+    $<$<CONFIG:Release>:-O2>
+    $<$<C_COMPILER_ID:GNU>:-finput-charset=UTF-8>
+  )
+  target_link_options(shot PRIVATE -municode)
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    target_link_options(shot PRIVATE -static-libgcc -static)
+  endif()
 endif()

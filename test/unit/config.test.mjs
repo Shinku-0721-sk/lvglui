@@ -18,6 +18,23 @@ test('defaults leave uiDir/entry/display empty and fill build', () => {
   assert.equal(r.config.entry, '');
   assert.equal(r.config.display, null);
   assert.equal(r.config.build.dir, '.lvglui/build');
+  assert.equal(r.config.build.toolchain, 'auto');
+  assert.equal(r.config.build.cc, '');
+});
+
+test('validates build.toolchain and build.cc', () => {
+  for (const tc of ['auto', 'gcc', 'clang', 'zig', 'msvc']) {
+    const r = normalizeConfig({ build: { toolchain: tc, cc: 'C:/w64devkit/bin/gcc.exe' } }, 'D:/proj');
+    assert.equal(r.ok, true, tc);
+    assert.equal(r.config.build.toolchain, tc);
+    assert.equal(r.config.build.cc, 'C:/w64devkit/bin/gcc.exe');
+  }
+  const bad = normalizeConfig({ build: { toolchain: 'bogus', cc: 123 } }, 'D:/proj');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.config.build.toolchain, 'auto');
+  assert.equal(bad.config.build.cc, '');
+  assert.match(bad.problems.join(' '), /build\.toolchain/);
+  assert.match(bad.problems.join(' '), /build\.cc/);
 });
 
 test('rejects uiDir escaping project', () => {

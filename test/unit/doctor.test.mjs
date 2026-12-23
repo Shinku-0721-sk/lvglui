@@ -291,3 +291,44 @@ test('doctor accepts ESP-IDF 5.0, 5.3 and 5.5 and rejects < 5.0 and 7.x', (t) =>
   assert.equal(futureCheck.status, 'fail');
   assert.match(futureCheck.message, /5\.x \/ 6\.x/);
 });
+
+test('doctor reports gcc, clang, zig and msvc toolchains clearly', (t) => {
+  const project = ctx(t, CLEAN_UI);
+  const binDir = path.join(project.root, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const touch = (name) => {
+    const full = path.join(binDir, name);
+    fs.writeFileSync(full, '');
+    return full;
+  };
+  const cmake = touch('cmake.exe');
+  const ninja = touch('ninja.exe');
+  const gcc = touch('gcc.exe');
+  const clang = touch('clang.exe');
+  const zig = touch('zig.exe');
+  const vcvars = touch('vcvars64.bat');
+
+  const checkGcc = doctor(project, {
+    toolchain: { ok: true, kind: 'gcc', cc: gcc, vcvars: '', cmake, ninja, version: '16.2.0' },
+  }).checks.find((c) => c.id === 'toolchain');
+  assert.equal(checkGcc.status, 'ok');
+  assert.match(checkGcc.message, /gcc \(MinGW-w64\) 16\.2\.0/);
+
+  const checkClang = doctor(project, {
+    toolchain: { ok: true, kind: 'clang', cc: clang, vcvars: '', cmake, ninja, version: '19.1.0' },
+  }).checks.find((c) => c.id === 'toolchain');
+  assert.equal(checkClang.status, 'ok');
+  assert.match(checkClang.message, /clang 19\.1\.0/);
+
+  const checkZig = doctor(project, {
+    toolchain: { ok: true, kind: 'zig', cc: zig, vcvars: '', cmake, ninja, version: '0.14.0' },
+  }).checks.find((c) => c.id === 'toolchain');
+  assert.equal(checkZig.status, 'ok');
+  assert.match(checkZig.message, /zig cc 0\.14\.0/);
+
+  const checkMsvc = doctor(project, {
+    toolchain: { ok: true, kind: 'msvc', vcvars, cmake, ninja },
+  }).checks.find((c) => c.id === 'toolchain');
+  assert.equal(checkMsvc.status, 'ok');
+  assert.match(checkMsvc.message, /msvc/);
+});

@@ -137,7 +137,13 @@ export function uiSourcesListHash(ctx) {
 }
 
 export function toolchainKey(values) {
+  const kind = typeof values?.toolchainKind === 'string' && values.toolchainKind !== ''
+    ? values.toolchainKind
+    : (typeof values?.kind === 'string' && values.kind !== '' ? values.kind : '');
   return sha256Text(JSON.stringify({
+    kind,
+    cc: normalizeOptionalPath(values?.cc),
+    ar: normalizeOptionalPath(values?.ar),
     vcvars: normalizeOptionalPath(values?.vcvars),
     cmake: normalizeOptionalPath(values?.cmake),
     ninja: normalizeOptionalPath(values?.ninja),
@@ -327,8 +333,11 @@ export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
     guardFiles.push({ file: resolvedPrebuilt, mtimeMs: st.mtimeMs });
   }
 
-  // 9. Resolved toolchain paths + CMAKE_BUILD_TYPE.
+  // 9. Resolved toolchain paths + kind + CMAKE_BUILD_TYPE.
   const toolchain = {
+    kind: typeof buildCtx?.toolchain?.kind === 'string' ? buildCtx.toolchain.kind : '',
+    cc: normalizeOptionalPath(buildCtx?.toolchain?.cc),
+    ar: normalizeOptionalPath(buildCtx?.toolchain?.ar),
     vcvars: normalizeOptionalPath(buildCtx?.toolchain?.vcvars),
     cmake: normalizeOptionalPath(buildCtx?.toolchain?.cmake),
     ninja: normalizeOptionalPath(buildCtx?.toolchain?.ninja),

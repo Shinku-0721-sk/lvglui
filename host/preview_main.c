@@ -1429,8 +1429,11 @@ int wmain(int argc, wchar_t **argv)
     }
 
     /* Capture the VS environment in the background so the first save after
-     * startup already rebuilds without vcvars. */
-    start_env_capture();
+     * startup already rebuilds without vcvars. Non-MSVC toolchains (MinGW GCC,
+     * Clang, zig cc) pass no --vcvars and invoke cmake --build directly. */
+    if(g_vcvars[0]) {
+        start_env_capture();
+    }
 
     LARGE_INTEGER freq, prev;
     QueryPerformanceFrequency(&freq);

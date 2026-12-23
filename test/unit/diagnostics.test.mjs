@@ -58,3 +58,24 @@ test('does not turn ordinary build prose into a link error', () => {
   const r = parseDiagnostics('ninja: error: loading build.ninja: no such file\n');
   assert.equal(r.errors.length, 0);
 });
+
+test('parses GCC/Clang compile errors, fatal errors, and ld undefined references', () => {
+  const text = [
+    'D:/proj/src/ui.c:12:5: error: undeclared identifier',
+    'D:/proj/src/ui.c:2:10: fatal error: driver/gpio.h: No such file or directory',
+    'D:/proj/src/ui.c:30: warning: unused variable',
+    "D:/ld.exe: ui.c.obj:(.text+0x12): undefined reference to `ui_port_get_temp'",
+  ].join('\n');
+  const r = parseDiagnostics(text, { root: 'D:/proj', toolDir: 'D:/LVGL_preview' });
+  assert.equal(r.summary.errors, 3);
+  assert.equal(r.summary.warnings, 1);
+  assert.equal(r.errors[0].file, 'src/ui.c');
+  assert.equal(r.errors[0].line, 12);
+  assert.equal(r.errors[0].col, 5);
+  assert.equal(r.errors[1].line, 2);
+  assert.match(r.errors[1].message, /driver\/gpio\.h/);
+  assert.equal(r.errors[2].file, 'ui.c.obj');
+  assert.match(r.errors[2].message, /ui_port_get_temp/);
+  assert.ok(r.hints.some((h) => h.includes('平台头文件')));
+  assert.ok(r.hints.some((h) => h.includes('ui_port')));
+});

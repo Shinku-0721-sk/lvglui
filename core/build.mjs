@@ -56,6 +56,9 @@ const CMakeEntries = [
   ['LVGLUI_HAS_PAGES', 'hasPages', 'BOOL'],
   ['LVGLUI_PORT_INCLUDE', 'portInclude', 'PATH'],
   ['LVGLUI_PREBUILT_LVGL', 'prebuiltLvgl', 'FILEPATH'],
+  // Compiler backend kind (gcc|clang|zig|msvc). Recorded in the CMake cache
+  // so switching backends always clears the old CMakeCache.txt and reconfigures.
+  ['LVGLUI_TOOLCHAIN_KIND', 'toolchainKind', 'STRING'],
   // Release keeps /debug and /INCREMENTAL out of the link, avoiding the PDB /
   // ILK cost on the first run of every freshly linked shot.exe. Recorded in
   // the CMake cache so a pre-1.1.1 Debug cache is treated as stale and rebuilt
@@ -116,7 +119,24 @@ function readCtx(ctx, options = {}) {
   const height = requiredDimension(ctx, 'height', ctx.display.height);
 
   if (!isPlainObject(ctx.toolchain)) throw new Error('writeBuildScript: ctx.toolchain is required');
-  const vcvars = requiredText(ctx, 'toolchain.vcvars', ctx.toolchain.vcvars);
+  const rawKind = typeof ctx.toolchain.kind === 'string' ? ctx.toolchain.kind.trim().toLowerCase() : '';
+  const rawVcvars = typeof ctx.toolchain.vcvars === 'string' ? ctx.toolchain.vcvars.trim() : '';
+  const rawCc = typeof ctx.toolchain.cc === 'string' ? ctx.toolchain.cc.trim() : '';
+  const rawAr = typeof ctx.toolchain.ar === 'string' ? ctx.toolchain.ar.trim() : '';
+  const ccVersion = typeof ctx.toolchain.version === 'string' ? ctx.toolchain.version.trim() : '';
+  const toolchainKind = rawKind !== ''
+    ? rawKind
+    : ((rawVcvars !== '' || rawCc === '') ? 'msvc' : 'gcc');
+  if (!['gcc', 'clang', 'zig', 'msvc'].includes(toolchainKind)) {
+    throw new Error(`writeBuildScript: unsupported ctx.toolchain.kind: ${JSON.stringify(toolchainKind)}`);
+  }
+  const vcvars = toolchainKind === 'msvc'
+    ? requiredText(ctx, 'toolchain.vcvars', ctx.toolchain.vcvars)
+    : '';
+  const cc = toolchainKind === 'msvc'
+    ? ''
+    : requiredText(ctx, 'toolchain.cc', ctx.toolchain.cc);
+  const ar = toolchainKind === 'msvc' ? '' : rawAr;
   const cmake = requiredText(ctx, 'toolchain.cmake', ctx.toolchain.cmake);
   const ninja = requiredText(ctx, 'toolchain.ninja', ctx.toolchain.ninja);
   const font = isPlainObject(ctx.config?.font) ? ctx.config.font : {};
@@ -166,6 +186,10 @@ function readCtx(ctx, options = {}) {
     portInclude,
     prebuiltLvgl,
     buildType: CMAKE_BUILD_TYPE,
+    toolchainKind,
+    cc,
+    ar,
+    ccVersion,
     vcvars,
     cmake,
     ninja,
@@ -229,8 +253,24 @@ function cacheValues(values, buildDir) {
     hasPages: values.hasPages ? 'ON' : 'OFF',
     portInclude: values.portInclude,
     prebuiltLvgl: values.prebuiltLvgl ?? '',
+    toolchainKind: values.toolchainKind ?? 'msvc',
     buildType: values.buildType ?? CMAKE_BUILD_TYPE,
   };
+}
+
+function expectedCCompiler(values, buildDir) {
+  if (values.toolchainKind === 'msvc') return '';
+  if (values.toolchainKind === 'zig') return path.join(buildDir, 'zig-cc.cmd');
+  return values.cc;
+}
+
+function writeZigWrappers(buildDir, zigPath) {
+  const quoted = cmdQuote(zigPath, 'toolchain.cc');
+  const ccCmd = path.join(buildDir, 'zig-cc.cmd');
+  const arCmd = path.join(buildDir, 'zig-ar.cmd');
+  writeIfChanged(ccCmd, `@echo off\r\n${quoted} cc %*\r\n`);
+  writeIfChanged(arCmd, `@echo off\r\n${quoted} ar %*\r\n`);
+  return { ccCmd, arCmd };
 }
 
 function renderCache(values, buildDir) {
@@ -238,6 +278,15 @@ function renderCache(values, buildDir) {
   const lines = CMakeEntries.map(([name, key, type]) => (
     `set(${name} ${cmakeQuote(mapped[key], key)} CACHE ${type} "")`
   ));
+  if (values.toolchainKind !== 'msvc') {
+    const compiler = expectedCCompiler(values, buildDir);
+    lines.push(`set(CMAKE_C_COMPILER ${cmakeQuote(compiler, 'toolchain.cc')} CACHE FILEPATH "")`);
+    if (values.toolchainKind === 'zig') {
+      lines.push(`set(CMAKE_AR ${cmakeQuote(path.join(buildDir, 'zig-ar.cmd'), 'toolchain.ar')} CACHE FILEPATH "")`);
+    } else if (values.ar) {
+      lines.push(`set(CMAKE_AR ${cmakeQuote(values.ar, 'toolchain.ar')} CACHE FILEPATH "")`);
+    }
+  }
   return `${lines.join('\n')}\n`;
 }
 
@@ -252,6 +301,24 @@ export function expectedCacheScript(ctx, options = {}) {
 
 function renderScript(values, buildDir, cacheScript) {
   const tmp = `${cmdPath(buildDir, 'buildDir')}\\tmp`;
+  if (values.toolchainKind !== 'msvc') {
+    const ccDir = cmdPath(path.dirname(values.cc), 'toolchain.cc');
+    const lines = [
+      '@echo off',
+      'chcp 65001 >nul',
+      `set "TMP=${tmp}"`,
+      'set "TEMP=%TMP%"',
+      'if not exist "%TMP%" mkdir "%TMP%"',
+      `set "PATH=${ccDir};%PATH%"`,
+      `${cmdQuote(values.cmake, 'toolchain.cmake')} -S ${cmdQuote(values.toolDir, 'toolDir')}`
+        + ` -B ${cmdQuote(buildDir, 'buildDir')} -G Ninja`
+        + ` "-DCMAKE_MAKE_PROGRAM=${cmdPath(values.ninja, 'toolchain.ninja')}"`
+        + ` -C ${cmdQuote(cacheScript, 'cacheScript')}`,
+      'if errorlevel 1 exit /b 1',
+      `${cmdQuote(values.cmake, 'toolchain.cmake')} --build ${cmdQuote(buildDir, 'buildDir')} --target ui shot preview`,
+    ];
+    return `${lines.join('\r\n')}\r\n`;
+  }
   // vcvars64.bat probes the installation with tools it expects on PATH; under
   // `NoDefaultCurrentDirectoryInExePath=1` (some IDE/agent shells set it) that
   // probing writes a harmless "'vswhere.exe' is not recognized" line to stderr.
@@ -370,6 +437,11 @@ function isCmakeCacheStale(buildDir, values, options = {}) {
     // it once the cache exists, so treat it as stale and reconfigure.
     if (actual === null || !same(actual, mapped[key])) return true;
   }
+  if (values.toolchainKind !== 'msvc' && !ignore.has('CMAKE_C_COMPILER')) {
+    const expectedCc = expectedCCompiler(values, values.buildDir);
+    const actualCc = value('CMAKE_C_COMPILER');
+    if (actualCc !== null && !samePath(actualCc, expectedCc)) return true;
+  }
   return false;
 }
 
@@ -390,6 +462,9 @@ export function writeBuildScript(ctx, options = {}) {
   const script = path.join(values.buildDir, 'build.cmd');
 
   const cacheCleared = clearStaleCmakeCache(values.buildDir, values);
+  if (values.toolchainKind === 'zig') {
+    writeZigWrappers(values.buildDir, values.cc);
+  }
   const cacheWrite = writeIfChanged(cacheScript, renderCache(values, values.buildDir));
   writeIfChanged(script, renderScript(values, values.buildDir, cacheScript));
 
@@ -595,8 +670,9 @@ export function buildHost(ctx, options = {}) {
     }
   };
 
+  const isMsvc = baseValues.toolchainKind === 'msvc';
   let snapshot = null;
-  if (process.platform === 'win32') {
+  if (isMsvc && process.platform === 'win32') {
     snapshot = resolveVcvarsEnv(baseValues.vcvars, {
       env,
       run: injectedRun ?? undefined,
@@ -604,14 +680,16 @@ export function buildHost(ctx, options = {}) {
     });
   }
 
-  // Decide whether to use a shared precompiled `lvgl.lib`.
+  // Decide whether to use a shared precompiled LVGL static library (`lvgl.lib`
+  // on MSVC, `liblvgl.a` on GCC/Clang/Zig).
   // - Disabled (`LVGLUI_NO_CACHE=1`): skip cache reads and writes.
-  // - Warm local build (existing `lvgl.lib` + `build.ninja` + matching cache):
+  // - Warm local build (existing lib + `build.ninja` + matching cache):
   //   keep building locally without touching the cache or reconfiguring.
   // - Cold build, stale cache, or existing prebuilt build: compute the strong
   //   cache key (which hashes the current `lv_conf.h`, LVGL sources, compiler
-  //   binary and FreeType config) and look it up.
-  const localLvglLib = path.join(buildDir, 'lvgl.lib');
+  //   binary, toolchain kind and FreeType config) and look it up.
+  const localLvglLibName = isMsvc ? 'lvgl.lib' : 'liblvgl.a';
+  const localLvglLib = path.join(buildDir, localLvglLibName);
   const lvConfPath = typeof ctx?.lvConfPath === 'string' && ctx.lvConfPath !== ''
     ? path.resolve(ctx.lvConfPath)
     : path.join(buildDir, 'lv_conf.h');
@@ -621,7 +699,7 @@ export function buildHost(ctx, options = {}) {
 
   if (noCache) {
     cacheStatus = 'disabled';
-  } else if (snapshot && snapshot.ok) {
+  } else if (!isMsvc || (snapshot && snapshot.ok)) {
     const hasBuildNinja = fs.existsSync(path.join(buildDir, 'build.ninja'));
     const existingPrebuilt = readCacheEntry(buildDir, 'LVGLUI_PREBUILT_LVGL');
     const otherStale = isCmakeCacheStale(buildDir, baseValues, {
@@ -640,6 +718,9 @@ export function buildHost(ctx, options = {}) {
         lvglDir: baseValues.lvglDir,
         lvConfPath,
         toolDir: baseValues.toolDir,
+        toolchainKind: baseValues.toolchainKind,
+        cc: baseValues.cc,
+        ccVersion: baseValues.ccVersion,
         vcvars: baseValues.vcvars,
         buildType: baseValues.buildType,
         arch: 'x64',
@@ -647,7 +728,7 @@ export function buildHost(ctx, options = {}) {
         freetypeDir: baseValues.freetypeDir,
       }, {
         env,
-        compilerEnv: snapshot.env,
+        compilerEnv: snapshot ? snapshot.env : env,
       });
       if (keyResult) {
         cacheKey = keyResult.key;
@@ -693,6 +774,82 @@ export function buildHost(ctx, options = {}) {
       configureStamp = computeConfigureStamp(attemptValues, ctx, cacheText);
     } catch {
       configureStamp = null;
+    }
+
+    if (!isMsvc) {
+      const configureNeeded = attemptForceConfigure
+        || attemptPrepared.cacheCleared
+        || attemptPrepared.cacheChanged
+        || !fs.existsSync(path.join(buildDir, 'build.ninja'))
+        || !fs.existsSync(path.join(buildDir, 'CMakeCache.txt'))
+        || !configureStampMatches(buildDir, configureStamp);
+      const ccDir = path.normalize(path.dirname(attemptValues.cc));
+      let existingPath = '';
+      for (const [k, v] of Object.entries(env)) {
+        if (k.toLowerCase() === 'path' && typeof v === 'string') {
+          existingPath = v;
+          break;
+        }
+      }
+      const nextPath = existingPath ? `${ccDir};${existingPath}` : ccDir;
+      const childEnv = mergeEnv(env, {}, { PATH: nextPath, TMP: tmpDir, TEMP: tmpDir });
+      try {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      } catch {
+        // The child will report a real error if tmpDir cannot be created.
+      }
+      const directRunOptions = { ...runOptionsBase, env: childEnv };
+      const sections = [];
+      let directStdout = '';
+      let directStderr = '';
+      let failure = null;
+
+      const record = (display, result) => {
+        directStdout = joinChunk(directStdout, result.stdout);
+        directStderr = joinChunk(directStderr, result.stderr);
+        sections.push(sectionText(display, result));
+      };
+
+      if (configureNeeded) {
+        const args = [
+          '-S', attemptValues.toolDir,
+          '-B', buildDir,
+          '-G', 'Ninja',
+          `-DCMAKE_MAKE_PROGRAM=${attemptValues.ninja}`,
+          '-C', attemptPrepared.cacheScript,
+        ];
+        const display = formatCommand(attemptValues.cmake, args);
+        const result = runChild(attemptValues.cmake, args, directRunOptions);
+        record(display, result);
+        if (result.spawnError || result.exitCode !== 0) {
+          failure = { ...result, stage: 'configure' };
+        } else if (configureStamp) {
+          try {
+            writeConfigureStamp(buildDir, configureStamp);
+            configureStampPresent = true;
+          } catch {
+            // Best effort: a missing stamp only costs one extra configure.
+          }
+        }
+      }
+
+      if (!failure) {
+        const args = ['-C', buildDir, ...targets];
+        const display = formatCommand(attemptValues.ninja, args);
+        const result = runChild(attemptValues.ninja, args, directRunOptions);
+        record(display, result);
+        if (result.spawnError || result.exitCode !== 0) {
+          failure = { ...result, stage: 'build' };
+        }
+      }
+
+      return {
+        ok: !failure,
+        exitCode: failure ? failure.exitCode : 0,
+        stdout: directStdout,
+        stderr: directStderr,
+        logText: ensureTrailingNewline(sections.join('\n')),
+      };
     }
 
     if (snapshot && snapshot.ok) {
@@ -875,7 +1032,11 @@ export function buildHost(ctx, options = {}) {
       storeLvglCache(
         cacheKey,
         localLvglLib,
-        { lvglVersion: ctx?.lvgl?.version },
+        {
+          lvglVersion: ctx?.lvgl?.version,
+          libName: localLvglLibName,
+          toolchainKind: baseValues.toolchainKind,
+        },
         { env },
       );
     } catch {
@@ -900,7 +1061,14 @@ export function buildHost(ctx, options = {}) {
       const stampCtx = {
         ...ctx,
         buildDir,
-        toolchain: { vcvars: values.vcvars, cmake: values.cmake, ninja: values.ninja },
+        toolchain: {
+          kind: values.toolchainKind,
+          cc: values.cc,
+          ar: values.ar,
+          vcvars: values.vcvars,
+          cmake: values.cmake,
+          ninja: values.ninja,
+        },
       };
       writeBuildStamp(stampCtx, stampCtx, buildStartedAt, {
         cacheText,

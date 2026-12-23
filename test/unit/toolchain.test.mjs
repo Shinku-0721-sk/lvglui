@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findToolchain } from '../../core/toolchain.mjs';
 import { writeBuildScript, buildHost, buildErrors } from '../../core/build.mjs';
+import { toolchainKey } from '../../core/buildstamp.mjs';
 
 function tempDir(t, prefix = 'lvglui-tc-') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -218,7 +219,7 @@ test('discovers vcvars through VCINSTALLDIR before vswhere', (t) => {
   let ran = false;
   const r = findToolchain({
     root: base,
-    config: { build: { cmake, ninja } },
+    config: { build: { toolchain: 'msvc', cmake, ninja } },
     env: { VCINSTALLDIR: vcInstall, 'ProgramFiles(x86)': path.join(base, 'none') },
     run: () => {
       ran = true;
@@ -327,7 +328,7 @@ test('writes the port include dir into the cache when the project has one', (t) 
   );
 });
 
-test('cache sets all sixteen variables with the exact values', (t) => {
+test('cache sets all seventeen variables with the exact values', (t) => {
   const buildDir = tempDir(t, 'lvglui-cache-');
   const r = writeBuildScript(planCtx(buildDir));
   const cache = fs.readFileSync(r.cacheScript, 'utf8');
@@ -348,6 +349,7 @@ test('cache sets all sixteen variables with the exact values', (t) => {
     'set(LVGLUI_HAS_PAGES "OFF" CACHE BOOL "")',
     'set(LVGLUI_PORT_INCLUDE "" CACHE PATH "")',
     'set(LVGLUI_PREBUILT_LVGL "" CACHE FILEPATH "")',
+    'set(LVGLUI_TOOLCHAIN_KIND "msvc" CACHE STRING "")',
     'set(CMAKE_BUILD_TYPE "Release" CACHE STRING "")',
   ].join('\n')}\n`;
   assert.equal(cache, expected);
@@ -805,4 +807,201 @@ test('build.cmd is UTF-8 without BOM and switches cmd.exe to code page 65001', (
   fs.utimesSync(r.script, fixed, fixed);
   writeBuildScript(ctx);
   assert.ok(fs.statSync(r.script).mtimeMs < 2000, 'a repeat call must not rewrite build.cmd');
+});
+
+test('auto priority prefers gcc > clang > zig > msvc', (t) => {
+  const base = tempDir(t, 'lvglui-prio-');
+  const localAppData = path.join(base, 'local');
+  const gcc = touch(path.join(localAppData, 'lvglui', 'toolchains', 'w64devkit', 'bin', 'gcc.exe'));
+  const ar = touch(path.join(localAppData, 'lvglui', 'toolchains', 'w64devkit', 'bin', 'ar.exe'));
+  const clang = touch(path.join(localAppData, 'lvglui', 'toolchains', 'llvm', 'bin', 'clang.exe'));
+  touch(path.join(localAppData, 'lvglui', 'toolchains', 'llvm', 'include', 'stdio.h'));
+  const zig = touch(path.join(localAppData, 'lvglui', 'toolchains', 'zig', 'zig.exe'));
+  const cmake = touch(path.join(base, 'cmake.exe'));
+  const ninja = touch(path.join(base, 'ninja.exe'));
+  const vcvars = touch(path.join(base, 'vs', 'Auxiliary', 'Build', 'vcvars64.bat'));
+
+  const env = {
+    LOCALAPPDATA: localAppData,
+    VCINSTALLDIR: path.join(base, 'vs'),
+  };
+  const run = (cmd, args) => {
+    if (cmd === gcc && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-w64-mingw32\n' };
+    if (cmd === gcc && args[0] === '--version') return { status: 0, stdout: 'gcc.exe (GCC) 16.2.0\n' };
+    if (cmd === clang && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-w64-windows-gnu\n' };
+    if (cmd === clang && args[0] === '--version') return { status: 0, stdout: 'clang version 19.1.0\n' };
+    if (cmd === zig && args[0] === 'version') return { status: 0, stdout: '0.14.0\n' };
+    return NOT_FOUND;
+  };
+
+  // 1. All present -> gcc wins
+  const r1 = findToolchain({ root: base, config: { build: { cmake, ninja } }, env, run });
+  assert.equal(r1.ok, true, r1.problems.join('; '));
+  assert.equal(r1.kind, 'gcc');
+  assert.equal(r1.cc, gcc);
+  assert.equal(r1.ar, ar);
+  assert.equal(r1.vcvars, '');
+  assert.equal(r1.version, '16.2.0');
+
+  // 2. Legacy compat: explicit build.vcvars defaults to msvc even when gcc exists
+  const rLegacy = findToolchain({ root: base, config: { build: { vcvars, cmake, ninja } }, env, run });
+  assert.equal(rLegacy.ok, true);
+  assert.equal(rLegacy.kind, 'msvc');
+  assert.equal(rLegacy.vcvars, vcvars);
+
+  // 3. LVGLUI_TOOLCHAIN overrides legacy build.vcvars and build.toolchain
+  const rOverride = findToolchain({
+    root: base,
+    config: { build: { toolchain: 'msvc', vcvars, cmake, ninja } },
+    env: { ...env, LVGLUI_TOOLCHAIN: 'gcc' },
+    run,
+  });
+  assert.equal(rOverride.ok, true);
+  assert.equal(rOverride.kind, 'gcc');
+  assert.equal(rOverride.cc, gcc);
+
+  // 4. Remove gcc -> clang wins
+  fs.rmSync(gcc);
+  const r2 = findToolchain({ root: base, config: { build: { cmake, ninja } }, env, run });
+  assert.equal(r2.ok, true, r2.problems.join('; '));
+  assert.equal(r2.kind, 'clang');
+  assert.equal(r2.cc, clang);
+  assert.equal(r2.version, '19.1.0');
+
+  // 5. Remove clang -> zig wins
+  fs.rmSync(clang);
+  const r3 = findToolchain({ root: base, config: { build: { cmake, ninja } }, env, run });
+  assert.equal(r3.ok, true, r3.problems.join('; '));
+  assert.equal(r3.kind, 'zig');
+  assert.equal(r3.cc, zig);
+  assert.equal(r3.version, '0.14.0');
+
+  // 6. Remove zig -> msvc fallback wins
+  fs.rmSync(zig);
+  const r4 = findToolchain({ root: base, config: { build: { cmake, ninja } }, env, run });
+  assert.equal(r4.ok, true, r4.problems.join('; '));
+  assert.equal(r4.kind, 'msvc');
+  assert.equal(r4.vcvars, vcvars);
+});
+
+test('rejects xtensa/riscv cross-compilers and ESP-IDF esp-clang', (t) => {
+  const base = tempDir(t, 'lvglui-cross-');
+  const xtensaGcc = touch(path.join(base, 'xtensa', 'bin', 'gcc.exe'));
+  const riscvGcc = touch(path.join(base, 'riscv', 'bin', 'gcc.exe'));
+  const espClang = touch(path.join(base, 'esp-clang', 'bin', 'clang.exe'));
+  const bareClang = touch(path.join(base, 'llvm-no-sysroot', 'bin', 'clang.exe'));
+  const cmake = touch(path.join(base, 'cmake.exe'));
+  const ninja = touch(path.join(base, 'ninja.exe'));
+
+  const run = (cmd, args) => {
+    if (cmd === xtensaGcc && args[0] === '-dumpmachine') return { status: 0, stdout: 'xtensa-esp-elf\n' };
+    if (cmd === riscvGcc && args[0] === '-dumpmachine') return { status: 0, stdout: 'riscv32-esp-elf\n' };
+    if (cmd === espClang && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-w64-mingw32\n' };
+    if (cmd === bareClang && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-w64-windows-gnu\n' };
+    return NOT_FOUND;
+  };
+
+  for (const [label, tc, cc, re] of [
+    ['xtensa', 'gcc', xtensaGcc, /not a Windows x86\/x64 host|cross-compiler/i],
+    ['riscv', 'gcc', riscvGcc, /not a Windows x86\/x64 host|cross-compiler/i],
+    ['esp-clang', 'clang', espClang, /esp-clang/i],
+    ['bare-clang', 'clang', bareClang, /sysroot/i],
+  ]) {
+    const r = findToolchain({
+      root: base,
+      config: { build: { toolchain: tc, cc, cmake, ninja } },
+      env: {},
+      run,
+    });
+    assert.equal(r.ok, false, `${label} must be rejected`);
+    assert.match(r.problems.join('\n'), re, label);
+  }
+});
+
+test('non-MSVC writeBuildScript omits vcvars, writes zig wrappers, and clears stale cache on switch', (t) => {
+  const buildDir = tempDir(t, 'lvglui-gcc-build-');
+  const gccCtx = {
+    ...planCtx(buildDir),
+    toolchain: {
+      kind: 'gcc',
+      cc: 'C:/w64devkit/bin/gcc.exe',
+      ar: 'C:/w64devkit/bin/ar.exe',
+      vcvars: '',
+      cmake: 'C:/cmake/bin/cmake.exe',
+      ninja: 'C:/ninja/ninja.exe',
+    },
+  };
+  const r = writeBuildScript(gccCtx);
+  const cache = fs.readFileSync(r.cacheScript, 'utf8');
+  const script = fs.readFileSync(r.script, 'utf8');
+
+  assert.match(cache, /^set\(LVGLUI_TOOLCHAIN_KIND "gcc" CACHE STRING ""\)$/m);
+  assert.match(cache, /^set\(CMAKE_C_COMPILER "C:\/w64devkit\/bin\/gcc\.exe" CACHE FILEPATH ""\)$/m);
+  assert.match(cache, /^set\(CMAKE_AR "C:\/w64devkit\/bin\/ar\.exe" CACHE FILEPATH ""\)$/m);
+  assert.ok(!/vcvars/i.test(script), 'non-MSVC build.cmd must not invoke vcvars64.bat');
+  assert.ok(script.startsWith('@echo off\r\nchcp 65001 >nul\r\n'));
+  assert.equal(/(^|[^\r])\n/.test(script), false, 'build.cmd must use CRLF only');
+  assert.match(script, /set "PATH=C:\\w64devkit\\bin;%PATH%"/);
+
+  // Seed CMakeCache.txt as gcc, then switch to msvc -> must clear stale cache.
+  fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cacheTextFromScript(r.cacheScript));
+  const switched = writeBuildScript(planCtx(buildDir));
+  assert.equal(switched.cacheCleared, true);
+  assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), false);
+
+  // Zig mode writes zig-cc.cmd and zig-ar.cmd wrappers and sets CMAKE_C_COMPILER.
+  const zigDir = tempDir(t, 'lvglui-zig-build-');
+  const zigRes = writeBuildScript({
+    ...planCtx(zigDir),
+    toolchain: {
+      kind: 'zig',
+      cc: 'C:/zig/zig.exe',
+      ar: null,
+      vcvars: '',
+      cmake: 'C:/cmake/bin/cmake.exe',
+      ninja: 'C:/ninja/ninja.exe',
+    },
+  });
+  const zigCache = fs.readFileSync(zigRes.cacheScript, 'utf8');
+  assert.match(zigCache, /^set\(LVGLUI_TOOLCHAIN_KIND "zig" CACHE STRING ""\)$/m);
+  assert.match(zigCache, /zig-cc\.cmd/);
+  assert.match(fs.readFileSync(path.join(zigDir, 'zig-cc.cmd'), 'utf8'), /"C:\\zig\\zig\.exe" cc %\*/);
+  assert.match(fs.readFileSync(path.join(zigDir, 'zig-ar.cmd'), 'utf8'), /"C:\\zig\\zig\.exe" ar %\*/);
+});
+
+test('non-MSVC buildHost spawns cmake and ninja directly without vcvars or cmd.exe', (t) => {
+  const buildDir = tempDir(t, 'lvglui-gcc-host-');
+  const calls = [];
+  const ctx = {
+    ...planCtx(buildDir),
+    toolchain: {
+      kind: 'gcc',
+      cc: 'C:/w64devkit/bin/gcc.exe',
+      ar: 'C:/w64devkit/bin/ar.exe',
+      vcvars: '',
+      cmake: 'C:/cmake/bin/cmake.exe',
+      ninja: 'C:/ninja/ninja.exe',
+    },
+  };
+  const r = buildHost(ctx, {
+    env: { PATH: 'C:/Windows/System32', LVGLUI_NO_CACHE: '1' },
+    run: (cmd, args, opts) => {
+      calls.push({ cmd, args, pathEnv: opts?.env?.PATH ?? '' });
+      return { status: 0, stdout: 'ok\n', stderr: '' };
+    },
+  });
+  assert.equal(r.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].cmd, 'C:/cmake/bin/cmake.exe');
+  assert.equal(calls[1].cmd, 'C:/ninja/ninja.exe');
+  assert.ok(calls[0].pathEnv.startsWith('C:\\w64devkit\\bin;'));
+  assert.ok(!calls.some((c) => /cmd\.exe/i.test(c.cmd)));
+  assert.notEqual(
+    toolchainKey({ toolchainKind: 'gcc', cc: 'C:/w64devkit/bin/gcc.exe', cmake: 'C:/cmake/bin/cmake.exe', ninja: 'C:/ninja/ninja.exe' }),
+    toolchainKey({ toolchainKind: 'msvc', vcvars: 'C:/vs/vcvars64.bat', cmake: 'C:/cmake/bin/cmake.exe', ninja: 'C:/ninja/ninja.exe' }),
+  );
+  assert.notEqual(
+    toolchainKey({ toolchainKind: 'gcc', cc: 'C:/w64devkit/bin/gcc.exe', cmake: 'C:/cmake/bin/cmake.exe', ninja: 'C:/ninja/ninja.exe' }),
+    toolchainKey({ toolchainKind: 'gcc', cc: 'C:/msys64/ucrt64/bin/gcc.exe', cmake: 'C:/cmake/bin/cmake.exe', ninja: 'C:/ninja/ninja.exe' }),
+  );
 });

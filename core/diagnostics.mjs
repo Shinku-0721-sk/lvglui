@@ -6,18 +6,19 @@
 // are counted in `summary` but never mixed into `errors`.
 
 const MSVC_LINE = /^(.+?)\((\d+),(\d+)\):\s+(?:fatal\s+)?(error|warning)\s+([A-Z]+\d+):\s+(.*)$/;
-const GCC_LINE = /^(.+?):(\d+):(\d+):\s+(error|warning):\s+(.*)$/;
+const GCC_LINE = /^(.+?):(\d+):(?:(\d+):)?\s+(?:fatal\s+)?(error|warning):\s+(.*)$/;
 // Linker diagnostics carry no line/column: "home.c.obj : error LNK2019:
 // unresolved external symbol snprintf". They matter as much as compile errors,
 // because a failed link produces no ui.dll and therefore no screenshot at all.
 const MSVC_LINK_LINE = /^(.+?)\s*:\s+(?:fatal\s+)?(error|warning)\s+(LNK\d+)\s*:\s*(.*)$/;
 // GCC/Clang: "src/ui.c:12: undefined reference to `snprintf'"
 const GCC_UNDEF_LINE = /^(.+?):(\d+):\s+undefined reference to\s+[`'"](.+?)[`'"]/;
+const GCC_LD_UNDEF_LINE = /^.*?\b([^:\s/\\]+\.(?:o|obj|a|lib))(?::\([^)]*\))?:\s+undefined reference to\s+[`'"](.+?)[`'"]/;
 
 const HINT_RULES = [
   {
     test: (line) =>
-      (/C1083|cannot open source file/i.test(line)) && /esp_|driver[\\/]/.test(line),
+      (/C1083|cannot open source file|No such file or directory/i.test(line)) && /esp_|driver[\\/]/.test(line),
     text: 'UI 层不能 include 平台头文件；把硬件访问移到 ui_port 实现',
   },
   {
@@ -27,12 +28,16 @@ const HINT_RULES = [
     text: 'MSVC 的 C 模式默认不声明 snprintf/strdup 这类 C99 函数：改用 LVGL 的 lv_snprintf，或在 CMake 里把 C 标准提到 C11',
   },
   {
-    test: (line) => /LNK2019/.test(line) && /ui_port_/.test(line),
+    test: (line) => (/LNK2019/.test(line) || /undefined reference to/.test(line)) && /ui_port_/.test(line),
     text: '在目标工程实现 ui_port 函数；host 桩只提供空实现',
   },
   {
     test: (line) => /(?:fatal\s+)?error\s+LNK\d+/.test(line),
     text: '链接失败：按第一条 LNK error 找缺失的符号实现（C++ 项目还要检查 extern "C"）',
+  },
+  {
+    test: (line) => /undefined reference to/.test(line),
+    text: '链接失败：按第一条 undefined reference 找缺失的符号实现',
   },
   {
     test: (line) => /C2065/.test(line) && /\blv_/.test(line),
@@ -103,14 +108,15 @@ export function parseDiagnostics(text, { root, toolDir, max = 50 } = {}) {
     const gcc = msvc ? null : GCC_LINE.exec(line);
     const link = msvc || gcc ? null : MSVC_LINK_LINE.exec(line);
     const undef = msvc || gcc || link ? null : GCC_UNDEF_LINE.exec(line);
-    if (!msvc && !gcc && !link && !undef) continue;
+    const ldUndef = msvc || gcc || link || undef ? null : GCC_LD_UNDEF_LINE.exec(line);
+    if (!msvc && !gcc && !link && !undef && !ldUndef) continue;
 
     let entry;
     if (msvc || gcc) {
       entry = {
         file: normalizeFile(msvc ? msvc[1] : gcc[1], root, toolDir),
         line: Number.parseInt(msvc ? msvc[2] : gcc[2], 10),
-        col: Number.parseInt(msvc ? msvc[3] : gcc[3], 10),
+        col: msvc ? Number.parseInt(msvc[3], 10) : (gcc[3] ? Number.parseInt(gcc[3], 10) : 0),
         severity: msvc ? msvc[4] : gcc[4],
         code: msvc ? msvc[5] : null,
         message: (msvc ? msvc[6] : gcc[5]).trim(),
@@ -128,7 +134,7 @@ export function parseDiagnostics(text, { root, toolDir, max = 50 } = {}) {
         message: link[4].trim(),
         raw: line,
       };
-    } else {
+    } else if (undef) {
       entry = {
         file: normalizeFile(undef[1], root, toolDir),
         line: Number.parseInt(undef[2], 10),
@@ -136,6 +142,16 @@ export function parseDiagnostics(text, { root, toolDir, max = 50 } = {}) {
         severity: 'error',
         code: null,
         message: `undefined reference to ${undef[3]}`,
+        raw: line,
+      };
+    } else {
+      entry = {
+        file: normalizeFile(ldUndef[1], root, toolDir),
+        line: 0,
+        col: 0,
+        severity: 'error',
+        code: null,
+        message: `undefined reference to ${ldUndef[2]}`,
         raw: line,
       };
     }

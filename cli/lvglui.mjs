@@ -363,7 +363,16 @@ function findToolchainFor(ctx) {
 }
 
 function toolchainPaths(toolchain) {
-  return { vcvars: toolchain.vcvars, cmake: toolchain.cmake, ninja: toolchain.ninja };
+  return {
+    kind: toolchain.kind,
+    cc: toolchain.cc,
+    ar: toolchain.ar,
+    vcvars: toolchain.vcvars,
+    cmake: toolchain.cmake,
+    ninja: toolchain.ninja,
+    version: toolchain.version,
+    target: toolchain.target,
+  };
 }
 
 function isPositiveInteger(value) {

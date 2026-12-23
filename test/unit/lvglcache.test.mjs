@@ -324,6 +324,35 @@ test('cache key is deterministic and invalidates on LVGL, lv_conf.h, compiler, F
   assert.equal(computeLvglCacheKey(keyInputs(fx), { env: { PATH: '' }, compilerEnv: { PATH: '' } }), null);
 });
 
+test('cache keys are separated across msvc, gcc, clang, and zig and store liblvgl.a', (t) => {
+  const fx = makeFixture(t);
+  const opts = { env: fx.env, compilerEnv: fx.compilerEnv };
+  const fakeCc = path.join(fx.base, 'gcc.exe');
+  fs.writeFileSync(fakeCc, 'fake-gcc-binary');
+
+  const msvcKey = computeLvglCacheKey(keyInputs(fx, { toolchainKind: 'msvc' }), opts);
+  const gccKey = computeLvglCacheKey(keyInputs(fx, { toolchainKind: 'gcc', cc: fakeCc, ccVersion: '16.2.0', vcvars: '' }), opts);
+  const clangKey = computeLvglCacheKey(keyInputs(fx, { toolchainKind: 'clang', cc: fakeCc, ccVersion: '19.1.0', vcvars: '' }), opts);
+  const zigKey = computeLvglCacheKey(keyInputs(fx, { toolchainKind: 'zig', cc: fakeCc, ccVersion: '0.14.0', vcvars: '' }), opts);
+
+  assert.equal(new Set([msvcKey.key, gccKey.key, clangKey.key, zigKey.key]).size, 4);
+
+  // Version change invalidates gcc bucket.
+  const gccKey2 = computeLvglCacheKey(keyInputs(fx, { toolchainKind: 'gcc', cc: fakeCc, ccVersion: '15.0.0', vcvars: '' }), opts);
+  assert.notEqual(gccKey2.key, gccKey.key);
+
+  // Stores and retrieves liblvgl.a cleanly.
+  const srcArchive = path.join(fx.base, 'liblvgl.a');
+  fs.writeFileSync(srcArchive, '!<arch>\nfake-gcc-archive');
+  const stored = storeLvglCache(gccKey.key, srcArchive, { lvglVersion: '9.6.0', toolchainKind: 'gcc', libName: 'liblvgl.a' }, { env: fx.env });
+  assert.equal(stored.ok, true);
+  assert.equal(path.basename(stored.libPath), 'liblvgl.a');
+  const hit = lookupLvglCache(gccKey.key, { env: fx.env });
+  assert.ok(hit);
+  assert.equal(hit.libPath, stored.libPath);
+  assert.equal(hit.manifest.libName, 'liblvgl.a');
+});
+
 test('atomic store, strict SHA-256 verification, and auto-cleanup of corrupt entries', (t) => {
   const fx = makeFixture(t);
   const key = computeLvglCacheKey(keyInputs(fx), { env: fx.env, compilerEnv: fx.compilerEnv }).key;
