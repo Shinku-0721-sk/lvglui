@@ -477,6 +477,37 @@ static lv_indev_t * ensure_pointer(void)
     return s_pointer;
 }
 
+int ui_pointer_event(int x, int y, int pressed)
+{
+    if(!s_attached || !s_disp || s_width <= 0 || s_height <= 0) return -1;
+    if(!ensure_pointer()) return -1;
+
+    if(x < 0) x = 0;
+    else if(x >= s_width) x = s_width - 1;
+    if(y < 0) y = 0;
+    else if(y >= s_height) y = s_height - 1;
+
+    bool was_pressed = (s_pointer_state == LV_INDEV_STATE_PRESSED);
+    bool now_pressed = (pressed != 0);
+    bool moved = (s_pointer_point.x != (lv_coord_t)x || s_pointer_point.y != (lv_coord_t)y);
+
+    s_pointer_point.x = (lv_coord_t)x;
+    s_pointer_point.y = (lv_coord_t)y;
+    s_pointer_state = now_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+
+    if(was_pressed != now_pressed) {
+        if(now_pressed) {
+            lv_obj_t * scr = lv_screen_active();
+            if(scr) lv_obj_update_layout(scr);
+        }
+        lv_indev_read(s_pointer);
+    }
+    else if(moved) {
+        lv_indev_read(s_pointer);
+    }
+    return 0;
+}
+
 /* Advance the virtual clock in the same 33 ms cadence as the renderer,
    sending the remaining partial tick as one final frame. */
 static void tick_advance(int ms)
@@ -859,6 +890,9 @@ int ui_attach(int width, int height)
 
     s_width = width;
     s_height = height;
+    s_pointer_state = LV_INDEV_STATE_RELEASED;
+    s_pointer_point.x = 0;
+    s_pointer_point.y = 0;
 
     lv_init();
 
@@ -944,6 +978,9 @@ void ui_detach(void)
     if(!s_attached) return;
     s_attached = false;
     s_screen = NULL;
+    s_pointer_state = LV_INDEV_STATE_RELEASED;
+    s_pointer_point.x = 0;
+    s_pointer_point.y = 0;
     if(s_pointer) lv_indev_delete(s_pointer);
     s_pointer = NULL;
     lv_deinit();

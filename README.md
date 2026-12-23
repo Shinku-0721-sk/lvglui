@@ -138,7 +138,7 @@ node cli/lvglui.mjs preview --project D:/my_project
 | --- | --- |
 | `init` | 给工程注入 UI 骨架和 `lvglui.json`（保留已有 `components/ui_port/`） |
 | `render` | 编译 + 跑帧 + 输出 PNG / `tree.json` / `meta.json`（默认命令） |
-| `preview` | 打开实时预览窗口（保存即刷新；多页 `PgUp/PgDn`、`←/→`、`1-9`；`--topmost` 置顶；`--stop` 关闭） |
+| `preview` | 打开实时预览窗口（保存即刷新；左键点击/长按/拖拽滑块与列表、滚轮滚动；标题栏/右键/中键/`Alt+左键`移窗；多页 `PgUp/PgDn`、`←/→`、`1-9`；`--topmost` 置顶；`--stop` 关闭） |
 | `serve` | 启动 HTTP + SSE 网页预览（`127.0.0.1:8765`，端口占用自动 +1） |
 | `watch` | 监听 UI `.c/.h` 变化并防抖 300ms 自动重渲 |
 | `build` | 只编译 host 渲染器 |
@@ -238,7 +238,7 @@ npm pack --dry-run           # 检查打包清单
 
 1. **隔离硬件依赖**：业务数据与控制指令统一走 `components/ui_port/include/ui_port.h`（固件实现放 `components/ui_port/ui_port_impl.c`，PC 预览桩放 `<uiDir>/src/ui_port_stub.c` 的 `#ifdef LVGLUI_HOST` 里）。**不要**把 `ui_port_impl.c` 放进 `main/`（静态库单遍扫描会导致链接期找不到符号）。
 2. **UI 层保持纯净**：`<uiDir>` 下的 `.c` 只 include LVGL 和 UI 自己的头，不要碰 `driver/`、`esp_`、`freertos/`；用 `lv_obj_set_name()` 给关键控件起名，便于控件树核对和 `@name` 手势定位。
-3. **当前只支持 16-bit RGB565 与 Windows 主机**：当前专注 Windows 10/11 + ESP-IDF 5.x/6.x + LVGL 9.x（16-bit）；不拉取组件、不代搭显示/触摸 BSP，实时 `preview` 窗口仅作查看器导航与滚轮滚动（点击/手势走无头 `render`）。
+3. **当前只支持 16-bit RGB565 与 Windows 主机**：当前专注 Windows 10/11 + ESP-IDF 5.x/6.x + LVGL 9.x（16-bit）；不拉取组件、不代搭显示/触摸 BSP。实时 `preview` 窗口已支持左键点击/长按/拖拽滑块与列表及滚轮滚动（拖拽标题栏、右键/中键或 `Alt+左键` 移动窗口）；自动化多步手势与 `@name` 断言走无头 `render`。
 4. **绝不烧录、不碰串口**：工具没有 `flash` 命令，也不会操作串口、eFuse 或分区表——把固件烧进板子始终由你手动执行（`idf.py -p <PORT> flash`）。
 
 ---

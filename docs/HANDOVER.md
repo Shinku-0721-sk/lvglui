@@ -104,17 +104,18 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 ### 3.3 宿主 C 层 (`CMakeLists.txt` & `host/`)
 
 - `CMakeLists.txt`：强制 C11；CMake 4 + Ninja 单配置生成器默认强制 `Release`（避免 Debug 的 `/RTC1` 与 `/O2` 冲突导致 MSVC D8016）；按 `LVGLUI_TOOLCHAIN_KIND`（`gcc|clang|zig|msvc`）配置编译器标志（MSVC 启用 `/utf-8`，GCC/Clang/Zig 静态链接兼容与 MinGW 运行时设置）。通过 `LVGLUI_*` 缓存变量接收被测工程路径、入口、尺寸、字体、多页、端口头目录；当 `LVGLUI_PREBUILT_LVGL` 指向存在的预编译静态库时切换为 `STATIC IMPORTED` 目标并挂上等价的 `INTERFACE_*` 头路径、宏与 FreeType 依赖。
-- `host/ui_host.h` & `host/ui.def`：定义 `preview.exe` 与 `ui.dll` 的 C ABI（`ui_attach`/`ui_tick`/`ui_pixels`/`ui_detach`/`ui_page_*`/`ui_scroll`/`ui_wheel`/`ui_mem_info`）。注意 **`ui_tap`/`ui_longpress`/`ui_swipe`/`ui_wait` 仅链接进 `shot.exe`，不导出到 `ui.def`**。
+- `host/ui_host.h` & `host/ui.def`：定义 `preview.exe` 与 `ui.dll` 的 C ABI（`ui_attach`/`ui_tick`/`ui_pixels`/`ui_detach`/`ui_page_*`/`ui_scroll`/`ui_wheel`/`ui_pointer_event`/`ui_mem_info`）。注意 **`ui_tap`/`ui_longpress`/`ui_swipe`/`ui_wait` 仅链接进 `shot.exe`，不导出到 `ui.def`**。
 - `host/ui_entry.c`：
   - `ui_flush_cb` 必须立即调用 `lv_display_flush_ready(disp)`，否则 LVGL 单缓冲路径会在第二次刷新时卡死在 `wait_for_flushing()`。
   - 不硬编码主题，沿用 `lv_display_create()` 默认行为及工程自身的 `lv_display_set_theme()`。
   - `ui_goto_page()` 缓存每页根屏而不删除旧屏，避免页面内未随屏销毁的 `lv_timer` 触发悬空指针。
-  - `ensure_pointer()` 惰性创建 `LV_INDEV_TYPE_POINTER`（`LV_INDEV_MODE_EVENT`），保证普通渲染、纯 `ui_wait` 和预览不会多分配输入设备而改变 `ui_mem_info` 数值。
+  - `ensure_pointer()` 惰性创建 `LV_INDEV_TYPE_POINTER`（`LV_INDEV_MODE_EVENT`），保证普通渲染与纯 `ui_wait` 不会多分配输入设备而改变 `ui_mem_info` 数值。
+  - `ui_pointer_event(x,y,pressed)` 复用 `ensure_pointer()`、将坐标夹紧到 `[0,width-1] × [0,height-1]`，按下/抬起状态跳变时立即调用 `lv_indev_read(s_pointer)`（避免极快单击被同帧吞掉），持续拖拽/悬停坐标变化时同步读入并保留原生滚动惯性；`ui_attach()` 与 `ui_detach()` 均复位指针按下态与坐标。
   - `tick_advance(ms)` 按 33 ms 切块推进虚拟时钟，余数用最后一帧补齐；`ui_tap` 保持原有按下/抬起零耗时语义。
   - `ui_longpress(x,y,hold_ms)` 按住期间由 33 ms read timer 采样，余数 tick 在松手前补一次 `lv_indev_read` 以保证精确在 `hold_ms` 触发 `LV_EVENT_LONG_PRESSED`；`ui_swipe(...,duration_ms,settle_ms)` 线性插值、`settle_ms=132`（drag）在终点原地保持 4 帧消掉 `scroll_throw_vect` 惯性后再松手，`settle_ms=0`（swipe）保留速度；`ui_wait` 只推进时间、绝不创建指针。
   - `ui_dump_tree()` 递归导出控件树 JSON（深度上限 16、节点上限 500、文本截断 256 字节且按 UTF-8 边界安全截断）；可滚动对象（`LV_OBJ_FLAG_SCROLLABLE`）额外导出整数 `scrollX`/`scrollY`。
 - `host/shot_main.c`：无头渲染驱动。按 `--page` → `--scroll` → 预热 `--frames`（每帧 33 ms）→ 若存在手势/点击则先采集 Step 0 初始基线 `<scratch>/0.bin` + `0.json`（不落入 `out/taps/`，供 `stepDiffs` 计算 Step 1 diff）→ 按 argv 顺序回放 `--tap` 与 `--gesture`（同一 32 步 / 330000 ms 预算；`--tap`/`--gesture` 与 `--tap-out`/`--gesture-out` 配对校验，两者 out 互斥且不与 `--list-pages` 同用；每步输出 `<scratch>/<step>.bin` + `<step>.json`，命名手势另写 `<step>.coord`）→ 打印 `mem ...` → 导出最终树和原始 RGB565 帧（由 Node 端编码更小的 PNG）。`--gesture` 机器格式：`tap,x,y|@name,waitMs`、`longpress,x,y|@name,holdMs,waitMs`、`swipe,x1,y1,x2,y2|@name,dir,durationMs,waitMs`、`drag,x1,y1,x2,y2|@name,dir|pct%,durationMs,waitMs`、`wait,waitMs`。
-- `host/preview_main.c`：纯 Win32 窗口壳（约 1431 行，不含 LVGL）。特性：整窗可拖拽、位置与置顶状态保存在 `preview-window.txt`、`Ctrl+Alt+T` 切换置顶、滚轮穿透到底层可滚容器、支持多页键盘导航（`PgUp`/`PgDn`/`←`/`→`/`1-9`）、首次启动后台捕获 `vcvars64.bat` 环境生成 `build-fast.cmd` 加速后续重编、与 Node 端共用 `.build-lock` 目录锁。
+- `host/preview_main.c`：纯 Win32 窗口壳（不含 LVGL）。特性：画布与绘制复用 `get_paint_rect()`/`client_to_lvgl()`（等比居中缩放、黑边不误点、按住拖拽出界夹紧跟踪）；左键支持点击/长按/拖拽滑块与列表、悬停更新与滚轮穿透；标题栏拖拽及右键/中键/`Alt+左键`拖拽移动窗口；`WM_CAPTURECHANGED`/`WM_KILLFOCUS`/`WM_CANCELMODE` 及热重载 `unload_ui()`/`load_ui()` 前自动发送释放事件防卡死；位置与置顶状态保存在 `preview-window.txt`、`Ctrl+Alt+T` 切换置顶、支持多页键盘导航（`PgUp`/`PgDn`/`←`/`→`/`1-9`）、首次启动后台捕获 `vcvars64.bat` 环境生成 `build-fast.cmd` 加速后续重编、与 Node 端共用 `.build-lock` 目录锁。
 - `host/path_utf8.c` & `host/path_utf8.h`：UTF-8 路径编解码与宽字符文件访问辅助模块（已纳入 `core/preview.mjs` 的 `LAUNCHER_SOURCES`）。
 
 ---
@@ -187,8 +188,8 @@ npm pack --dry-run
 根据 `CHANGELOG.md` 与当前 1.2.0 架构，后续迭代可重点关注以下方向：
 
 - **交互能力增强（2.0 方向）**：
-  - 实时 `preview.exe` 窗口接入鼠标点击/拖拽/手势输入（目前仅支持滚轮与整窗拖拽，点击与手势仅在无头 `shot.exe` 的 `--tap`/`--gesture` 可用）。
-  - 无头交互扩展：基于控件名（`lv_obj_find_by_name`）的点击/手势定位，以及 `ui_port` 桩状态注入。
+  - `ui_port` 桩状态注入。
+  - （已完成：实时 `preview.exe` 鼠标左键点击/长按/拖拽滑块与列表交互，以及基于控件名 `@name` 的无头点击/手势定位。）
 - **平台与渲染扩展**：
   - 支持除 16-bit RGB565 之外的色深配置。
   - Linux / macOS 宿主工具链与窗口壳支持（当前 CMake/toolchain/preview 仍面向 Windows 平台，编译后端已解耦为 GCC/Clang/Zig/MSVC）。

@@ -138,7 +138,7 @@ Once every assertion passes, call `render_ui({ allPages: true })` once to inspec
 | --- | --- |
 | `init` | Inject UI skeleton and `lvglui.json` (keeps existing `components/ui_port/` untouched) |
 | `render` | Build + advance frames + write PNG / `tree.json` / `meta.json` (default command) |
-| `preview` | Open live window (rebuild on save; `PgUp/PgDn`, `←/→`, `1-9` for pages; `--topmost`; `--stop`) |
+| `preview` | Open live window (rebuild on save; left-click/long-press/drag sliders & lists, wheel scroll; drag title bar/RMB/MMB/`Alt+Left` to move; `PgUp/PgDn`, `←/→`, `1-9` for pages; `--topmost`; `--stop`) |
 | `serve` | HTTP + SSE browser preview (`127.0.0.1:8765`, auto-increments if busy) |
 | `watch` | Watch UI `.c/.h` files and re-render after a 300ms debounce |
 | `build` | Compile the host renderer only |
@@ -238,7 +238,7 @@ Architecture notes, module map, invariants, and maintainer guidelines are in [`d
 
 1. **Isolate hardware behind `ui_port`:** declare business APIs in `components/ui_port/include/ui_port.h`, implement firmware logic in `components/ui_port/ui_port_impl.c`, and put PC preview stubs inside `#ifdef LVGLUI_HOST` in `<uiDir>/src/ui_port_stub.c`. **Never** put `ui_port_impl.c` under `main/` (single-pass static-lib linking causes `undefined reference`).
 2. **Keep UI sources pure:** `.c` files under `<uiDir>` include only LVGL and UI headers (no `driver/`, `esp_`, or `freertos/`). Give interactive widgets names with `lv_obj_set_name()` so tree checks and `@name` gestures work reliably.
-3. **Current scope:** Windows 10/11 + ESP-IDF 5.x/6.x + LVGL 9.x + **16-bit RGB565**. It does not pull LVGL components or build display/touch BSPs; the live `preview` window handles viewing and wheel scrolling only (clicks/gestures run in headless `render`).
+3. **Current scope:** Windows 10/11 + ESP-IDF 5.x/6.x + LVGL 9.x + **16-bit RGB565**. It does not pull LVGL components or build display/touch BSPs. The live `preview` window supports left-click, long-press, slider/list dragging, and wheel scrolling (drag the title bar, right/middle button, or `Alt+Left` to move the window); scripted multi-step gestures and `@name` assertions run in headless `render`.
 4. **No flashing, no serial ports:** there is no `flash` command and no access to serial ports, eFuse, or partition tables — flashing firmware is always a manual step (`idf.py -p <PORT> flash`).
 
 ---

@@ -40,6 +40,38 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
   }
 });
 
+test('host ABI declares and exports ui_pointer_event alongside existing symbols', () => {
+  const toolDir = path.resolve(import.meta.dirname, '../..');
+  const def = fs.readFileSync(path.join(toolDir, 'host/ui.def'), 'utf8');
+  const exports = def
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('LIBRARY') && !line.startsWith('EXPORTS') && !line.startsWith(';'));
+
+  assert.deepEqual(exports, [
+    'ui_attach',
+    'ui_tick',
+    'ui_pixels',
+    'ui_detach',
+    'ui_page_total',
+    'ui_page_name_at',
+    'ui_set_page',
+    'ui_page_index',
+    'ui_goto_page',
+    'ui_scroll',
+    'ui_wheel',
+    'ui_pointer_event',
+    'ui_mem_info',
+  ]);
+
+  const header = fs.readFileSync(path.join(toolDir, 'host/ui_host.h'), 'utf8');
+  assert.match(header, /UI_EXPORT\s+int\s+ui_pointer_event\s*\(\s*int\s+x\s*,\s*int\s+y\s*,\s*int\s+pressed\s*\)\s*;/);
+
+  const preview = fs.readFileSync(path.join(toolDir, 'host/preview_main.c'), 'utf8');
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_pointer_event"\s*\)/);
+  assert.doesNotMatch(preview, /if\s*\(\s*hit\s*==\s*HTCLIENT\s*\)\s*hit\s*=\s*HTCAPTION/);
+});
+
 test('previewArgs builds the full parameterized command line', () => {
   const ctx = projectCtx();
 

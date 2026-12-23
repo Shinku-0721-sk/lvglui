@@ -72,6 +72,12 @@ UI_EXPORT int         ui_scroll(const char *spec);
  * pixel deltas. Returns 0 when something moved, -1 when nothing there
  * scrolls. */
 UI_EXPORT int         ui_wheel(int x, int y, int dx, int dy);
+/* Live preview pointer event: deliver (x, y) in LVGL logical pixels with
+ * pressed=1 (down/drag) or pressed=0 (up/hover). Coordinates are clamped to
+ * [0, width-1] x [0, height-1]. Edge transitions dispatch immediately so a
+ * fast click within one frame is never dropped. Returns 0 on success, -1 when
+ * not attached or pointer creation fails. */
+UI_EXPORT int         ui_pointer_event(int x, int y, int pressed);
 
 /* Resolved screen coordinates for one gesture step. */
 typedef struct {

@@ -54,7 +54,15 @@ static int                    (*p_page_index)(const char *);
 static int                    (*p_set_page)(int);
 static int                    (*p_goto_page)(int);
 static int                    (*p_scroll)(int, int, int, int);
+static int                    (*p_pointer)(int, int, int);
 static int                    (*p_mem)(char *, int);
+
+static int   g_ptr_down;
+static int   g_ptr_last_x;
+static int   g_ptr_last_y;
+static int   g_win_dragging;
+static POINT g_win_drag_start;
+static POINT g_win_origin;
 
 /* Page navigation (optional ui_page_* contract). g_page_index -1 means the
  * entry function chose the screen; names are kept in UTF-8 for the ABI. */
@@ -670,7 +678,7 @@ static void set_title(const wchar_t *state)
             wcsncat(page, L"  [PgUp/PgDn]", 191 - wcslen(page));
         }
     }
-    swprintf(title, 400, L"LVGL Preview %dx%d  -  %ls%ls  (Esc to quit)%ls",
+    swprintf(title, 400, L"LVGL Preview %dx%d  -  %ls%ls  (Esc quit, RMB drag move)%ls",
              g_w, g_h, g_title_state, page, g_topmost ? L"  [topmost]" : L"");
     if(g_hwnd) SetWindowTextW(g_hwnd, title);
 }
@@ -737,16 +745,64 @@ static void step_page(int delta)
     goto_page(next);
 }
 
+/* ---- pointer & window drag helpers ----------------------------------- */
+static void release_pointer(void)
+{
+    if(!g_ptr_down) return;
+    g_ptr_down = 0;
+    if(p_pointer) p_pointer(g_ptr_last_x, g_ptr_last_y, 0);
+    if(g_hwnd && GetCapture() == g_hwnd) ReleaseCapture();
+    if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static void refresh_now(HWND hwnd)
+{
+    if(p_tick) p_tick(0);
+    if(hwnd) InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void start_window_drag(HWND hwnd)
+{
+    RECT wr;
+    if(g_ptr_down || g_win_dragging) return;
+    if(!GetWindowRect(hwnd, &wr)) return;
+    if(!GetCursorPos(&g_win_drag_start)) return;
+    g_win_origin.x = wr.left;
+    g_win_origin.y = wr.top;
+    g_win_dragging = 1;
+    SetCapture(hwnd);
+}
+
+static void update_window_drag(HWND hwnd)
+{
+    POINT cur;
+    if(!g_win_dragging || !GetCursorPos(&cur)) return;
+    SetWindowPos(hwnd, NULL,
+                 g_win_origin.x + (cur.x - g_win_drag_start.x),
+                 g_win_origin.y + (cur.y - g_win_drag_start.y),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void end_window_drag(void)
+{
+    if(!g_win_dragging) return;
+    g_win_dragging = 0;
+    if(g_hwnd && GetCapture() == g_hwnd) ReleaseCapture();
+    save_window_pos();
+}
+
 /* ---- DLL lifecycle --------------------------------------------------- */
 static void unload_ui(void)
 {
+    release_pointer();
     if(g_dll) {
         if(p_detach) p_detach();
         FreeLibrary(g_dll);
         g_dll = NULL;
         p_attach = NULL; p_tick = NULL; p_pixels = NULL; p_detach = NULL;
         p_page_total = NULL; p_page_name = NULL; p_page_index = NULL;
-        p_set_page = NULL; p_goto_page = NULL; p_scroll = NULL; p_mem = NULL;
+        p_set_page = NULL; p_goto_page = NULL; p_scroll = NULL; p_pointer = NULL;
+        p_mem = NULL;
         g_page_total = 0;
     }
     if(g_live_path[0]) {
@@ -798,19 +854,28 @@ static int load_ui(void)
         return -1;
     }
 
-    /* The page exports are optional: a ui.dll built without the multi-page
-       contract simply has no pages, and the window keeps its old behaviour. */
-    p_page_total = (int (*)(void))          GetProcAddress(lib, "ui_page_total");
-    p_page_name  = (const char *(*)(int))   GetProcAddress(lib, "ui_page_name_at");
-    p_page_index = (int (*)(const char *))  GetProcAddress(lib, "ui_page_index");
-    p_set_page   = (int (*)(int))           GetProcAddress(lib, "ui_set_page");
-    p_goto_page  = (int (*)(int))           GetProcAddress(lib, "ui_goto_page");
-    p_scroll     = (int (*)(int, int, int, int)) GetProcAddress(lib, "ui_wheel");
-    p_mem        = (int (*)(char *, int))   GetProcAddress(lib, "ui_mem_info");
+    int (*page_total)(void);
+    const char *(*page_name)(int);
+    int (*page_index_fn)(const char *);
+    int (*set_page)(int);
+    int (*goto_page_fn)(int);
+    int (*scroll)(int, int, int, int);
+    int (*pointer)(int, int, int);
+    int (*mem)(char *, int);
+    /* The page and input exports are optional: an older ui.dll built without
+       them simply omits those features and keeps working without crashing. */
+    page_total    = (int (*)(void))               GetProcAddress(lib, "ui_page_total");
+    page_name     = (const char *(*)(int))        GetProcAddress(lib, "ui_page_name_at");
+    page_index_fn = (int (*)(const char *))       GetProcAddress(lib, "ui_page_index");
+    set_page      = (int (*)(int))                GetProcAddress(lib, "ui_set_page");
+    goto_page_fn  = (int (*)(int))                GetProcAddress(lib, "ui_goto_page");
+    scroll        = (int (*)(int, int, int, int)) GetProcAddress(lib, "ui_wheel");
+    pointer       = (int (*)(int, int, int))      GetProcAddress(lib, "ui_pointer_event");
+    mem           = (int (*)(char *, int))        GetProcAddress(lib, "ui_mem_info");
 
     /* Resolve the page before attach so the very first screen is the one the
        user asked for; on hot reload the page they are looking at wins. */
-    total = p_page_total ? p_page_total() : 0;
+    total = page_total ? page_total() : 0;
     initial = (g_dll == NULL);
     requested = -1;
     if(g_page_request[0]) {
@@ -824,12 +889,12 @@ static int load_ui(void)
             else {
                 char name[160];
                 wide_to_utf8(g_page_request, name, sizeof(name));
-                requested = p_page_index ? p_page_index(name) : -1;
+                requested = page_index_fn ? page_index_fn(name) : -1;
             }
         }
     }
     else if(g_page_index >= 0 && total > 0) {
-        if(g_page_name[0] && p_page_index) requested = p_page_index(g_page_name);
+        if(g_page_name[0] && page_index_fn) requested = page_index_fn(g_page_name);
         if(requested < 0 && g_page_index < total) requested = g_page_index;
     }
 
@@ -838,7 +903,7 @@ static int load_ui(void)
         printf("[host] unknown page \"%ls\" - this UI has %d page(s)\n",
                g_page_request, total);
         for(i = 0; i < total; ++i) {
-            const char *name = p_page_name ? p_page_name(i) : NULL;
+            const char *name = page_name ? page_name(i) : NULL;
             printf("  [%d] %s\n", i, name ? name : "?");
         }
         /* A typo on the command line is a hard error; a page that vanished
@@ -847,7 +912,7 @@ static int load_ui(void)
             wchar_t state[128];
             swprintf(state, 128, L"unknown page \"%ls\"", g_page_request);
             for(i = 0; i < total; ++i) {
-                const char *pname = p_page_name ? p_page_name(i) : NULL;
+                const char *pname = page_name ? page_name(i) : NULL;
                 if(pname && pname[0]) {
                     wchar_t wide_name[32];
                     utf8_to_wide(pname, wide_name, 32);
@@ -865,7 +930,7 @@ static int load_ui(void)
         }
         requested = -1;
     }
-    if(requested >= 0 && p_set_page) p_set_page(requested);
+    if(requested >= 0 && set_page) set_page(requested);
 
     if(attach(g_w, g_h) != 0) {
         printf("[host] ui_attach failed; keeping the previous UI\n");
@@ -874,11 +939,9 @@ static int load_ui(void)
         return -1;
     }
 
-    log_memory();
-
     g_page_total = total;
     if(requested >= 0) {
-        const char *name = p_page_name ? p_page_name(requested) : NULL;
+        const char *name = page_name ? page_name(requested) : NULL;
         g_page_index = requested;
         if(name && name[0]) snprintf(g_page_name, sizeof(g_page_name), "%s", name);
         else g_page_name[0] = 0;
@@ -886,7 +949,7 @@ static int load_ui(void)
     else if(total > 0) {
         /* 模板工程的入口屏就是第 0 页（ui_start -> ui_page_show(0)）；把它
            当作当前页，第一次按 → 才会去第 1 页，而不是把首页重建一遍。 */
-        const char *name = p_page_name ? p_page_name(0) : NULL;
+        const char *name = page_name ? page_name(0) : NULL;
         g_page_index = 0;
         if(name && name[0]) snprintf(g_page_name, sizeof(g_page_name), "%s", name);
         else g_page_name[0] = 0;
@@ -896,7 +959,9 @@ static int load_ui(void)
         g_page_name[0] = 0;
     }
 
-    /* The new engine is up. Tear the old one down before swapping pointers. */
+    /* The new engine is up. Release any active pointer press and tear the old
+       one down before swapping pointers. */
+    release_pointer();
     if(g_dll) {
         if(p_detach) p_detach();
         FreeLibrary(g_dll);
@@ -909,6 +974,15 @@ static int load_ui(void)
     p_tick = tick;
     p_pixels = pixels;
     p_detach = detach;
+    p_page_total = page_total;
+    p_page_name = page_name;
+    p_page_index = page_index_fn;
+    p_set_page = set_page;
+    p_goto_page = goto_page_fn;
+    p_scroll = scroll;
+    p_pointer = pointer;
+    p_mem = mem;
+    log_memory();
     g_loaded_stamp = dll_stamp();
     InvalidateRect(g_hwnd, NULL, FALSE);
     return 0;
@@ -1169,16 +1243,78 @@ static void poll_files(void)
     }
 }
 
-/* ---- painting -------------------------------------------------------- */
+/* ---- painting & coordinate mapping ----------------------------------- */
+static int get_paint_rect(HWND hwnd, int fb_w, int fb_h,
+                          int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    RECT rc;
+    int cw, ch, dw, dh;
+    if(!hwnd || fb_w <= 0 || fb_h <= 0) return -1;
+    if(!GetClientRect(hwnd, &rc)) return -1;
+    cw = rc.right - rc.left;
+    ch = rc.bottom - rc.top;
+    if(cw <= 0 || ch <= 0) return -1;
+
+    if((long long)cw * fb_h <= (long long)ch * fb_w) {
+        dw = cw;
+        dh = (int)(((long long)cw * fb_h + fb_w / 2) / fb_w);
+    }
+    else {
+        dh = ch;
+        dw = (int)(((long long)ch * fb_w + fb_h / 2) / fb_h);
+    }
+    if(dw < 1) dw = 1;
+    if(dh < 1) dh = 1;
+
+    *out_x = (cw - dw) / 2;
+    *out_y = (ch - dh) / 2;
+    *out_w = dw;
+    *out_h = dh;
+    return 0;
+}
+
+static int client_to_lvgl(HWND hwnd, int cx, int cy, int clamp, int *lx, int *ly)
+{
+    int dx, dy, dw, dh;
+    int rx, ry, x, y;
+    if(!lx || !ly || g_w <= 0 || g_h <= 0) return 0;
+    if(get_paint_rect(hwnd, g_w, g_h, &dx, &dy, &dw, &dh) != 0) return 0;
+
+    rx = cx - dx;
+    ry = cy - dy;
+    if(!clamp && (rx < 0 || rx >= dw || ry < 0 || ry >= dh)) return 0;
+
+    if(rx < 0) rx = 0;
+    else if(rx >= dw) rx = dw - 1;
+    if(ry < 0) ry = 0;
+    else if(ry >= dh) ry = dh - 1;
+
+    x = (int)(((long long)rx * g_w) / dw);
+    y = (int)(((long long)ry * g_h) / dh);
+    if(x < 0) x = 0;
+    else if(x >= g_w) x = g_w - 1;
+    if(y < 0) y = 0;
+    else if(y >= g_h) y = g_h - 1;
+
+    *lx = x;
+    *ly = y;
+    return 1;
+}
+
 static void paint(HWND hwnd)
 {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    int w = g_w, h = g_h;
+    int drawn = 0;
+
+    GetClientRect(hwnd, &rc);
     if(p_pixels) {
-        int w = g_w, h = g_h;
         uint32_t ver = 0;
         const uint16_t *px = (const uint16_t *)p_pixels(&w, &h, &ver);
-        if(px && g_dib_bits) {
+        if(px && g_dib_bits && get_paint_rect(hwnd, w, h, &dx, &dy, &dw, &dh) == 0) {
             uint32_t *dst = (uint32_t *)g_dib_bits;
             for(int i = 0; i < w * h; ++i) {
                 uint16_t p = px[i];
@@ -1188,8 +1324,33 @@ static void paint(HWND hwnd)
                 b = (b << 3) | (b >> 2);
                 dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
             }
-            StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h,
+            SetStretchBltMode(hdc, COLORONCOLOR);
+            StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, w, h,
                           g_dib_bits, &g_bmi, DIB_RGB_COLORS, SRCCOPY);
+            drawn = 1;
+        }
+    }
+
+    if(!drawn) {
+        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    }
+    else {
+        HBRUSH bg = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        if(dy > 0) {
+            RECT top = { rc.left, rc.top, rc.right, dy };
+            FillRect(hdc, &top, bg);
+        }
+        if(dy + dh < rc.bottom) {
+            RECT bot = { rc.left, dy + dh, rc.right, rc.bottom };
+            FillRect(hdc, &bot, bg);
+        }
+        if(dx > 0) {
+            RECT left = { rc.left, dy, dx, dy + dh };
+            FillRect(hdc, &left, bg);
+        }
+        if(dx + dw < rc.right) {
+            RECT right = { dx + dw, dy, rc.right, dy + dh };
+            FillRect(hdc, &right, bg);
         }
     }
     EndPaint(hwnd, &ps);
@@ -1200,39 +1361,123 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch(msg) {
         case WM_PAINT:  paint(hwnd); return 0;
         case WM_ERASEBKGND: return 1;
+        case WM_SIZE:
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         case WM_DESTROY: save_window_pos(); PostQuitMessage(0); return 0;
         case WM_EXITSIZEMOVE: save_window_pos(); break;
         case WM_NCLBUTTONDOWN: case WM_NCLBUTTONUP:
-        case WM_LBUTTONDOWN: case WM_LBUTTONUP:
         case WM_ENTERSIZEMOVE: case WM_MOVING: case WM_SIZING:
             dbg("msg=0x%04X wp=%llu lp=%lld cursor=%ld,%ld",
                 msg, (unsigned long long)wp, (long long)lp,
                 (long)(short)LOWORD(lp), (long)(short)HIWORD(lp));
             break;
-        case WM_NCHITTEST: {
-            /* Dragging the canvas is the intuitive way to move a 240x320
-             * window, and 1.x has no clickable widgets to steal the press
-             * from. Frame edges still resize through DefWindowProc. */
-            LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
-            if(hit == HTCLIENT) hit = HTCAPTION;
-            return hit;
+        case WM_LBUTTONDOWN: {
+            int cx = (int)(short)LOWORD(lp);
+            int cy = (int)(short)HIWORD(lp);
+            int lx, ly;
+            dbg("msg=0x%04X wp=%llu lp=%lld cursor=%d,%d",
+                msg, (unsigned long long)wp, (long long)lp, cx, cy);
+            if(GetKeyState(VK_MENU) & 0x8000) {
+                start_window_drag(hwnd);
+                return 0;
+            }
+            if(p_pointer && client_to_lvgl(hwnd, cx, cy, 0, &lx, &ly)) {
+                g_ptr_down = 1;
+                g_ptr_last_x = lx;
+                g_ptr_last_y = ly;
+                SetCapture(hwnd);
+                p_pointer(lx, ly, 1);
+                refresh_now(hwnd);
+            }
+            return 0;
         }
+        case WM_MOUSEMOVE: {
+            int cx = (int)(short)LOWORD(lp);
+            int cy = (int)(short)HIWORD(lp);
+            int lx, ly;
+            if(g_win_dragging) {
+                update_window_drag(hwnd);
+                return 0;
+            }
+            if(g_ptr_down) {
+                if(p_pointer && client_to_lvgl(hwnd, cx, cy, 1, &lx, &ly)) {
+                    g_ptr_last_x = lx;
+                    g_ptr_last_y = ly;
+                    p_pointer(lx, ly, 1);
+                    refresh_now(hwnd);
+                }
+                return 0;
+            }
+            if(p_pointer && client_to_lvgl(hwnd, cx, cy, 0, &lx, &ly)) {
+                g_ptr_last_x = lx;
+                g_ptr_last_y = ly;
+                p_pointer(lx, ly, 0);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            int cx = (int)(short)LOWORD(lp);
+            int cy = (int)(short)HIWORD(lp);
+            int lx, ly;
+            dbg("msg=0x%04X wp=%llu lp=%lld cursor=%d,%d",
+                msg, (unsigned long long)wp, (long long)lp, cx, cy);
+            if(g_win_dragging) {
+                end_window_drag();
+                return 0;
+            }
+            if(g_ptr_down) {
+                if(client_to_lvgl(hwnd, cx, cy, 1, &lx, &ly)) {
+                    g_ptr_last_x = lx;
+                    g_ptr_last_y = ly;
+                }
+                g_ptr_down = 0;
+                if(p_pointer) p_pointer(g_ptr_last_x, g_ptr_last_y, 0);
+                if(GetCapture() == hwnd) ReleaseCapture();
+                refresh_now(hwnd);
+            }
+            return 0;
+        }
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+            start_window_drag(hwnd);
+            return 0;
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP:
+            end_window_drag();
+            return 0;
+        case WM_CAPTURECHANGED:
+            if((HWND)lp != hwnd) {
+                release_pointer();
+                if(g_win_dragging) {
+                    g_win_dragging = 0;
+                    save_window_pos();
+                }
+            }
+            return 0;
+        case WM_KILLFOCUS:
+        case WM_CANCELMODE:
+            release_pointer();
+            end_window_drag();
+            break;
         case WM_MOUSEWHEEL: {
-            /* Wheel: hand the client point and pixel deltas to ui.dll, which
-             * hit-tests the deepest scrollable object and moves its offset.
-             * delta > 0 means "away from the user" (show earlier content),
-             * hence the negated dy. */
+            /* Wheel: hand the mapped LVGL point and pixel deltas to ui.dll,
+             * which hit-tests the deepest scrollable object and moves its
+             * offset. delta > 0 means "away from the user" (show earlier
+             * content), hence the negated dy. */
             POINT pt;
+            int lx, ly;
             pt.x = (short)LOWORD(lp);
             pt.y = (short)HIWORD(lp);
             ScreenToClient(hwnd, &pt);
-            if(p_scroll) {
+            if(p_scroll && client_to_lvgl(hwnd, pt.x, pt.y, 0, &lx, &ly)) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 int notches = delta / WHEEL_DELTA;
                 int step = 40;
                 if(notches == 0) notches = delta > 0 ? 1 : -1;
-                if(wp & MK_SHIFT) p_scroll(pt.x, pt.y, -notches * step, 0);
-                else p_scroll(pt.x, pt.y, 0, -notches * step);
+                if(wp & MK_SHIFT) p_scroll(lx, ly, -notches * step, 0);
+                else p_scroll(lx, ly, 0, -notches * step);
+                refresh_now(hwnd);
             }
             return 0;
         }
@@ -1471,7 +1716,7 @@ int wmain(int argc, wchar_t **argv)
             poll_files();
         }
         poll_env_capture();
-        Sleep(8);
+        Sleep(g_ptr_down ? 8 : 16);
     }
 done:
     g_building = 0;
