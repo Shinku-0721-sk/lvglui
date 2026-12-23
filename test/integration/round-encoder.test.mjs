@@ -312,43 +312,45 @@ test('round screen mask, round-clip diagnostics, keypad/encoder gestures and ui.
   assert.equal(mcpBody.meta.display.shape, 'round');
   assert.ok(mcpBody.diagnostics.warnings.some((w) => w.startsWith('[round-clip]') && w.includes('@lbl_corner')));
 
-  // 2. Build ui.dll and exercise exported ui_key_event / ui_encoder_event headlessly.
-  writeLvConf({ sdkconfig: ctx.sdkconfig, lvglDir: ctx.lvgl.dir, out: ctx.lvConfPath });
-  const tc = findToolchain({ root: ctx.root, config: ctx.config, idf: ctx.idf, env: process.env });
-  assert.ok(tc.ok, `toolchain unavailable: ${tc.problems?.join('; ')}`);
-  const build = buildHost({
-    ...ctx,
-    toolchain: {
-      kind: tc.kind, cc: tc.cc, ar: tc.ar, vcvars: tc.vcvars,
-      cmake: tc.cmake, ninja: tc.ninja, version: tc.version, target: tc.target,
-    },
-  }, { targets: ['ui', 'preview', 'shot'] });
-  assert.ok(build.ok, `buildHost failed:\n${build.stderr}`);
+  if (process.platform === 'win32') {
+    // 2. Build ui.dll and exercise exported ui_key_event / ui_encoder_event headlessly.
+    writeLvConf({ sdkconfig: ctx.sdkconfig, lvglDir: ctx.lvgl.dir, out: ctx.lvConfPath });
+    const tc = findToolchain({ root: ctx.root, config: ctx.config, idf: ctx.idf, env: process.env });
+    assert.ok(tc.ok, `toolchain unavailable: ${tc.problems?.join('; ')}`);
+    const build = buildHost({
+      ...ctx,
+      toolchain: {
+        kind: tc.kind, cc: tc.cc, ar: tc.ar, vcvars: tc.vcvars,
+        cmake: tc.cmake, ninja: tc.ninja, version: tc.version, target: tc.target,
+      },
+    }, { targets: ['ui', 'preview', 'shot'] });
+    assert.ok(build.ok, `buildHost failed:\n${build.stderr}`);
 
-  const dllPath = path.join(ctx.buildDir, 'ui.dll');
-  const previewExe = path.join(ctx.buildDir, 'preview.exe');
-  const shotExe = path.join(ctx.buildDir, 'shot.exe');
-  checkNoMinGwDllDeps(tc, [dllPath, previewExe, shotExe]);
+    const dllPath = path.join(ctx.buildDir, 'ui.dll');
+    const previewExe = path.join(ctx.buildDir, 'preview.exe');
+    const shotExe = path.join(ctx.buildDir, 'shot.exe');
+    checkNoMinGwDllDeps(tc, [dllPath, previewExe, shotExe]);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-round-probe-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
-  const probeC = path.join(tmpDir, 'probe.c');
-  const probeExe = path.join(tmpDir, 'probe.exe');
-  fs.writeFileSync(probeC, PROBE_C, 'ascii');
-  compileProbe(tc, probeC, probeExe, tmpDir);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-round-probe-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const probeC = path.join(tmpDir, 'probe.c');
+    const probeExe = path.join(tmpDir, 'probe.exe');
+    fs.writeFileSync(probeC, PROBE_C, 'ascii');
+    compileProbe(tc, probeC, probeExe, tmpDir);
 
-  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-  const cleanEnv = { ...process.env, PATH: `${path.join(sysRoot, 'System32')};${sysRoot}` };
-  const probeRun = spawnSync(probeExe, [dllPath], {
-    cwd: tmpDir,
-    env: cleanEnv,
-    encoding: 'utf8',
-    timeout: 60_000,
-    windowsHide: true,
-  });
-  assert.equal(probeRun.status, 0, `round probe failed:\nstdout: ${probeRun.stdout}\nstderr: ${probeRun.stderr}`);
-  const lastLine = String(probeRun.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
-  assert.match(lastLine, /^OK exports=17 s0=0 s1=2 s2=1 s3=3$/);
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const cleanEnv = { ...process.env, PATH: `${path.join(sysRoot, 'System32')};${sysRoot}` };
+    const probeRun = spawnSync(probeExe, [dllPath], {
+      cwd: tmpDir,
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    assert.equal(probeRun.status, 0, `round probe failed:\nstdout: ${probeRun.stdout}\nstderr: ${probeRun.stderr}`);
+    const lastLine = String(probeRun.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
+    assert.match(lastLine, /^OK exports=17 s0=0 s1=2 s2=1 s3=3$/);
+  }
 
   const defExports = fs.readFileSync(path.resolve(import.meta.dirname, '../../host/ui.def'), 'utf8')
     .split(/\r?\n/)

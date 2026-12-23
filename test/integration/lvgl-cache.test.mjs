@@ -182,12 +182,16 @@ test('shared precompiled lvgl.lib cache speeds up Project B and invalidates on s
     const treeB = JSON.parse(fs.readFileSync(bodyB.treePath, 'utf8'));
     assert.ok(treeB.nodes > 0 && treeB.truncated === false);
 
-    // Also verify full targets (ui.dll + preview.exe + shot.exe) link cleanly in IMPORTED mode.
+    // Also verify full targets link cleanly in IMPORTED mode.
     const buildB = runCliWithEnv(['build', '--project', projectB, '--json'], env);
     assert.equal(buildB.status, 0, `Project B build failed:\n${buildB.stdout}\n${buildB.stderr}`);
-    assert.equal(fs.existsSync(path.join(projectB, '.lvglui', 'build', 'ui.dll')), true);
-    assert.equal(fs.existsSync(path.join(projectB, '.lvglui', 'build', 'preview.exe')), true);
-    assert.equal(fs.existsSync(path.join(projectB, '.lvglui', 'build', 'shot.exe')), true);
+    if (process.platform === 'win32') {
+      assert.equal(fs.existsSync(path.join(projectB, '.lvglui', 'build', 'ui.dll')), true);
+      assert.equal(fs.existsSync(path.join(projectB, '.lvglui', 'build', 'preview.exe')), true);
+      assert.equal(fs.existsSync(path.join(projectB, '.lvglui', 'build', 'shot.exe')), true);
+    } else {
+      assert.equal(fs.existsSync(path.join(projectB, '.lvglui', 'build', 'shot')), true);
+    }
 
     // Zero-change re-render on Project B still hits Fast Skip.
     const skipB = runCliWithEnv(['render', '--project', projectB, '--frames', '1', '--json'], env);
@@ -195,16 +199,17 @@ test('shared precompiled lvgl.lib cache speeds up Project B and invalidates on s
     assert.equal(skipB.json().buildMs, 0, 'zero-change re-render must hit Fast Skip with prebuilt lvgl.lib');
 
     // Simulating LRU eviction of keyA from the global cache must NOT break Project B's
-    // localized prebuilt reference or its existing build.ninja / ui.dll rebuild path.
+    // localized prebuilt reference or its existing build.ninja rebuild path.
     fs.rmSync(path.join(lvglCacheRoot, keyA), { recursive: true, force: true });
     assert.equal(fs.existsSync(path.join(lvglCacheRoot, keyA)), false);
     assert.equal(fs.existsSync(expectedLocalPath), true);
-    const uiNinja = spawnSync(tc.ninja, ['-C', path.join(projectB, '.lvglui', 'build'), 'ui'], {
+    const rebuildTarget = process.platform === 'win32' ? 'ui' : 'shot';
+    const uiNinja = spawnSync(tc.ninja, ['-C', path.join(projectB, '.lvglui', 'build'), rebuildTarget], {
       encoding: 'utf8',
       timeout: 60_000,
       windowsHide: true,
     });
-    assert.equal(uiNinja.status, 0, `ninja ui failed after global cache eviction:\n${uiNinja.stdout}\n${uiNinja.stderr}`);
+    assert.equal(uiNinja.status, 0, `ninja ${rebuildTarget} failed after global cache eviction:\n${uiNinja.stdout}\n${uiNinja.stderr}`);
 
     // 3. Modify Project B's sdkconfig to change lv_conf.h -> miss, stale cache cleared, source rebuild.
     const sdkPath = path.join(projectB, 'sdkconfig');

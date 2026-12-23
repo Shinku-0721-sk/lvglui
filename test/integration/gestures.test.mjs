@@ -16,6 +16,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 
+import { shotExeName } from '../../core/platform.mjs';
 import { ensureFixture, runCli } from './helpers/fixture.mjs';
 
 const fx = ensureFixture('gestures');
@@ -64,7 +65,7 @@ function render(outDir, extra, { build = false } = {}) {
 }
 
 function ensureBuilt() {
-  if (fs.existsSync(path.join(fx.buildDir, 'shot.exe'))) return;
+  if (fs.existsSync(path.join(fx.buildDir, shotExeName()))) return;
   const built = runCli(['build', '--project', fx.projectDir, '--width', '240', '--height', '320']);
   assert.equal(built.status, 0, `warm build failed\nexit ${built.status}\n${built.stdout}\n${built.stderr}`);
 }

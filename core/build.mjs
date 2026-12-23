@@ -37,9 +37,11 @@ import {
   materializeLvglCacheLib,
   storeLvglCache,
 } from './lvglcache.mjs';
+import { lvglLibName, pathListSeparator } from './platform.mjs';
 
 const MAX_BUFFER = 32 * 1024 * 1024;
-const DEFAULT_TARGETS = ['ui', 'shot', 'preview'];
+const DEFAULT_TARGETS_WIN32 = ['ui', 'shot', 'preview'];
+const DEFAULT_TARGETS_POSIX = ['shot'];
 
 const CMakeEntries = [
   ['LVGLUI_TOOL_DIR', 'toolDir', 'PATH'],
@@ -259,19 +261,58 @@ function cacheValues(values, buildDir) {
   };
 }
 
-function expectedCCompiler(values, buildDir) {
+function expectedCCompiler(values, buildDir, platform = process.platform) {
   if (values.toolchainKind === 'msvc') return '';
-  if (values.toolchainKind === 'zig') return path.join(buildDir, 'zig-cc.cmd');
+  if (values.toolchainKind === 'zig') {
+    return path.join(buildDir, platform === 'win32' ? 'zig-cc.cmd' : 'zig-cc.sh');
+  }
   return values.cc;
 }
 
-function writeZigWrappers(buildDir, zigPath) {
+function shQuote(value, label) {
+  const s = String(value);
+  if (s.includes('\r') || s.includes('\n')) {
+    throw new Error(`writeBuildScript: ${label} must not contain a newline`);
+  }
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+function writeExecutableIfChanged(filePath, content) {
+  const res = writeIfChanged(filePath, content);
+  try { fs.chmodSync(filePath, 0o755); } catch { /* Windows ignores POSIX exec bit */ }
+  return res;
+}
+
+function writeZigWrappers(buildDir, zigPath, platform = process.platform) {
+  if (platform !== 'win32') {
+    const quoted = shQuote(zigPath, 'toolchain.cc');
+    const ccSh = path.join(buildDir, 'zig-cc.sh');
+    const arSh = path.join(buildDir, 'zig-ar.sh');
+    writeExecutableIfChanged(ccSh, `#!/usr/bin/env sh\nexec ${quoted} cc "$@"\n`);
+    writeExecutableIfChanged(arSh, `#!/usr/bin/env sh\nexec ${quoted} ar "$@"\n`);
+    return { ccCmd: ccSh, arCmd: arSh };
+  }
   const quoted = cmdQuote(zigPath, 'toolchain.cc');
   const ccCmd = path.join(buildDir, 'zig-cc.cmd');
   const arCmd = path.join(buildDir, 'zig-ar.cmd');
   writeIfChanged(ccCmd, `@echo off\r\n@chcp 65001 >nul\r\n${quoted} cc %*\r\n`);
   writeIfChanged(arCmd, `@echo off\r\n@chcp 65001 >nul\r\n${quoted} ar %*\r\n`);
   return { ccCmd, arCmd };
+}
+
+function renderBuildSh(values, buildDir, cacheScript) {
+  const ccDir = path.dirname(values.cc);
+  const lines = [
+    '#!/usr/bin/env sh',
+    'set -e',
+    `export PATH=${shQuote(ccDir, 'toolchain.cc')}:"$PATH"`,
+    `${shQuote(values.cmake, 'toolchain.cmake')} -S ${shQuote(values.toolDir, 'toolDir')}`
+      + ` -B ${shQuote(buildDir, 'buildDir')} -G Ninja`
+      + ` -DCMAKE_MAKE_PROGRAM=${shQuote(values.ninja, 'toolchain.ninja')}`
+      + ` -C ${shQuote(cacheScript, 'cacheScript')}`,
+    `${shQuote(values.cmake, 'toolchain.cmake')} --build ${shQuote(buildDir, 'buildDir')} --target shot`,
+  ];
+  return `${lines.join('\n')}\n`;
 }
 
 function renderUiScript(values, buildDir) {
@@ -289,16 +330,17 @@ function renderUiScript(values, buildDir) {
   return `${lines.join('\r\n')}\r\n`;
 }
 
-function renderCache(values, buildDir) {
+function renderCache(values, buildDir, platform = process.platform) {
   const mapped = cacheValues(values, buildDir);
   const lines = CMakeEntries.map(([name, key, type]) => (
     `set(${name} ${cmakeQuote(mapped[key], key)} CACHE ${type} "")`
   ));
   if (values.toolchainKind !== 'msvc') {
-    const compiler = expectedCCompiler(values, buildDir);
+    const compiler = expectedCCompiler(values, buildDir, platform);
     lines.push(`set(CMAKE_C_COMPILER ${cmakeQuote(compiler, 'toolchain.cc')} CACHE FILEPATH "")`);
     if (values.toolchainKind === 'zig') {
-      lines.push(`set(CMAKE_AR ${cmakeQuote(path.join(buildDir, 'zig-ar.cmd'), 'toolchain.ar')} CACHE FILEPATH "")`);
+      const arName = platform === 'win32' ? 'zig-ar.cmd' : 'zig-ar.sh';
+      lines.push(`set(CMAKE_AR ${cmakeQuote(path.join(buildDir, arName), 'toolchain.ar')} CACHE FILEPATH "")`);
     } else if (values.ar) {
       lines.push(`set(CMAKE_AR ${cmakeQuote(values.ar, 'toolchain.ar')} CACHE FILEPATH "")`);
     }
@@ -312,7 +354,8 @@ function renderCache(values, buildDir) {
  */
 export function expectedCacheScript(ctx, options = {}) {
   const values = readCtx(ctx, options);
-  return renderCache(values, values.buildDir);
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
+  return renderCache(values, values.buildDir, platform);
 }
 
 function renderScript(values, buildDir, cacheScript) {
@@ -432,10 +475,13 @@ function isCmakeCacheStale(buildDir, values, options = {}) {
     const match = content.match(new RegExp(`^${key}:[^=]+=(.*)$`, 'm'));
     return match ? match[1].trim() : null;
   };
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
   const samePath = (actual, expected) => {
     if (actual === null) return true;
     if (actual === '' || expected === '') return actual === expected;
-    return path.resolve(actual).toLowerCase() === path.resolve(expected).toLowerCase();
+    const a = path.resolve(actual);
+    const b = path.resolve(expected);
+    return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
   };
   const sameValue = (actual, expected) => actual === null || actual === expected;
   const PATH_TYPES = new Set(['PATH', 'FILEPATH']);
@@ -454,7 +500,7 @@ function isCmakeCacheStale(buildDir, values, options = {}) {
     if (actual === null || !same(actual, mapped[key])) return true;
   }
   if (values.toolchainKind !== 'msvc' && !ignore.has('CMAKE_C_COMPILER')) {
-    const expectedCc = expectedCCompiler(values, values.buildDir);
+    const expectedCc = expectedCCompiler(values, values.buildDir, platform);
     const actualCc = value('CMAKE_C_COMPILER');
     if (actualCc !== null && !samePath(actualCc, expectedCc)) return true;
   }
@@ -462,6 +508,7 @@ function isCmakeCacheStale(buildDir, values, options = {}) {
 }
 
 export function writeBuildScript(ctx, options = {}) {
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
   let effectiveOptions = options;
   const hasExplicitPrebuilt = typeof options?.prebuiltLvgl === 'string' || typeof ctx?.prebuiltLvgl === 'string';
   if (!hasExplicitPrebuilt && typeof ctx?.buildDir === 'string' && ctx.buildDir !== '') {
@@ -475,16 +522,23 @@ export function writeBuildScript(ctx, options = {}) {
   }
   const values = readCtx(ctx, effectiveOptions);
   const cacheScript = path.join(values.buildDir, 'lvglui.cmake');
+
+  const cacheCleared = clearStaleCmakeCache(values.buildDir, values, platform);
+  if (values.toolchainKind === 'zig') {
+    writeZigWrappers(values.buildDir, values.cc, platform);
+  }
+  const cacheWrite = writeIfChanged(cacheScript, renderCache(values, values.buildDir, platform));
+
+  if (platform !== 'win32') {
+    const script = path.join(values.buildDir, 'build.sh');
+    writeExecutableIfChanged(script, renderBuildSh(values, values.buildDir, cacheScript));
+    return { script, cacheScript, uiScript: null, cacheCleared, cacheChanged: cacheWrite.changed };
+  }
+
   const script = path.join(values.buildDir, 'build.cmd');
   const uiScript = values.toolchainKind !== 'msvc'
     ? path.join(values.buildDir, 'build-ui.cmd')
     : null;
-
-  const cacheCleared = clearStaleCmakeCache(values.buildDir, values);
-  if (values.toolchainKind === 'zig') {
-    writeZigWrappers(values.buildDir, values.cc);
-  }
-  const cacheWrite = writeIfChanged(cacheScript, renderCache(values, values.buildDir));
   writeIfChanged(script, renderScript(values, values.buildDir, cacheScript));
   if (uiScript) {
     writeIfChanged(uiScript, renderUiScript(values, values.buildDir));
@@ -499,8 +553,8 @@ export function writeBuildScript(ctx, options = {}) {
 // Debug cache) also leaves values that -C cannot override after the first
 // configure. Clear only generated CMake/Ninja state when any of those inputs
 // differs; keep lv_conf.h (written before buildHost) and the build log.
-function clearStaleCmakeCache(buildDir, values) {
-  if (!isCmakeCacheStale(buildDir, values)) return false;
+function clearStaleCmakeCache(buildDir, values, platform = process.platform) {
+  if (!isCmakeCacheStale(buildDir, values, { platform })) return false;
 
   for (const name of [
     'CMakeCache.txt',
@@ -538,11 +592,12 @@ export function buildErrors(result) {
   return text ? [text] : [];
 }
 
-function normalizeTargets(targets) {
+function normalizeTargets(targets, platform = process.platform) {
   const list = Array.isArray(targets)
     ? targets.filter((entry) => typeof entry === 'string' && entry.trim() !== '')
     : [];
-  if (list.length === 0) return [...DEFAULT_TARGETS];
+  const defaults = platform === 'win32' ? DEFAULT_TARGETS_WIN32 : DEFAULT_TARGETS_POSIX;
+  if (list.length === 0) return [...defaults];
   return [...new Set(list)];
 }
 
@@ -601,7 +656,8 @@ export function buildHost(ctx, options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const injectedRun = typeof opts.run === 'function' ? opts.run : null;
   const env = isPlainObject(opts.env) ? opts.env : process.env;
-  const targets = normalizeTargets(opts.targets);
+  const platform = typeof opts.platform === 'string' ? opts.platform : process.platform;
+  const targets = normalizeTargets(opts.targets, platform);
   const forceConfigure = opts.forceConfigure === true;
 
   // Serialize with any other lvglui process (a second CLI/MCP call, or the
@@ -711,7 +767,7 @@ export function buildHost(ctx, options = {}) {
   // - Cold build, stale cache, or existing prebuilt build: compute the strong
   //   cache key (which hashes the current `lv_conf.h`, LVGL sources, compiler
   //   binary, toolchain kind and FreeType config) and look it up.
-  const localLvglLibName = isMsvc ? 'lvgl.lib' : 'liblvgl.a';
+  const localLvglLibName = lvglLibName(baseValues.toolchainKind, platform);
   const localLvglLib = path.join(buildDir, localLvglLibName);
   const lvConfPath = typeof ctx?.lvConfPath === 'string' && ctx.lvConfPath !== ''
     ? path.resolve(ctx.lvConfPath)
@@ -727,6 +783,7 @@ export function buildHost(ctx, options = {}) {
     const existingPrebuilt = readCacheEntry(buildDir, 'LVGLUI_PREBUILT_LVGL');
     const otherStale = isCmakeCacheStale(buildDir, baseValues, {
       ignoreKeys: ['LVGLUI_PREBUILT_LVGL'],
+      platform,
     });
     const isWarmLocal = !forceConfigure
       && hasBuildNinja
@@ -776,7 +833,7 @@ export function buildHost(ctx, options = {}) {
 
   let prepared;
   try {
-    prepared = writeBuildScript(ctx, { prebuiltLvgl });
+    prepared = writeBuildScript(ctx, { prebuiltLvgl, platform });
   } catch (e) {
     return {
       ok: false,
@@ -801,7 +858,7 @@ export function buildHost(ctx, options = {}) {
     let configureStamp = null;
     let configureStampPresent = false;
     try {
-      const cacheText = renderCache(attemptValues, attemptValues.buildDir);
+      const cacheText = renderCache(attemptValues, attemptValues.buildDir, platform);
       configureStamp = computeConfigureStamp(attemptValues, ctx, cacheText);
     } catch {
       configureStamp = null;
@@ -822,8 +879,11 @@ export function buildHost(ctx, options = {}) {
           break;
         }
       }
-      const nextPath = existingPath ? `${ccDir};${existingPath}` : ccDir;
-      const childEnv = mergeEnv(env, {}, { PATH: nextPath, TMP: tmpDir, TEMP: tmpDir });
+      const pathSep = pathListSeparator(platform);
+      const nextPath = existingPath ? `${ccDir}${pathSep}${existingPath}` : ccDir;
+      const childEnv = platform === 'win32'
+        ? mergeEnv(env, {}, { PATH: nextPath, TMP: tmpDir, TEMP: tmpDir })
+        : mergeEnv(env, {}, { PATH: nextPath, TMPDIR: tmpDir });
       try {
         fs.mkdirSync(tmpDir, { recursive: true });
       } catch {
@@ -1047,7 +1107,7 @@ export function buildHost(ctx, options = {}) {
     prebuiltLvgl = '';
     cacheStatus = 'fallback';
     try {
-      prepared = writeBuildScript(ctx, { prebuiltLvgl: '' });
+      prepared = writeBuildScript(ctx, { prebuiltLvgl: '', platform });
       values = readCtx(ctx, { prebuiltLvgl: '' });
       const retry = runBuildAttempt(prepared, values, true);
       const note = '\n[lvglui] prebuilt lvgl.lib build failed; invalidated cache and retried from source\n\n';
@@ -1094,7 +1154,7 @@ export function buildHost(ctx, options = {}) {
   // the next render cannot skip a build with a stale shot.exe.
   try {
     if (ok && values && targets.includes('shot')) {
-      const cacheText = renderCache(values, values.buildDir);
+      const cacheText = renderCache(values, values.buildDir, platform);
       const stampCtx = {
         ...ctx,
         buildDir,
@@ -1112,6 +1172,7 @@ export function buildHost(ctx, options = {}) {
         cacheScriptPath: prepared.cacheScript,
         prebuiltLvgl,
         env,
+        platform,
       });
     } else {
       fs.rmSync(buildStampPath(buildDir), { force: true });

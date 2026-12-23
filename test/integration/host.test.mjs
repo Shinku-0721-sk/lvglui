@@ -16,6 +16,7 @@ import { loadContext } from '../../core/context.mjs';
 import { writeLvConf } from '../../core/kconfig.mjs';
 import { findToolchain } from '../../core/toolchain.mjs';
 import { buildHost } from '../../core/build.mjs';
+import { shotExeName } from '../../core/platform.mjs';
 import { ensureFixture } from './helpers/fixture.mjs';
 
 const fx = ensureFixture();
@@ -105,7 +106,7 @@ test('host build renders the fixture and dumps a widget tree', {
   const treePath = path.join(ctx.outDir, 'tree.json');
 
   const shot = spawnSync(
-    path.join(ctx.buildDir, 'shot.exe'),
+    path.join(ctx.buildDir, shotExeName()),
     ['--raw', rawPath, '--frames', '12', '--tree', treePath],
     { encoding: 'utf8', timeout: 120_000 },
   );

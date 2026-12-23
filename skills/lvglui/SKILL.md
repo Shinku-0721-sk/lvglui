@@ -21,7 +21,7 @@ description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面
 2. 调 `doctor`。有 `fail` 先修：
    - `uiDir`/`entry` 只是 `warn` 且提示 `lvglui init` 时，说明 UI 还没注入，继续第 3 步即可；
    - IDF/LVGL 版本不对：让用户改工程，不要自己拉组件；
-   - 工具链缺失：推荐让用户解压绿色 MinGW-w64 GCC（`w64devkit`）到 `%LOCALAPPDATA%\lvglui\toolchains\w64devkit`，或安装 Clang / `zig cc` / VS2022 MSVC（CMake / Ninja 可复用 ESP-IDF 工具）；
+   - 工具链缺失：Windows 可运行 `lvglui setup`（非交互终端加 `--yes`，支持 `--dry-run`/`--url`/`--sha256`）一键下载并校验安装绿色 WinLibs MinGW-w64 GCC，或手动解压 `w64devkit` / 安装 Clang / `zig cc` / VS2022 MSVC；Linux/macOS 运行 `lvglui setup` 查看对应包管理器安装命令（`apt`/`brew`）；
    - 平台头文件：UI 里只能 include LVGL 和 UI 自己的头；
    - 缺分辨率：让用户给 `--width/--height` 或在 `lvglui.json` 写 `display`。
 3. 工程还没有 UI 骨架时，调 `init_ui`（显式传 width/height，除非已有 `lvglui.json`/sdkconfig）。它只新增 `uiDir`、`lvglui.json` 和独立的 `components/ui_port/`（`include/ui_port.h` + `ui_port_impl.c`），返回接入片段；把片段交给用户粘到 `main`，**不要**自己改 `main/`。若工程已有 `components/ui_port/`（真实硬件工程的业务代码），`init_ui` 会原样保留、零字节修改，在 `skipped` 里报告并跳过该组件，只补缺失的 `app_ui`/`lvglui.json`；`uiDir` 里已有冲突源码时仍会被拒绝。
@@ -80,7 +80,7 @@ description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面
    - `--frames` 每帧推进 33 ms：70 帧≈2.3 s，足以看到 1 s 定时器的第二次触发；验证周期刷新就多跑几帧，不要只看默认 12 帧的首屏。
 8. 改完再 render，直到截图合理；最后报告改了哪些文件、截图路径、剩余 warning。
 9. 多页界面：如果 UI 组件实现了 `ui_page_count/ui_page_name/ui_page_show`，用 `render_ui` 的 `allPages:true` 一次看全部页（返回 contact sheet，每页图在 `pages[]`），或用 `page:"<name>"` 单看一页（`render_ui` 的数字页号从 0 开始，与 `allPages` 顺序一致；`preview_ui` 的数字页号从 1 开始，与窗口标题栏一致）。页面表在 `<uiDir>/src/ui_pages.c`，新增页只往表里加一行 + 加 `include/pages/x.h` 与 `src/pages/x.c`。页面里创建的 `lv_timer` 不随屏幕对象销毁，清理规则见“业务边界”。
-10. 用户想边改边看时调 `preview_ui`（需要看得见就传 `topmost:true` 让它置顶；圆屏工程或临时预览可传 `shape:"round"` 启用圆形表圈遮罩）；保存 UI 源码后窗口约 1 秒自动重建并刷新，失败会保留上一版画面。窗口内左键支持点击、长按、拖拽滑块与列表滚动，滚轮穿透到光标下可滚容器；键盘支持 `Enter`/`Tab`/`Shift+Tab`/`Backspace`/`Delete`/`Alt+方向键` 驱动按键焦点，鼠标 `Shift+滚轮` 旋转旋钮、`Shift+左键` 按压/长按旋钮；拖拽标题栏、右键/中键或 `Alt+左键` 可移动窗口。若返回 `BUILD_BUSY`（预览 watcher 与 CLI/MCP 共用一把构建锁），用 `preview_ui {stop:true}` 关窗后重试；不要杀进程或删 `.lvglui/build/`。
+10. 用户想边改边看时调 `preview_ui`（仅 Windows 原生 Win32 预览窗；Linux/macOS 请使用 `lvglui serve` 浏览器热重载预览；需要看得见就传 `topmost:true` 让它置顶；圆屏工程或临时预览可传 `shape:"round"` 启用圆形表圈遮罩）；保存 UI 源码后窗口约 1 秒自动重建并刷新，失败会保留上一版画面。窗口内左键支持点击、长按、拖拽滑块与列表滚动，滚轮穿透到光标下可滚容器；键盘支持 `Enter`/`Tab`/`Shift+Tab`/`Backspace`/`Delete`/`Alt+方向键` 驱动按键焦点，鼠标 `Shift+滚轮` 旋转旋钮、`Shift+左键` 按压/长按旋钮；拖拽标题栏、右键/中键或 `Alt+左键` 可移动窗口。若返回 `BUILD_BUSY`（预览 watcher 与 CLI/MCP 共用一把构建锁），用 `preview_ui {stop:true}` 关窗后重试；不要杀进程或删 `.lvglui/build/`。
 
 ## 业务边界（硬约束）
 

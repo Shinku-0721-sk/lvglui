@@ -17,6 +17,7 @@ import { buildHost } from '../../core/build.mjs';
 import { writeLvConf } from '../../core/kconfig.mjs';
 import { findToolchain } from '../../core/toolchain.mjs';
 import { callTool } from '../../cli/lvglui-mcp.mjs';
+import { shotExeName } from '../../core/platform.mjs';
 import { ensureFixture } from './helpers/fixture.mjs';
 
 const EXPECTED_EXPORTS = [
@@ -247,12 +248,16 @@ test('runtime mock data switches UI states with zero rebuild (buildMs === 0) and
   const chineseMockPath = path.join(tmpDir, '场景-极端低温.json');
   fs.writeFileSync(chineseMockPath, `${JSON.stringify(alarmMock)}\n`, 'utf8');
 
-  // Verify shot.exe handles UTF-8 Chinese --mock-file path directly and rejects corrupt JSON.
-  const shotExe = path.join(ctx.buildDir, 'shot.exe');
+  // Verify shot handles UTF-8 Chinese --mock-file path directly and rejects corrupt JSON.
+  const shotExe = path.join(ctx.buildDir, shotExeName());
   const shotTree = path.join(tmpDir, 'shot-zh-tree.json');
   const shotRaw = path.join(tmpDir, 'shot-zh.bin');
-  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-  const cleanEnv = { ...process.env, PATH: `${path.join(sysRoot, 'System32')};${sysRoot}` };
+  const cleanEnv = process.platform === 'win32'
+    ? (() => {
+        const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+        return { ...process.env, PATH: `${path.join(sysRoot, 'System32')};${sysRoot}` };
+      })()
+    : process.env;
   const shotOk = spawnSync(shotExe, ['--raw', shotRaw, '--frames', '2', '--tree', shotTree, '--mock-file', chineseMockPath], {
     cwd: tmpDir,
     env: cleanEnv,
@@ -277,38 +282,40 @@ test('runtime mock data switches UI states with zero rebuild (buildMs === 0) and
   assert.notEqual(shotBad.status, 0, 'shot.exe must exit non-zero for invalid mock JSON');
   assert.match(shotBad.stderr, /cannot load mock file/);
 
-  // Build ui.dll + preview.exe + shot.exe and check exports & MinGW deps.
-  writeLvConf({ sdkconfig: ctx.sdkconfig, lvglDir: ctx.lvgl.dir, out: ctx.lvConfPath });
-  const tc = findToolchain({ root: ctx.root, config: ctx.config, idf: ctx.idf, env: process.env });
-  assert.ok(tc.ok, `toolchain unavailable: ${tc.problems?.join('; ')}`);
-  const build = buildHost({
-    ...ctx,
-    toolchain: {
-      kind: tc.kind, cc: tc.cc, ar: tc.ar, vcvars: tc.vcvars,
-      cmake: tc.cmake, ninja: tc.ninja, version: tc.version, target: tc.target,
-    },
-  }, { targets: ['ui', 'preview', 'shot'] });
-  assert.ok(build.ok, `buildHost failed:\n${build.stderr}`);
+  if (process.platform === 'win32') {
+    // Build ui.dll + preview.exe + shot.exe and check exports & MinGW deps.
+    writeLvConf({ sdkconfig: ctx.sdkconfig, lvglDir: ctx.lvgl.dir, out: ctx.lvConfPath });
+    const tc = findToolchain({ root: ctx.root, config: ctx.config, idf: ctx.idf, env: process.env });
+    assert.ok(tc.ok, `toolchain unavailable: ${tc.problems?.join('; ')}`);
+    const build = buildHost({
+      ...ctx,
+      toolchain: {
+        kind: tc.kind, cc: tc.cc, ar: tc.ar, vcvars: tc.vcvars,
+        cmake: tc.cmake, ninja: tc.ninja, version: tc.version, target: tc.target,
+      },
+    }, { targets: ['ui', 'preview', 'shot'] });
+    assert.ok(build.ok, `buildHost failed:\n${build.stderr}`);
 
-  const dllPath = path.join(ctx.buildDir, 'ui.dll');
-  const previewExe = path.join(ctx.buildDir, 'preview.exe');
-  checkNoMinGwDllDeps(tc, [dllPath, previewExe, shotExe]);
+    const dllPath = path.join(ctx.buildDir, 'ui.dll');
+    const previewExe = path.join(ctx.buildDir, 'preview.exe');
+    checkNoMinGwDllDeps(tc, [dllPath, previewExe, shotExe]);
 
-  const probeC = path.join(tmpDir, 'probe.c');
-  const probeExe = path.join(tmpDir, 'probe.exe');
-  fs.writeFileSync(probeC, PROBE_C, 'ascii');
-  compileProbe(tc, probeC, probeExe, tmpDir);
+    const probeC = path.join(tmpDir, 'probe.c');
+    const probeExe = path.join(tmpDir, 'probe.exe');
+    fs.writeFileSync(probeC, PROBE_C, 'ascii');
+    compileProbe(tc, probeC, probeExe, tmpDir);
 
-  const probeRun = spawnSync(probeExe, [dllPath, chineseMockPath], {
-    cwd: tmpDir,
-    env: cleanEnv,
-    encoding: 'utf8',
-    timeout: 60_000,
-    windowsHide: true,
-  });
-  assert.equal(probeRun.status, 0, `mock probe failed:\nstdout: ${probeRun.stdout}\nstderr: ${probeRun.stderr}`);
-  const lastLine = String(probeRun.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
-  assert.equal(lastLine, 'OK exports=17 mock=1,3,1 default=2,2,2');
+    const probeRun = spawnSync(probeExe, [dllPath, chineseMockPath], {
+      cwd: tmpDir,
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    assert.equal(probeRun.status, 0, `mock probe failed:\nstdout: ${probeRun.stdout}\nstderr: ${probeRun.stderr}`);
+    const lastLine = String(probeRun.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
+    assert.equal(lastLine, 'OK exports=17 mock=1,3,1 default=2,2,2');
+  }
 
   const defExports = fs.readFileSync(path.resolve(import.meta.dirname, '../../host/ui.def'), 'utf8')
     .split(/\r?\n/)

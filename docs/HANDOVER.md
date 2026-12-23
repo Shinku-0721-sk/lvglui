@@ -7,7 +7,8 @@
 ## 1. 项目概览与当前状态
 
 - **项目名称 / 版本**：`lvglui` v1.2.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
-- **运行平台与前提**：Windows 10/11、Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、C 编译器（默认按 `MinGW-w64 GCC → Clang → zig cc → MSVC` 自动探测，推荐绿色版 `w64devkit`，自动兜底兼容 VS2022 MSVC）+ CMake + Ninja
+- **运行平台与前提**：Windows 10/11、Linux、macOS；Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、C 编译器（Windows 自动按 `MinGW-w64 GCC → Clang → zig cc → MSVC` 探测，提供 `lvglui setup` 一键下载校验安装绿色 WinLibs MinGW-w64 GCC；Linux/macOS 自动探测宿主 `gcc`/`clang`/`cc`/`zig`）+ CMake + Ninja。原生 Win32 预览窗（`preview.exe` + `ui.dll`）仅限 Windows，Linux/macOS 支持完整无头渲染/手势断言/MCP 与 `lvglui serve` 浏览器热预览。
+- **CI 矩阵**：`.github/workflows/ci.yml` 覆盖三端（`windows-latest` / `ubuntu-latest` / `macos-latest`）单测与 `npm pack --dry-run`，以及三端无头真编译集成测试（POSIX 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例）。
 - **目标对象**：已有的 **ESP-IDF 5.x / 6.x + LVGL 9.x（16-bit RGB565）** 工程
 - **核心理念**：把被测工程的同一份 UI C 源码与同一份 LVGL 源码在 PC 上编译为原生程序：
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
@@ -56,7 +57,9 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 
 | 文件/目录 | 职责 |
 | --- | --- |
-| `cli/lvglui.mjs` | CLI 入口。只做参数解析（`parseArgs`）、参数校验（`validationProblem`）、命令编排、退出码映射（`0` 成功 / `1` 构建渲染失败 / `2` 用法配置错误 / `3` 运行时 IO 错误）和文本/JSON 输出，**不复制核心逻辑**。包含 `render`/`build`/`watch`/`serve`/`preview`/`init`/`new`/`doctor`/`font *`/`dsh install`/`help`（其中 `watch`/`serve` 实现已抽离至 `cli/watch.mjs` 与 `cli/serve.mjs`，并保留原导出转发）。 |
+| `cli/lvglui.mjs` | CLI 入口。只做参数解析（`parseArgs`）、参数校验（`validationProblem`）、命令编排、退出码映射（`0` 成功 / `1` 构建渲染失败 / `2` 用法配置错误 / `3` 运行时 IO 错误）和文本/JSON 输出，**不复制核心逻辑**。包含 `render`/`build`/`watch`/`serve`/`preview`/`init`/`new`/`doctor`/`setup`/`font *`/`dsh install`/`help`（其中 `watch`/`serve` 实现已抽离至 `cli/watch.mjs` 与 `cli/serve.mjs`，并保留原导出转发）。 |
+| `core/platform.mjs` | 跨平台命名与目录辅助：`shotExeName`/`lvglLibName`/`cacheRootDir`/`defaultToolchainsDir`/`exeName`/`pathListSeparator`（Windows 保持 `%LOCALAPPDATA%\lvglui`，macOS `~/Library/Caches/lvglui`，Linux `$XDG_CACHE_HOME/lvglui` 或 `~/.cache/lvglui`）。 |
+| `core/setup.mjs` | `lvglui setup`：Windows 一键下载官方固定版本 WinLibs MinGW-w64 GCC `.zip`（SHA-256 强校验 + 原生 `tar -xf` 静默解压 + `bin/gcc.exe` 校验 + 原子落盘，支持 `--dry-run`/`--yes`/`--force`/`--url`/`--sha256`/`--dir` 与 `LVGLUI_SETUP_URL`/`LVGLUI_SETUP_SHA256` 镜像覆盖，非 TTY 无 `--yes` 直接拒绝）；Linux/macOS 检测工具链并输出包管理器安装指引。 |
 | `cli/watch.mjs` | `lvglui watch` 命令与共用的 `extraWatchPaths` / `createProjectWatchers` 文件监听逻辑（防抖、watcher 错误容错、Windows 递归监听）。 |
 | `cli/serve.mjs` | `lvglui serve` HTTP + SSE 实时预览服务（独立 HTML 页面、`/shot.png`、`/events`、`/state`、端口占用自动 +1、子进程树清理）。 |
 | `cli/lvglui-mcp.mjs` | 通用标准 stdio 换行分隔 JSON-RPC 2.0 MCP Server（协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`），`package.json` 的 `bin` 暴露 `lvglui-mcp`（Windows 另有根目录 `lvglui-mcp.cmd`）。启动参数支持 `--project <dir>` / `--project=<dir>`、`--help`/`-h`；未知选项写 stderr 并退出 2，stdout 严格只输出 JSON-RPC。暴露 7 个工具：`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`。`callTool` 对未知参数做白名单拒绝，校验 `width`/`height` 范围（`DISPLAY_MIN..DISPLAY_MAX`），拒绝 `allPages && expect`；`doctor` 不因未 `init` 短路且缺工具链必报 `ok: false`。默认工程目录优先级：单次调用 `project` 参数 → 启动参数 `--project` → 环境变量 `LVGLUI_PROJECT` → Server cwd。 |

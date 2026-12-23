@@ -203,35 +203,35 @@ else()
 endif()
 target_link_libraries(ui_obj PUBLIC lvgl)
 
-# ---- 可热重载的 UI + 引擎 -------------------------------------------------
-add_library(ui SHARED $<TARGET_OBJECTS:ui_obj> "${LVGLUI_TOOL_DIR}/host/ui.def")
-target_link_libraries(ui PRIVATE lvgl)
-set_target_properties(ui PROPERTIES PREFIX "" OUTPUT_NAME "ui")
-if(MSVC)
-  target_compile_options(ui PRIVATE /utf-8)
-elseif(WIN32)
-  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+# ---- 可热重载的 UI + 引擎（仅 Windows 预览窗使用）------------------------
+if(WIN32)
+  add_library(ui SHARED $<TARGET_OBJECTS:ui_obj> "${LVGLUI_TOOL_DIR}/host/ui.def")
+  target_link_libraries(ui PRIVATE lvgl)
+  set_target_properties(ui PROPERTIES PREFIX "" OUTPUT_NAME "ui")
+  if(MSVC)
+    target_compile_options(ui PRIVATE /utf-8)
+  elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_link_options(ui PRIVATE -static-libgcc)
   endif()
-endif()
 
-# ---- 窗口壳 ---------------------------------------------------------------
-add_executable(preview "${LVGLUI_TOOL_DIR}/host/preview_main.c")
-if(MSVC)
-  target_compile_options(preview PRIVATE /utf-8)
-elseif(WIN32)
-  target_compile_options(preview PRIVATE
-    $<$<CONFIG:Release>:-O2>
-    $<$<C_COMPILER_ID:GNU>:-finput-charset=UTF-8>
-  )
-  target_link_libraries(preview PRIVATE gdi32 user32 shell32 ole32)
-  target_link_options(preview PRIVATE -municode)
-  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-    target_link_options(preview PRIVATE -static-libgcc -static)
+  # ---- 窗口壳（仅 Windows Win32 GUI）-------------------------------------
+  add_executable(preview "${LVGLUI_TOOL_DIR}/host/preview_main.c")
+  if(MSVC)
+    target_compile_options(preview PRIVATE /utf-8)
+  else()
+    target_compile_options(preview PRIVATE
+      $<$<CONFIG:Release>:-O2>
+      $<$<C_COMPILER_ID:GNU>:-finput-charset=UTF-8>
+    )
+    target_link_libraries(preview PRIVATE gdi32 user32 shell32 ole32)
+    target_link_options(preview PRIVATE -municode)
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+      target_link_options(preview PRIVATE -static-libgcc -static)
+    endif()
   endif()
 endif()
 
-# ---- 无头渲染 -------------------------------------------------------------
+# ---- 无头渲染（Windows / Linux / macOS 全平台）---------------------------
 add_executable(shot $<TARGET_OBJECTS:ui_obj>
   "${LVGLUI_TOOL_DIR}/host/shot_main.c"
   "${LVGLUI_TOOL_DIR}/host/png_write.c"
@@ -252,4 +252,10 @@ elseif(WIN32)
   if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_link_options(shot PRIVATE -static-libgcc -static)
   endif()
+else()
+  target_compile_options(shot PRIVATE
+    $<$<CONFIG:Release>:-O2>
+    $<$<C_COMPILER_ID:GNU>:-finput-charset=UTF-8>
+  )
+  target_link_libraries(shot PRIVATE m)
 endif()

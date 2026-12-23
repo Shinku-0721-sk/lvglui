@@ -4,6 +4,7 @@
 // project metadata.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { readText } from './fsutil.mjs';
 
@@ -322,8 +323,31 @@ function readVscodeIdfPath(settings) {
  * a hard failure: the project explicitly selected that installation, so a
  * later candidate must not hide the problem.
  */
+function commonPosixIdfDirs(env, homeDir) {
+  const home = (typeof homeDir === 'string' && homeDir.trim() !== '')
+    ? homeDir.trim()
+    : ((typeof env?.HOME === 'string' && env.HOME.trim() !== '') ? env.HOME.trim() : os.homedir());
+  if (!home) return [];
+  const candidates = [path.join(home, 'esp', 'esp-idf')];
+  const espRoot = path.join(home, 'esp');
+  let entries = [];
+  try {
+    entries = fs.readdirSync(espRoot, { withFileTypes: true });
+  } catch {
+    return candidates;
+  }
+  const versionDirs = entries
+    .filter((entry) => entry.isDirectory() && /^v\d+/i.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  for (const name of versionDirs) {
+    candidates.push(path.join(espRoot, name, 'esp-idf'));
+  }
+  return candidates;
+}
+
 export function findIdf(options = {}) {
-  const { root, config, env = process.env } = options;
+  const { root, config, env = process.env, platform = process.platform, homeDir } = options;
   const rootAbs = path.resolve(root ?? '.');
   const data = config !== null && typeof config === 'object' ? config : {};
   const attempts = [];
@@ -396,6 +420,14 @@ export function findIdf(options = {}) {
   } else {
     const result = attempt('env', 'IDF_PATH', fromEnv);
     if (result) return result;
+  }
+
+  // 5. On POSIX, probe common ESP-IDF install locations (~/esp/esp-idf, ~/esp/v*/esp-idf).
+  if (platform !== 'win32') {
+    for (const dir of commonPosixIdfDirs(env, homeDir)) {
+      const result = attempt('common', 'common-posix', dir);
+      if (result) return result;
+    }
   }
 
   const lines = attempts.map((entry) => {

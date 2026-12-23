@@ -23,6 +23,7 @@ import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { normalizeTaps, parseTap } from '../core/taps.mjs';
 import { normalizeGestures, parseGesture } from '../core/gestures.mjs';
 import { parseMockPairs } from '../core/mock.mjs';
+import { setupToolchain } from '../core/setup.mjs';
 import { extraWatchPaths, runWatch } from './watch.mjs';
 import { runServe } from './serve.mjs';
 
@@ -49,6 +50,7 @@ const COMMANDS = new Set([
   'init',
   'new',
   'doctor',
+  'setup',
   'dsh install',
   'font off',
   'font add',
@@ -56,7 +58,7 @@ const COMMANDS = new Set([
   'help',
 ]);
 
-const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file']);
+const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file', 'url', 'sha256', 'dir']);
 const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct']);
 const KNOWN_FLAGS = new Set([
   'project',
@@ -67,7 +69,11 @@ const KNOWN_FLAGS = new Set([
   'out',
   'port',
   'json',
+  'yes',
   'force',
+  'url',
+  'sha256',
+  'dir',
   'noBuild',
   'rebuild',
   'forceBuild',
@@ -111,6 +117,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   init         在现有 ESP-IDF 工程中创建 UI 组件（已有 ui_port 原样保留）
   new <name>   在模板工程里新增一个页面，并注册到页面表
   doctor       检查工程 / 工具链 / 显示配置
+  setup        安装 Windows 便携 MinGW-w64 GCC（Linux/macOS 检测并给出包管理器命令）
   font add     生成工程字体子集（默认 tools 内置 Noto Sans SC）
   font off     移除生成的字体与 theme 接入
   font status  查看字体模式与缺字
@@ -142,10 +149,14 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --mock <k=v>      运行时注入 ui_port 假数据（可重复，仅用于 render/preview；零重编切换状态）
   --mock-file <p>   运行时假数据 JSON 文件路径（平面对象；与 --mock 同用时 --mock 优先）
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
-  --dry-run         new 只报告会改哪些文件，不落盘
+  --dry-run         new/setup 只报告计划动作，不发起网络请求也不落盘
+  --yes             setup 在非交互终端下显式确认下载安装
+  --url <url>       setup 自定义工具链压缩包 URL（也可用 LVGLUI_SETUP_URL）
+  --sha256 <hex>    setup 预期 SHA-256 校验值（也可用 LVGLUI_SETUP_SHA256）
+  --dir <target>    setup 自定义安装目录（默认 %LOCALAPPDATA%\\lvglui\\toolchains\\...）
   --version         打印工具版本与 CLI 路径后退出
-  --json            render / build / doctor / new / preview 只向 stdout 输出结果 JSON，日志走 stderr
-  --force           init 兼容参数（v1 不覆盖已有文件）
+  --json            render / build / doctor / setup / new / preview 只向 stdout 输出结果 JSON，日志走 stderr
+  --force           init 兼容参数（不覆盖已有文件）；setup 强制重新安装
   --no-render       init 后不做空白页渲染
   --port <n>        serve 起始端口（默认 8765）
   --preset <name>   font add 字体预设（noto-sans-sc）
@@ -561,6 +572,18 @@ export function validationProblem(command, flags, positionals) {
       return e.message;
     }
   }
+  if ((flags.yes !== undefined || flags.url !== undefined || flags.sha256 !== undefined || flags.dir !== undefined) && command !== 'setup') {
+    return '--yes / --url / --sha256 / --dir 只用于 setup';
+  }
+  if (flags.url !== undefined && (typeof flags.url !== 'string' || flags.url.trim() === '')) {
+    return '--url 需要一个下载地址';
+  }
+  if (flags.sha256 !== undefined && (typeof flags.sha256 !== 'string' || flags.sha256.trim() === '')) {
+    return '--sha256 需要 64 位十六进制校验值';
+  }
+  if (flags.dir !== undefined && (typeof flags.dir !== 'string' || flags.dir.trim() === '')) {
+    return '--dir 需要一个目标目录路径';
+  }
   return null;
 }
 
@@ -732,6 +755,38 @@ async function runDoctor(flags) {
   }
 
   return result.ok ? 0 : 1;
+}
+
+async function runSetup(flags) {
+  const result = await setupToolchain({
+    yes: flags.yes === true,
+    force: flags.force === true,
+    dryRun: flags.dryRun === true,
+    url: flags.url,
+    sha256: flags.sha256,
+    dir: flags.dir,
+    projectRoot: flags.project,
+  });
+
+  if (flags.json) {
+    writeJson(result);
+    if (!result.ok) console.error(`[lvglui] ${result.message}`);
+  } else if (result.ok) {
+    console.log(`[lvglui] ${result.message}`);
+    if (result.action === 'dry-run' && result.plan) {
+      console.log(`  url:    ${result.plan.url}`);
+      console.log(`  sha256: ${result.plan.sha256}`);
+      console.log(`  dir:    ${result.plan.targetDir}`);
+    }
+  } else {
+    console.error(`[lvglui] ${result.message}`);
+  }
+
+  if (result.ok) return 0;
+  if (result.stage === 'args' || result.stage === 'confirm' || result.action === 'manual-install') {
+    return 2;
+  }
+  return 1;
 }
 
 async function runInit(flags) {
@@ -1030,6 +1085,9 @@ export async function main(argv = process.argv.slice(2)) {
         break;
       case 'doctor':
         code = await runDoctor(flags);
+        break;
+      case 'setup':
+        code = await runSetup(flags);
         break;
       case 'init':
         code = await runInit(flags);

@@ -4,7 +4,7 @@
 
 [English](README.en.md) | 简体中文
 
-![Platform](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6?style=flat-square)
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-5.x%20%7C%206.x-E7352C?style=flat-square)
 ![LVGL](https://img.shields.io/badge/LVGL-9.x-2E8B57?style=flat-square)
 ![Toolchains](https://img.shields.io/badge/Toolchain-GCC%20%7C%20Clang%20%7C%20Zig%20%7C%20MSVC-4B5563?style=flat-square)
@@ -38,12 +38,19 @@
 
 ### 1. 准备环境
 
-- **Windows 10/11** + **Node.js ≥ 22**
+- **Node.js ≥ 22**，支持 **Windows 10/11、Linux、macOS**：
+
+| 平台 | 无头编译 / 渲染 / 手势断言 / MCP | 浏览器热重载 (`serve`) | 原生桌面预览窗 (`preview`) |
+| --- | --- | --- | --- |
+| Windows 10/11 | ✅ | ✅ | ✅（Win32 `preview.exe`） |
+| Linux / macOS | ✅ | ✅ | —（请使用 `lvglui serve`） |
+
 - **基础编译与渲染零运行时依赖**：使用 `font add` 生成自定义字体前，需先在 `lvglui` 仓库根目录运行一次 `npm install`（安装 `lv_font_conv`）。
-- **一个 C 编译器**（自动按 `GCC → Clang → zig cc → MSVC` 顺序识别）：
-  - **推荐（最轻量）**：下载绿色版 [w64devkit](https://github.com/skeeto/w64devkit/releases)（MinGW-w64 GCC，仅几十 MB），解压到 `%LOCALAPPDATA%\lvglui\toolchains\w64devkit` 即可，免装环境变量。
-  - **也支持**：MSYS2（`ucrt64`/`mingw64`）、LLVM-MinGW / Clang、`zig cc`，或者你已经装好的 Visual Studio 2022（自动兜底）。
-  - *CMake / Ninja* 会优先复用你 ESP-IDF 工具目录里现成的版本。
+- **一键准备 C 编译器**（自动按 `GCC → Clang → zig cc → MSVC` 顺序识别）：
+  - **Windows 推荐（一键安装绿色 GCC）**：运行 `node cli/lvglui.mjs setup`（非交互终端加 `--yes`，预览计划加 `--dry-run`）。自动从官方固定版本下载 WinLibs MinGW-w64 GCC `.zip`（内置 CMake 与 Ninja），强校验 SHA-256 后由 Windows 原生 `tar -xf` 无弹窗静默解压到 `%LOCALAPPDATA%\lvglui\toolchains\winlibs-gcc-16.2.0`（支持 `--url`/`--sha256` 及 `LVGLUI_SETUP_URL`/`LVGLUI_SETUP_SHA256` 镜像覆盖）。
+  - **Windows 其他方式**：也可手动解压 [w64devkit](https://github.com/skeeto/w64devkit/releases) 到 `%LOCALAPPDATA%\lvglui\toolchains\w64devkit`，或使用 MSYS2（`ucrt64`/`mingw64`）、LLVM-MinGW / Clang、`zig cc`、Visual Studio 2022（自动兜底）。
+  - **Linux / macOS**：运行 `node cli/lvglui.mjs setup` 检测现有 `gcc`/`clang` + `cmake` + `ninja`，缺失时会打印包管理器安装命令（Ubuntu/Debian: `sudo apt install build-essential cmake ninja-build`；macOS: `xcode-select --install && brew install cmake ninja`）。
+  - *CMake / Ninja* 在 Windows 上会优先复用 ESP-IDF 工具目录里现成的版本。
 - **已有可工作的 ESP-IDF 5.x（≥ 5.0）或 6.x + LVGL 9.x 工程**（工具会自动从工程元数据里找 IDF 和 LVGL，不会乱信全局环境变量）。
 
 ### 2. 三条命令跑出第一张图

@@ -279,7 +279,10 @@ test('MCP build_ui works on a cold project: no .lvglui, no prior render', {
     const lvConf = path.join(cold.buildDir, 'lv_conf.h');
     assert.ok(fs.existsSync(lvConf), 'build_ui did not generate lv_conf.h before configuring CMake');
     assert.match(fs.readFileSync(lvConf, 'utf8'), /LV_CONF_H/);
-    for (const name of ['ui.dll', 'preview.exe', 'shot.exe']) {
+    const expectedArtifacts = process.platform === 'win32'
+      ? ['ui.dll', 'preview.exe', 'shot.exe']
+      : ['shot'];
+    for (const name of expectedArtifacts) {
       assert.ok(fs.existsSync(path.join(cold.buildDir, name)), `missing build artifact ${name}`);
     }
   } finally {

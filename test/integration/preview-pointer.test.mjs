@@ -548,7 +548,7 @@ function checkNoMinGwDllDeps(tc, binaries) {
 const lvgl = resolveLvgl();
 
 test('ui.dll exports ui_pointer_event and handles click, longpress, drag, scroll and reload headlessly', {
-  skip: lvgl.skip,
+  skip: process.platform !== 'win32' ? 'Win32 ui.dll probe is Windows-only' : lvgl.skip,
   timeout: 15 * 60 * 1000,
 }, (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-preview-ptr-'));

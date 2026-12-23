@@ -17,6 +17,7 @@ import { spawnSync } from 'node:child_process';
 
 import { loadContext } from '../../core/context.mjs';
 import { findToolchain } from '../../core/toolchain.mjs';
+import { shotExeName } from '../../core/platform.mjs';
 import { ensureFixture, repoRoot, runCli } from './helpers/fixture.mjs';
 
 const fx = ensureFixture();
@@ -101,16 +102,23 @@ test('build + shot.exe render a project under a Unicode path', {
     assert.equal(body.ok, true, `render failed: ${body.error?.message ?? 'unknown error'}`);
     assert.ok(body.buildMs > 0, 'the render must have performed a real cold build');
 
-    // M6a's generated script switches cmd.exe to UTF-8 before touching paths;
-    // CRLF is required because LF-only batch files lose their place once the
-    // code page is 65001 and a line contains multi-byte characters.
-    const scriptPath = path.join(projectDir, '.lvglui', 'build', 'build.cmd');
-    const script = fs.readFileSync(scriptPath, 'utf8');
-    assert.ok(
-      script.startsWith('@echo off\r\nchcp 65001 >nul\r\n'),
-      `build.cmd must switch to code page 65001 with CRLF: ${JSON.stringify(script.slice(0, 60))}`,
-    );
-    assert.equal(/(^|[^\r])\n/.test(script), false, 'build.cmd must not contain bare LF');
+    if (process.platform === 'win32') {
+      // M6a's generated script switches cmd.exe to UTF-8 before touching paths;
+      // CRLF is required because LF-only batch files lose their place once the
+      // code page is 65001 and a line contains multi-byte characters.
+      const scriptPath = path.join(projectDir, '.lvglui', 'build', 'build.cmd');
+      const script = fs.readFileSync(scriptPath, 'utf8');
+      assert.ok(
+        script.startsWith('@echo off\r\nchcp 65001 >nul\r\n'),
+        `build.cmd must switch to code page 65001 with CRLF: ${JSON.stringify(script.slice(0, 60))}`,
+      );
+      assert.equal(/(^|[^\r])\n/.test(script), false, 'build.cmd must not contain bare LF');
+    } else {
+      const scriptPath = path.join(projectDir, '.lvglui', 'build', 'build.sh');
+      const script = fs.readFileSync(scriptPath, 'utf8');
+      assert.ok(script.startsWith('#!/usr/bin/env sh\n'), 'build.sh must start with POSIX sh shebang');
+      assert.equal(script.includes('\r'), false, 'build.sh must use LF line endings');
+    }
 
     // shot.exe wrote both artifacts through the UTF-8 -> UTF-16 path.
     const png = fs.readFileSync(body.pngPath);
@@ -135,7 +143,7 @@ test('build + shot.exe render a project under a Unicode path', {
     // paths: the raw framebuffer + tree dump (ui_entry.c/write_raw) and the
     // stored-block PNG encoder (png_write.c), which the Node pipeline above
     // does not exercise.
-    const shotExe = path.join(projectDir, '.lvglui', 'build', 'shot.exe');
+    const shotExe = path.join(projectDir, '.lvglui', 'build', shotExeName());
     const runShot = (args) => spawnSync(shotExe, args, { encoding: 'utf8', timeout: 120_000 });
 
     const directRaw = path.join(outDir, 'shot-direct-输出.bin');

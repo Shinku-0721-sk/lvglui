@@ -15,6 +15,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { LAUNCHER_SOURCES } from './hostsources.mjs';
+import { shotExeName } from './platform.mjs';
 
 export const CMAKE_BUILD_TYPE = 'Release';
 export const BUILD_STAMP_FILE = '.build-stamp.json';
@@ -393,7 +394,7 @@ export function buildStampPath(buildDir) {
 export function writeBuildStamp(ctx, buildCtx, startMs, options = {}) {
   const buildDir = path.resolve(String(ctx.buildDir ?? buildCtx?.buildDir ?? ''));
   const collected = collectBuildFingerprint(ctx, buildCtx, options);
-  const shot = statFileStrict(path.join(buildDir, 'shot.exe'));
+  const shot = statFileStrict(path.join(buildDir, shotExeName(options.platform)));
   const stamp = {
     version: STAMP_VERSION,
     buildStartedAt: startMs,
@@ -420,7 +421,7 @@ export function isBuildFresh(ctx, buildCtx, options = {}) {
     if (!Number.isFinite(stamp.buildStartedAt) || stamp.buildStartedAt <= 0) return false;
     if (!isPlainObject(stamp.fingerprint) || !isPlainObject(stamp.shot)) return false;
 
-    const shotStat = statFileStrict(path.join(buildDir, 'shot.exe'));
+    const shotStat = statFileStrict(path.join(buildDir, shotExeName(options.platform)));
     if (stamp.shot.size !== shotStat.size || stamp.shot.mtimeMs !== shotStat.mtimeMs) return false;
 
     const collected = collectBuildFingerprint(ctx, buildCtx, options);

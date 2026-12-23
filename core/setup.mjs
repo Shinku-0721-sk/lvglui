@@ -1,0 +1,514 @@
+// One-command portable toolchain setup (`lvglui setup`).
+//
+// Windows:
+//   Downloads a pinned official portable MinGW-w64 GCC `.zip` archive (WinLibs,
+//   which also bundles CMake and Ninja), streams it to a temporary file while
+//   verifying its SHA-256 checksum, extracts silently via Windows native
+//   `tar -xf` (no GUI popup, zero extra dependencies), verifies `bin/gcc.exe`,
+//   and atomically promotes it into `%LOCALAPPDATA%\lvglui\toolchains\<name>`.
+//   Never downloads silently: requires `--yes` in non-TTY mode or interactive
+//   `y/N` confirmation in a TTY. `--dry-run` performs zero network/disk writes.
+//
+// Linux / macOS:
+//   Checks for host `gcc`/`clang` + `cmake` + `ninja`. Reports OK when ready or
+//   prints clear package-manager commands when anything is missing.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { Readable } from 'node:stream';
+
+import { defaultToolchainsDir } from './platform.mjs';
+import { clearToolchainCache, findToolchain } from './toolchain.mjs';
+
+// Pinned official release verified from GitHub Releases API digest and official
+// `.sha256` sidecar asset:
+//   https://github.com/brechtsanders/winlibs_mingw/releases/tag/16.2.0posix-23.1.3-14.0.0-ucrt-r3
+// Bundles GCC 16.2.0 (MinGW-w64 UCRT, POSIX threads, SEH), CMake 4.4.4, Ninja 1.13.2.
+export const DEFAULT_WINDOWS_TOOLCHAIN = Object.freeze({
+  id: 'winlibs-gcc-16.2.0',
+  version: '16.2.0posix-23.1.3-14.0.0-ucrt-r3',
+  archiveName: 'winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip',
+  url: 'https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip',
+  sha256: '3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1',
+  sizeBytes: 276414382,
+  verifyBin: path.join('bin', 'gcc.exe'),
+});
+
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function nonEmpty(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : '';
+}
+
+function posixInstallHints(platform, missing = []) {
+  if (platform === 'darwin') {
+    const hints = [
+      'xcode-select --install && brew install cmake ninja',
+    ];
+    if (missing.includes('compiler')) {
+      hints.push('若未安装 Homebrew: https://brew.sh');
+    }
+    return hints;
+  }
+  return [
+    'Ubuntu/Debian: sudo apt install build-essential cmake ninja-build',
+    'Fedora/RHEL:   sudo dnf install gcc cmake ninja-build',
+    'Arch Linux:    sudo pacman -S --needed base-devel cmake ninja',
+  ];
+}
+
+function resolveDownloadSpec(options, env, platform) {
+  const envUrl = nonEmpty(env?.LVGLUI_SETUP_URL);
+  const envSha = nonEmpty(env?.LVGLUI_SETUP_SHA256);
+  const optUrl = nonEmpty(options.url);
+  const optSha = nonEmpty(options.sha256);
+
+  const url = optUrl || envUrl || DEFAULT_WINDOWS_TOOLCHAIN.url;
+  const sha256 = (optSha || envSha || DEFAULT_WINDOWS_TOOLCHAIN.sha256).toLowerCase();
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    return { ok: false, error: `无效的下载地址 URL: ${url}` };
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    return { ok: false, error: `仅支持 http/https 下载地址，收到: ${parsedUrl.protocol}` };
+  }
+  if (!SHA256_RE.test(sha256)) {
+    return {
+      ok: false,
+      error: `无效的 SHA-256 校验值（需要 64 位十六进制字符串）: ${sha256 || '(空)'}`,
+    };
+  }
+
+  let archiveName = path.posix.basename(parsedUrl.pathname);
+  if (!archiveName || archiveName === '/' || archiveName === '.') {
+    archiveName = DEFAULT_WINDOWS_TOOLCHAIN.archiveName;
+  }
+
+  const optDir = nonEmpty(options.dir);
+  let targetDir;
+  if (optDir) {
+    targetDir = path.resolve(optDir);
+  } else {
+    const base = defaultToolchainsDir(platform, env);
+    if (!base) {
+      return {
+        ok: false,
+        error: '无法确定默认工具链目录（LOCALAPPDATA 未设置），请通过 --dir <目录> 指定',
+      };
+    }
+    targetDir = path.join(base, DEFAULT_WINDOWS_TOOLCHAIN.id);
+  }
+
+  const verifyBin = nonEmpty(options.verifyBin) || DEFAULT_WINDOWS_TOOLCHAIN.verifyBin;
+  return {
+    ok: true,
+    spec: {
+      id: DEFAULT_WINDOWS_TOOLCHAIN.id,
+      version: optUrl || envUrl ? 'custom' : DEFAULT_WINDOWS_TOOLCHAIN.version,
+      url,
+      sha256,
+      archiveName,
+      targetDir,
+      verifyBin,
+      source: optUrl ? 'cli' : (envUrl ? 'env' : 'default'),
+    },
+  };
+}
+
+function defaultConfirm(promptText) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stderr,
+    });
+    rl.question(promptText, (answer) => {
+      rl.close();
+      const trimmed = String(answer ?? '').trim().toLowerCase();
+      resolve(trimmed === 'y' || trimmed === 'yes');
+    });
+  });
+}
+
+async function downloadAndHash(url, destFile, fetchImpl) {
+  const response = await fetchImpl(url, { redirect: 'follow' });
+  if (!response || !response.ok) {
+    const status = response ? `${response.status} ${response.statusText ?? ''}`.trim() : 'no response';
+    throw new Error(`下载失败（HTTP ${status}）: ${url}`);
+  }
+  if (!response.body) {
+    throw new Error(`下载响应体为空: ${url}`);
+  }
+
+  const hash = createHash('sha256');
+  let bytes = 0;
+
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(destFile);
+    const body = typeof response.body.getReader === 'function'
+      ? Readable.fromWeb(response.body)
+      : response.body;
+
+    const fail = (err) => {
+      out.destroy();
+      reject(err);
+    };
+
+    body.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hash.update(buf);
+      bytes += buf.length;
+    });
+    body.on('error', fail);
+    out.on('error', fail);
+    out.on('finish', resolve);
+    body.pipe(out);
+  });
+
+  return { sha256: hash.digest('hex').toLowerCase(), bytes };
+}
+
+function findExtractedRoot(extractDir, verifyBin) {
+  const direct = path.join(extractDir, verifyBin);
+  if (fs.existsSync(direct)) return extractDir;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(extractDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const subdirs = entries.filter((entry) => entry.isDirectory());
+  if (subdirs.length === 1) {
+    const nested = path.join(extractDir, subdirs[0].name);
+    if (fs.existsSync(path.join(nested, verifyBin))) return nested;
+  }
+  for (const entry of subdirs) {
+    const nested = path.join(extractDir, entry.name);
+    if (fs.existsSync(path.join(nested, verifyBin))) return nested;
+  }
+  return null;
+}
+
+function promoteDirectory(srcDir, targetDir) {
+  const parent = path.dirname(targetDir);
+  fs.mkdirSync(parent, { recursive: true });
+  const backupDir = fs.existsSync(targetDir)
+    ? path.join(parent, `.${path.basename(targetDir)}.bak-${process.pid}-${Date.now()}`)
+    : null;
+
+  if (backupDir) {
+    fs.renameSync(targetDir, backupDir);
+  }
+  try {
+    fs.renameSync(srcDir, targetDir);
+  } catch (e) {
+    if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+      try { fs.renameSync(backupDir, targetDir); } catch { /* ignore */ }
+    }
+    throw e;
+  }
+  if (backupDir && fs.existsSync(backupDir)) {
+    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+function missingPosixItems(tc) {
+  const missing = [];
+  if (!tc?.cc) missing.push('compiler');
+  if (!tc?.cmake) missing.push('cmake');
+  if (!tc?.ninja) missing.push('ninja');
+  return missing;
+}
+
+/**
+ * Set up the host C toolchain for lvglui.
+ *
+ * @param {object} [options]
+ * @param {boolean} [options.yes=false] skip interactive confirmation
+ * @param {boolean} [options.force=false] install even if a toolchain is already detected
+ * @param {boolean} [options.dryRun=false] print plan only; no network or disk writes
+ * @param {string} [options.url] override archive URL
+ * @param {string} [options.sha256] override expected SHA-256 hex digest
+ * @param {string} [options.dir] override destination toolchain directory
+ * @param {string} [options.verifyBin] relative binary path to check inside extracted root
+ * @param {string} [options.platform=process.platform]
+ * @param {object} [options.env=process.env]
+ * @param {boolean} [options.isTTY=Boolean(process.stdin.isTTY)]
+ * @param {Function} [options.confirm] async confirmation callback `(prompt) => boolean`
+ * @param {Function} [options.fetch] fetch implementation override for tests
+ * @param {Function} [options.detectToolchain] override `findToolchain` for tests
+ * @param {Function} [options.run] spawnSync override for tests
+ * @param {string} [options.projectRoot=process.cwd()]
+ * @returns {Promise<object>}
+ */
+export async function setupToolchain(options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const platform = typeof opts.platform === 'string' ? opts.platform : process.platform;
+  const env = isPlainObject(opts.env) ? opts.env : process.env;
+  const yes = opts.yes === true;
+  const force = opts.force === true;
+  const dryRun = opts.dryRun === true;
+  const isTTY = typeof opts.isTTY === 'boolean' ? opts.isTTY : Boolean(process.stdin.isTTY);
+  const fetchImpl = typeof opts.fetch === 'function' ? opts.fetch : globalThis.fetch;
+  const run = typeof opts.run === 'function' ? opts.run : spawnSync;
+  const confirm = typeof opts.confirm === 'function' ? opts.confirm : defaultConfirm;
+  const detect = typeof opts.detectToolchain === 'function'
+    ? opts.detectToolchain
+    : (root) => findToolchain({ root, env, cache: false });
+  const projectRoot = nonEmpty(opts.projectRoot) || process.cwd();
+
+  // 1. Check whether a working toolchain already exists (unless --force).
+  if (!force) {
+    const existing = detect(projectRoot);
+    if (existing && existing.ok) {
+      return {
+        ok: true,
+        action: 'already-ready',
+        platform,
+        toolchain: {
+          kind: existing.kind ?? null,
+          cc: existing.cc ?? null,
+          vcvars: existing.vcvars ?? null,
+          cmake: existing.cmake ?? null,
+          ninja: existing.ninja ?? null,
+          version: existing.version ?? null,
+          target: existing.target ?? null,
+        },
+        message: `工具链已就绪：${existing.kind}${existing.version ? ` ${existing.version}` : ''}`
+          + ` (${existing.kind === 'msvc' ? existing.vcvars : existing.cc})`,
+      };
+    }
+
+    // Non-Windows platforms: report missing tools with package-manager hints.
+    if (platform !== 'win32') {
+      const missing = missingPosixItems(existing);
+      const hints = posixInstallHints(platform, missing);
+      return {
+        ok: false,
+        action: 'manual-install',
+        stage: 'toolchain',
+        platform,
+        missing,
+        hints,
+        problems: Array.isArray(existing?.problems) ? existing.problems : [],
+        message: `当前平台 (${platform}) 缺少构建工具：${missing.join(', ') || 'toolchain'}。请使用包管理器安装：\n`
+          + hints.map((h) => `  ${h}`).join('\n'),
+      };
+    }
+  } else if (platform !== 'win32') {
+    const existing = detect(projectRoot);
+    if (existing && existing.ok) {
+      return {
+        ok: true,
+        action: 'already-ready',
+        platform,
+        toolchain: {
+          kind: existing.kind ?? null,
+          cc: existing.cc ?? null,
+          cmake: existing.cmake ?? null,
+          ninja: existing.ninja ?? null,
+          version: existing.version ?? null,
+          target: existing.target ?? null,
+        },
+        message: `当前平台 (${platform}) 工具链已就绪：${existing.kind}${existing.version ? ` ${existing.version}` : ''} (${existing.cc})`,
+      };
+    }
+    const missing = missingPosixItems(existing);
+    const hints = posixInstallHints(platform, missing);
+    return {
+      ok: false,
+      action: 'manual-install',
+      stage: 'toolchain',
+      platform,
+      missing,
+      hints,
+      problems: Array.isArray(existing?.problems) ? existing.problems : [],
+      message: `当前平台 (${platform}) 缺少构建工具：${missing.join(', ') || 'toolchain'}。请使用包管理器安装：\n`
+        + hints.map((h) => `  ${h}`).join('\n'),
+    };
+  }
+
+  // 2. Resolve pinned download spec & target directory.
+  const resolved = resolveDownloadSpec(opts, env, platform);
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      action: 'error',
+      stage: 'args',
+      platform,
+      message: resolved.error,
+    };
+  }
+  const { spec } = resolved;
+
+  // 3. --dry-run: zero network requests, zero disk writes.
+  if (dryRun) {
+    return {
+      ok: true,
+      action: 'dry-run',
+      platform,
+      plan: spec,
+      message: `dry-run: 计划下载 ${spec.url} (sha256=${spec.sha256}) 并解压到 ${spec.targetDir}`,
+    };
+  }
+
+  // 4. Require explicit confirmation before any network call.
+  if (!yes) {
+    if (!isTTY) {
+      return {
+        ok: false,
+        action: 'confirm-required',
+        stage: 'confirm',
+        platform,
+        plan: spec,
+        message: '非交互终端下拒绝自动联网下载工具链。请确认后加上 --yes 执行，或先用 --dry-run 查看计划。',
+      };
+    }
+    const accepted = await confirm(
+      `将下载 ${spec.url}\n预期 SHA-256: ${spec.sha256}\n安装目录: ${spec.targetDir}\n是否继续？[y/N] `,
+    );
+    if (!accepted) {
+      return {
+        ok: false,
+        action: 'cancelled',
+        stage: 'confirm',
+        platform,
+        plan: spec,
+        message: '用户取消安装',
+      };
+    }
+  }
+
+  if (typeof fetchImpl !== 'function') {
+    return {
+      ok: false,
+      action: 'error',
+      stage: 'download',
+      platform,
+      message: '当前 Node 运行时不支持 fetch',
+    };
+  }
+
+  // 5. Download -> SHA-256 verify -> tar -xf -> verify binary -> atomic promote.
+  // Stage inside the target parent directory when possible so rename stays on
+  // the same volume and remains atomic.
+  const parentDir = path.dirname(spec.targetDir);
+  let workDir = null;
+  try {
+    fs.mkdirSync(parentDir, { recursive: true });
+    workDir = fs.mkdtempSync(path.join(parentDir, '.lvglui-setup-'));
+    const archiveFile = path.join(workDir, spec.archiveName);
+    const extractDir = path.join(workDir, 'extract');
+    fs.mkdirSync(extractDir, { recursive: true });
+
+    let downloaded;
+    try {
+      downloaded = await downloadAndHash(spec.url, archiveFile, fetchImpl);
+    } catch (e) {
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'download',
+        platform,
+        plan: spec,
+        message: e.message,
+      };
+    }
+
+    if (downloaded.sha256 !== spec.sha256) {
+      try { fs.rmSync(archiveFile, { force: true }); } catch { /* ignore */ }
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'sha256',
+        platform,
+        plan: spec,
+        actualSha256: downloaded.sha256,
+        expectedSha256: spec.sha256,
+        message: `SHA-256 校验失败：预期 ${spec.sha256}，实际 ${downloaded.sha256}（已删除临时下载文件）`,
+      };
+    }
+
+    const tarRes = run('tar', ['-xf', archiveFile, '-C', extractDir], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    if (tarRes?.error || tarRes?.status !== 0) {
+      const detail = tarRes?.error
+        ? tarRes.error.message
+        : (String(tarRes?.stderr ?? '').trim() || `exit ${tarRes?.status ?? '?'}`);
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'extract',
+        platform,
+        plan: spec,
+        message: `解压失败（tar -xf）：${detail}`,
+      };
+    }
+
+    const extractedRoot = findExtractedRoot(extractDir, spec.verifyBin);
+    if (!extractedRoot) {
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'verify',
+        platform,
+        plan: spec,
+        message: `解压完成但未找到预期的编译器二进制：${spec.verifyBin}`,
+      };
+    }
+
+    try {
+      promoteDirectory(extractedRoot, spec.targetDir);
+    } catch (e) {
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'install',
+        platform,
+        plan: spec,
+        message: `移动到目标目录失败（${spec.targetDir}）：${e.message}`,
+      };
+    }
+
+    const installedBin = path.join(spec.targetDir, spec.verifyBin);
+    clearToolchainCache();
+
+    return {
+      ok: true,
+      action: 'installed',
+      platform,
+      installDir: spec.targetDir,
+      cc: installedBin,
+      sha256: downloaded.sha256,
+      bytes: downloaded.bytes,
+      plan: spec,
+      message: `已安装便携工具链到 ${spec.targetDir}（${installedBin}）`,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      action: 'error',
+      stage: 'io',
+      platform,
+      plan: spec,
+      message: `工具链安装失败：${e.message}`,
+    };
+  } finally {
+    if (workDir) {
+      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+}

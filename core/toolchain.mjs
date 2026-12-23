@@ -19,6 +19,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 import { cacheDirectory, cacheDisabled } from './envcache.mjs';
+import { defaultToolchainsDir, pathListSeparator } from './platform.mjs';
 
 const TOOLCHAIN_CACHE_VERSION = 2;
 const VALID_MODES = new Set(['auto', 'gcc', 'clang', 'zig', 'msvc']);
@@ -83,8 +84,54 @@ const COMMON_ZIG_DIRS = [
   'C:/Program Files/zig',
 ];
 
+const COMMON_POSIX_DIRS = [
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  '/usr/bin',
+];
+
 const WINDOWS_HOST_TRIPLE_RE = /^(?:x86_64|i[3-6]86|amd64)[-_][^\s]*(?:mingw|w64|windows)/i;
 const CROSS_TRIPLE_RE = /(?:xtensa|riscv|arm|aarch64|mips|esp|avr|msp430|linux|darwin|android|wasm)/i;
+const POSIX_CROSS_TRIPLE_RE = /(?:xtensa|riscv|esp|avr|msp430|mingw|w64|android|wasm|none-eabi)/i;
+const POSIX_CROSS_PATH_RE = /(?:esp-clang|xtensa|riscv|avr-|msp430|arm-none-eabi|android|mingw|w64)/i;
+
+function hintsFor(platform) {
+  if (platform === 'darwin') {
+    return {
+      compiler: 'run `xcode-select --install` (Clang) or install GCC/Zig via Homebrew',
+      gcc: 'install GCC via Homebrew (`brew install gcc`) or set build.cc / LVGLUI_CC',
+      clang: 'run `xcode-select --install` or set build.cc / LVGLUI_CC',
+      zig: 'install Zig (`brew install zig`) or set build.cc / LVGLUI_CC',
+      vcvars: 'MSVC is only supported on Windows',
+      cmake: 'install CMake (`brew install cmake`) or set build.cmake / LVGLUI_CMAKE',
+      ninja: 'install Ninja (`brew install ninja`) or set build.ninja / LVGLUI_NINJA',
+    };
+  }
+  if (platform !== 'win32') {
+    return {
+      compiler: 'install GCC or Clang (e.g. `sudo apt install build-essential cmake ninja-build`)',
+      gcc: 'install GCC (`sudo apt install build-essential`) or set build.cc / LVGLUI_CC',
+      clang: 'install Clang (`sudo apt install clang`) or set build.cc / LVGLUI_CC',
+      zig: 'install Zig and put zig on PATH, or set build.cc / LVGLUI_CC',
+      vcvars: 'MSVC is only supported on Windows',
+      cmake: 'install CMake (`sudo apt install cmake`) or set build.cmake / LVGLUI_CMAKE',
+      ninja: 'install Ninja (`sudo apt install ninja-build`) or set build.ninja / LVGLUI_NINJA',
+    };
+  }
+  return HINTS;
+}
+
+function joinForPlatform(platform, ...parts) {
+  return platform === 'win32' ? path.join(...parts) : path.posix.join(...parts);
+}
+
+function dirnameForPlatform(platform, value) {
+  return platform === 'win32' ? path.dirname(value) : path.posix.dirname(value);
+}
+
+function basenameForPlatform(platform, value) {
+  return platform === 'win32' ? path.basename(value) : path.posix.basename(value);
+}
 
 function defaultRun(cmd, args) {
   return spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true });
@@ -154,29 +201,27 @@ function compareVersionsDesc(a, b) {
   return 0;
 }
 
-function localToolchainsRoot(env) {
-  const localAppData = typeof env?.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
-  if (!localAppData) return '';
-  return path.join(localAppData, 'lvglui', 'toolchains');
+function localToolchainsRoot(env, platform = process.platform) {
+  return defaultToolchainsDir(platform, env);
 }
 
-function listLocalToolchainDirs(env) {
-  const base = localToolchainsRoot(env);
+function listLocalToolchainDirs(env, platform = process.platform) {
+  const base = localToolchainsRoot(env, platform);
   if (!base) return [];
   try {
     return fs.readdirSync(base, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
-      .map((entry) => ({ name: entry.name, dir: path.join(base, entry.name) }))
+      .map((entry) => ({ name: entry.name, dir: joinForPlatform(platform, base, entry.name) }))
       .sort((a, b) => a.name.localeCompare(b.name));
   } catch {
     return [];
   }
 }
 
-function localToolchainsFingerprint(env) {
-  const base = localToolchainsRoot(env);
+function localToolchainsFingerprint(env, platform = process.platform) {
+  const base = localToolchainsRoot(env, platform);
   if (!base) return '';
-  const dirs = listLocalToolchainDirs(env);
+  const dirs = listLocalToolchainDirs(env, platform);
   if (dirs.length === 0) return '';
   return dirs.map(({ name, dir }) => {
     let mtime = 0;
@@ -205,7 +250,21 @@ function idfToolsRoots(root, env) {
   return roots;
 }
 
-function findAllOnPath(name, exists, run) {
+function findAllOnPath(name, exists, run, env = {}, platform = process.platform) {
+  if (platform !== 'win32') {
+    const pathValue = typeof env?.PATH === 'string' ? env.PATH : '';
+    const sep = pathListSeparator(platform);
+    const found = [];
+    for (const rawDir of pathValue.split(sep)) {
+      const dir = rawDir.trim();
+      if (!dir) continue;
+      const candidate = path.posix.join(dir, name);
+      if (safeExists(exists, candidate) && !found.includes(candidate)) {
+        found.push(candidate);
+      }
+    }
+    return found;
+  }
   const result = safeRun(run, 'where.exe', [name]);
   if (!runSucceeded(result)) return [];
   const found = [];
@@ -218,8 +277,8 @@ function findAllOnPath(name, exists, run) {
   return found;
 }
 
-function findOnPath(name, exists, run) {
-  return findAllOnPath(name, exists, run)[0] ?? null;
+function findOnPath(name, exists, run, env = {}, platform = process.platform) {
+  return findAllOnPath(name, exists, run, env, platform)[0] ?? null;
 }
 
 function isWindowsHostTriple(triple) {
@@ -227,6 +286,15 @@ function isWindowsHostTriple(triple) {
   if (!value) return false;
   if (CROSS_TRIPLE_RE.test(value)) return false;
   return WINDOWS_HOST_TRIPLE_RE.test(value);
+}
+
+function isPosixHostTriple(triple, platform) {
+  const value = String(triple ?? '').trim();
+  if (!value) return false;
+  if (POSIX_CROSS_TRIPLE_RE.test(value)) return false;
+  if (platform === 'linux') return /linux/i.test(value);
+  if (platform === 'darwin') return /darwin|apple/i.test(value);
+  return true;
 }
 
 function detectCompilerKindFromPath(ccPath) {
@@ -237,13 +305,17 @@ function detectCompilerKindFromPath(ccPath) {
   return null;
 }
 
-function findSiblingAr(ccPath, kind, exists) {
-  const dir = path.dirname(ccPath);
-  const candidates = kind === 'clang'
-    ? ['llvm-ar.exe', 'ar.exe', 'gcc-ar.exe']
-    : ['ar.exe', 'gcc-ar.exe', 'x86_64-w64-mingw32-ar.exe', 'llvm-ar.exe'];
+function findSiblingAr(ccPath, kind, exists, platform = process.platform) {
+  const dir = dirnameForPlatform(platform, ccPath);
+  const candidates = platform === 'win32'
+    ? (kind === 'clang'
+      ? ['llvm-ar.exe', 'ar.exe', 'gcc-ar.exe']
+      : ['ar.exe', 'gcc-ar.exe', 'x86_64-w64-mingw32-ar.exe', 'llvm-ar.exe'])
+    : (kind === 'clang'
+      ? ['llvm-ar', 'ar', 'gcc-ar']
+      : ['ar', 'gcc-ar', 'llvm-ar']);
   for (const name of candidates) {
-    const full = path.join(dir, name);
+    const full = joinForPlatform(platform, dir, name);
     if (safeExists(exists, full)) return full;
   }
   return null;
@@ -286,7 +358,35 @@ function hasClangHostSysroot(ccPath, target, env, exists, injected) {
   return false;
 }
 
-function validateGccCandidate(candidate, source, exists, run) {
+function validateGccCandidate(candidate, source, exists, run, platform = process.platform) {
+  if (platform !== 'win32') {
+    if (POSIX_CROSS_PATH_RE.test(candidate)) {
+      return { ok: false, reason: `cross-compiler path rejected: ${candidate}` };
+    }
+    const machineRes = safeRun(run, candidate, ['-dumpmachine']);
+    if (!runSucceeded(machineRes)) {
+      return { ok: false, reason: `gcc -dumpmachine failed for ${candidate}` };
+    }
+    const target = firstLine(machineRes.stdout);
+    if (!isPosixHostTriple(target, platform)) {
+      return { ok: false, reason: `target ${JSON.stringify(target)} is not a ${platform} host (rejected cross-compiler)` };
+    }
+    const verRes = safeRun(run, candidate, ['--version']);
+    const verText = String(verRes?.stdout ?? '');
+    const kind = basenameForPlatform(platform, candidate) === 'cc' && /clang/i.test(verText)
+      ? 'clang'
+      : 'gcc';
+    const version = runSucceeded(verRes) ? extractVersion(verText) : null;
+    return {
+      ok: true,
+      kind,
+      cc: candidate,
+      ar: findSiblingAr(candidate, kind, exists, platform),
+      version,
+      target,
+      source,
+    };
+  }
   if (/esp-clang|xtensa|riscv/i.test(candidate)) {
     return { ok: false, reason: `cross-compiler path rejected: ${candidate}` };
   }
@@ -304,14 +404,38 @@ function validateGccCandidate(candidate, source, exists, run) {
     ok: true,
     kind: 'gcc',
     cc: candidate,
-    ar: findSiblingAr(candidate, 'gcc', exists),
+    ar: findSiblingAr(candidate, 'gcc', exists, platform),
     version,
     target,
     source,
   };
 }
 
-function validateClangCandidate(candidate, source, env, exists, run, injected) {
+function validateClangCandidate(candidate, source, env, exists, run, injected, platform = process.platform) {
+  if (platform !== 'win32') {
+    if (POSIX_CROSS_PATH_RE.test(candidate)) {
+      return { ok: false, reason: `cross-compiler path rejected: ${candidate}` };
+    }
+    const machineRes = safeRun(run, candidate, ['-dumpmachine']);
+    if (!runSucceeded(machineRes)) {
+      return { ok: false, reason: `clang -dumpmachine failed for ${candidate}` };
+    }
+    const target = firstLine(machineRes.stdout);
+    if (!isPosixHostTriple(target, platform)) {
+      return { ok: false, reason: `target ${JSON.stringify(target)} is not a ${platform} host (rejected cross-compiler)` };
+    }
+    const verRes = safeRun(run, candidate, ['--version']);
+    const version = runSucceeded(verRes) ? extractVersion(verRes.stdout) : null;
+    return {
+      ok: true,
+      kind: 'clang',
+      cc: candidate,
+      ar: findSiblingAr(candidate, 'clang', exists, platform),
+      version,
+      target,
+      source,
+    };
+  }
   if (/esp-clang/i.test(candidate)) {
     return { ok: false, reason: `ESP-IDF esp-clang has no Windows host sysroot: ${candidate}` };
   }
@@ -338,7 +462,7 @@ function validateClangCandidate(candidate, source, env, exists, run, injected) {
     ok: true,
     kind: 'clang',
     cc: candidate,
-    ar: findSiblingAr(candidate, 'clang', exists),
+    ar: findSiblingAr(candidate, 'clang', exists, platform),
     version,
     target,
     source,
@@ -365,7 +489,7 @@ function validateZigCandidate(candidate, source, run) {
   };
 }
 
-function validateExplicitCc(candidate, origin, requestedMode, env, exists, run, injected) {
+function validateExplicitCc(candidate, origin, requestedMode, env, exists, run, injected, platform = process.platform) {
   const detected = detectCompilerKindFromPath(candidate);
   const tryOrder = [];
   if (detected) tryOrder.push(detected);
@@ -384,8 +508,8 @@ function validateExplicitCc(candidate, origin, requestedMode, env, exists, run, 
   let lastReason = `cannot identify compiler ${candidate}`;
   for (const kind of tryOrder) {
     let check;
-    if (kind === 'gcc') check = validateGccCandidate(candidate, origin, exists, run);
-    else if (kind === 'clang') check = validateClangCandidate(candidate, origin, env, exists, run, injected);
+    if (kind === 'gcc') check = validateGccCandidate(candidate, origin, exists, run, platform);
+    else if (kind === 'clang') check = validateClangCandidate(candidate, origin, env, exists, run, injected, platform);
     else check = validateZigCandidate(candidate, origin, run);
     if (check.ok) {
       if (VALID_KINDS.has(requestedMode) && requestedMode !== 'msvc' && check.kind !== requestedMode) {
@@ -401,99 +525,115 @@ function validateExplicitCc(candidate, origin, requestedMode, env, exists, run, 
   return { ok: false, reason: lastReason };
 }
 
-function findGccAuto(env, exists, run) {
+function findGccAuto(env, exists, run, platform = process.platform) {
   const seen = new Set();
   const tryCandidate = (candidate, source) => {
-    const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+    const key = platform === 'win32' ? candidate.toLowerCase() : candidate;
     if (seen.has(key) || !safeExists(exists, candidate)) return null;
     seen.add(key);
-    const check = validateGccCandidate(candidate, source, exists, run);
+    const check = validateGccCandidate(candidate, source, exists, run, platform);
     return check.ok ? check : null;
   };
 
-  // 1. %LOCALAPPDATA%\lvglui\toolchains\*\bin\gcc.exe
-  for (const { dir } of listLocalToolchainDirs(env)) {
-    for (const exe of ['gcc.exe', 'x86_64-w64-mingw32-gcc.exe']) {
-      const hit = tryCandidate(path.join(dir, 'bin', exe), 'local-toolchain');
+  // 1. local toolchains dir
+  for (const { dir } of listLocalToolchainDirs(env, platform)) {
+    const exes = platform === 'win32' ? ['gcc.exe', 'x86_64-w64-mingw32-gcc.exe'] : ['gcc'];
+    for (const exe of exes) {
+      const hit = tryCandidate(joinForPlatform(platform, dir, 'bin', exe), 'local-toolchain');
       if (hit) return hit;
     }
   }
 
   // 2. PATH
-  for (const exe of ['gcc', 'x86_64-w64-mingw32-gcc']) {
-    for (const candidate of findAllOnPath(exe, exists, run)) {
+  const pathNames = platform === 'win32' ? ['gcc', 'x86_64-w64-mingw32-gcc'] : ['gcc', 'cc'];
+  for (const exe of pathNames) {
+    for (const candidate of findAllOnPath(exe, exists, run, env, platform)) {
       const hit = tryCandidate(candidate, 'path');
       if (hit) return hit;
     }
   }
 
-  // 3. Common MinGW-w64 install directories
-  for (const dir of COMMON_GCC_DIRS) {
-    for (const exe of ['gcc.exe', 'x86_64-w64-mingw32-gcc.exe']) {
-      const hit = tryCandidate(path.join(dir, exe), 'common');
-      if (hit) return hit;
+  // 3. Common install directories
+  if (platform === 'win32') {
+    for (const dir of COMMON_GCC_DIRS) {
+      for (const exe of ['gcc.exe', 'x86_64-w64-mingw32-gcc.exe']) {
+        const hit = tryCandidate(path.join(dir, exe), 'common');
+        if (hit) return hit;
+      }
+    }
+  } else {
+    for (const dir of COMMON_POSIX_DIRS) {
+      for (const exe of ['gcc', 'cc']) {
+        const hit = tryCandidate(path.posix.join(dir, exe), 'common');
+        if (hit) return hit;
+      }
     }
   }
   return null;
 }
 
-function findClangAuto(env, exists, run, injected) {
+function findClangAuto(env, exists, run, injected, platform = process.platform) {
   const seen = new Set();
   const tryCandidate = (candidate, source) => {
-    const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+    const key = platform === 'win32' ? candidate.toLowerCase() : candidate;
     if (seen.has(key) || !safeExists(exists, candidate)) return null;
     seen.add(key);
-    const check = validateClangCandidate(candidate, source, env, exists, run, injected);
+    const check = validateClangCandidate(candidate, source, env, exists, run, injected, platform);
     return check.ok ? check : null;
   };
 
-  // 1. %LOCALAPPDATA%\lvglui\toolchains\*\bin\clang.exe
-  for (const { dir } of listLocalToolchainDirs(env)) {
-    const hit = tryCandidate(path.join(dir, 'bin', 'clang.exe'), 'local-toolchain');
+  // 1. local toolchains dir
+  for (const { dir } of listLocalToolchainDirs(env, platform)) {
+    const exe = platform === 'win32' ? 'clang.exe' : 'clang';
+    const hit = tryCandidate(joinForPlatform(platform, dir, 'bin', exe), 'local-toolchain');
     if (hit) return hit;
   }
 
   // 2. PATH
-  for (const candidate of findAllOnPath('clang', exists, run)) {
+  for (const candidate of findAllOnPath('clang', exists, run, env, platform)) {
     const hit = tryCandidate(candidate, 'path');
     if (hit) return hit;
   }
 
-  // 3. Common Windows host Clang directories
-  for (const dir of COMMON_CLANG_DIRS) {
-    const hit = tryCandidate(path.join(dir, 'clang.exe'), 'common');
+  // 3. Common host Clang directories
+  const dirs = platform === 'win32' ? COMMON_CLANG_DIRS : COMMON_POSIX_DIRS;
+  const exe = platform === 'win32' ? 'clang.exe' : 'clang';
+  for (const dir of dirs) {
+    const hit = tryCandidate(joinForPlatform(platform, dir, exe), 'common');
     if (hit) return hit;
   }
   return null;
 }
 
-function findZigAuto(env, exists, run) {
+function findZigAuto(env, exists, run, platform = process.platform) {
   const seen = new Set();
   const tryCandidate = (candidate, source) => {
-    const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+    const key = platform === 'win32' ? candidate.toLowerCase() : candidate;
     if (seen.has(key) || !safeExists(exists, candidate)) return null;
     seen.add(key);
     const check = validateZigCandidate(candidate, source, run);
     return check.ok ? check : null;
   };
 
-  // 1. %LOCALAPPDATA%\lvglui\toolchains\*\zig.exe (and bin\zig.exe)
-  for (const { dir } of listLocalToolchainDirs(env)) {
-    for (const rel of [['zig.exe'], ['bin', 'zig.exe']]) {
-      const hit = tryCandidate(path.join(dir, ...rel), 'local-toolchain');
+  // 1. local toolchains dir
+  const exe = platform === 'win32' ? 'zig.exe' : 'zig';
+  for (const { dir } of listLocalToolchainDirs(env, platform)) {
+    for (const rel of [[exe], ['bin', exe]]) {
+      const hit = tryCandidate(joinForPlatform(platform, dir, ...rel), 'local-toolchain');
       if (hit) return hit;
     }
   }
 
   // 2. PATH
-  for (const candidate of findAllOnPath('zig', exists, run)) {
+  for (const candidate of findAllOnPath('zig', exists, run, env, platform)) {
     const hit = tryCandidate(candidate, 'path');
     if (hit) return hit;
   }
 
   // 3. Common Zig install directories
-  for (const dir of COMMON_ZIG_DIRS) {
-    const hit = tryCandidate(path.join(dir, 'zig.exe'), 'common');
+  const dirs = platform === 'win32' ? COMMON_ZIG_DIRS : COMMON_POSIX_DIRS;
+  for (const dir of dirs) {
+    const hit = tryCandidate(joinForPlatform(platform, dir, exe), 'common');
     if (hit) return hit;
   }
   return null;
@@ -530,12 +670,14 @@ function findVcvarsAuto(env, exists, run) {
   return null;
 }
 
-// `<toolsRoot>/cmake/<version>/bin/cmake.exe` or `<toolsRoot>/ninja/<version>/ninja.exe`,
+// `<toolsRoot>/cmake/<version>/bin/cmake[.exe]` or `<toolsRoot>/ninja/<version>/ninja[.exe]`,
 // newest version first. Unreadable roots are skipped.
-function findInIdfTools(name, roots, exists) {
-  const tail = name === 'cmake' ? ['bin', 'cmake.exe'] : ['ninja.exe'];
+function findInIdfTools(name, roots, exists, platform = process.platform) {
+  const tail = platform === 'win32'
+    ? (name === 'cmake' ? ['bin', 'cmake.exe'] : ['ninja.exe'])
+    : (name === 'cmake' ? ['bin', 'cmake'] : ['ninja']);
   for (const toolsRoot of roots) {
-    const base = path.join(toolsRoot, name);
+    const base = joinForPlatform(platform, toolsRoot, name);
     let entries;
     try {
       entries = fs.readdirSync(base, { withFileTypes: true });
@@ -547,22 +689,32 @@ function findInIdfTools(name, roots, exists) {
       .map((entry) => entry.name)
       .sort(compareVersionsDesc);
     for (const version of versions) {
-      const candidate = path.join(base, version, ...tail);
+      const candidate = joinForPlatform(platform, base, version, ...tail);
       if (safeExists(exists, candidate)) return candidate;
     }
   }
   return null;
 }
 
-function findBuildToolAuto(item, { root, env, exists, run, preferIdf }) {
+function findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform = process.platform }) {
   const roots = idfToolsRoots(root, env);
+  if (platform !== 'win32') {
+    const onPath = findOnPath(item, exists, run, env, platform);
+    if (onPath) return { path: onPath, source: 'path' };
+    for (const dir of COMMON_POSIX_DIRS) {
+      const candidate = path.posix.join(dir, item);
+      if (safeExists(exists, candidate)) return { path: candidate, source: 'common' };
+    }
+    const fromIdf = findInIdfTools(item, roots, exists, platform);
+    return fromIdf ? { path: fromIdf, source: 'idf-tools' } : null;
+  }
   const idfFirst = preferIdf === true
     || (typeof env?.IDF_TOOLS_PATH === 'string' && env.IDF_TOOLS_PATH.trim() !== '');
-  let fromIdf = idfFirst ? findInIdfTools(item, roots, exists) : null;
+  let fromIdf = idfFirst ? findInIdfTools(item, roots, exists, platform) : null;
   if (fromIdf) return { path: fromIdf, source: 'idf-tools' };
-  const onPath = findOnPath(item, exists, run);
+  const onPath = findOnPath(item, exists, run, env, platform);
   if (onPath) return { path: onPath, source: 'path' };
-  if (!idfFirst) fromIdf = findInIdfTools(item, roots, exists);
+  if (!idfFirst) fromIdf = findInIdfTools(item, roots, exists, platform);
   return fromIdf ? { path: fromIdf, source: 'idf-tools' } : null;
 }
 
@@ -579,7 +731,7 @@ function configuredPath(root, build, item, env, envKey) {
   return '';
 }
 
-function toolchainCacheKey({ root, build, env }) {
+function toolchainCacheKey({ root, build, env, platform = process.platform }) {
   const envToolchain = typeof env[ENV_KEYS.toolchain] === 'string' ? env[ENV_KEYS.toolchain].trim().toLowerCase() : '';
   const cfgToolchain = typeof build.toolchain === 'string' ? build.toolchain.trim().toLowerCase() : '';
   const normalizeOptional = (val) => (typeof val === 'string' && val.trim() !== ''
@@ -607,13 +759,13 @@ function toolchainCacheKey({ root, build, env }) {
       'ProgramFiles(x86)': typeof env['ProgramFiles(x86)'] === 'string' ? env['ProgramFiles(x86)'] : '',
       ProgramFiles: typeof env.ProgramFiles === 'string' ? env.ProgramFiles : '',
       LOCALAPPDATA: typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA : '',
-      localToolchains: localToolchainsFingerprint(env),
+      localToolchains: localToolchainsFingerprint(env, platform),
       USERPROFILE: typeof env.USERPROFILE === 'string' ? env.USERPROFILE : '',
       HOME: typeof env.HOME === 'string' ? env.HOME : '',
       PATH: createHash('sha256').update(typeof env.PATH === 'string' ? env.PATH : '').digest('hex'),
     },
     arch: process.arch,
-    platform: process.platform,
+    platform,
   };
   return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
 }
@@ -761,6 +913,8 @@ export function findToolchain(options = {}) {
   const env = isPlainObject(options.env) ? options.env : {};
   const exists = typeof options.exists === 'function' ? options.exists : fs.existsSync;
   const run = typeof options.run === 'function' ? options.run : defaultRun;
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
+  const hints = hintsFor(platform);
 
   // Test doubles (injected exists/run) bypass the cache so mocked lookups stay
   // deterministic. LVGLUI_NO_CACHE=1 disables memory and disk caches entirely.
@@ -771,7 +925,7 @@ export function findToolchain(options = {}) {
     : cacheDirectory(env);
   let cacheKey = null;
   if (useCache) {
-    cacheKey = toolchainCacheKey({ root, build, env });
+    cacheKey = toolchainCacheKey({ root, build, env, platform });
     const fromMemory = memoryCache.get(cacheKey);
     if (fromMemory) {
       if (cachePathsValid(fromMemory)) return cloneResult(fromMemory);
@@ -808,7 +962,9 @@ export function findToolchain(options = {}) {
       const explicitVcvars = resolveExplicitPath(root, build, env, 'vcvars', ENV_KEYS.vcvars);
 
       if (mode === 'msvc') {
-        if (explicitVcvars) {
+        if (platform !== 'win32') {
+          problems.push(`vcvars: ${hints.vcvars}`);
+        } else if (explicitVcvars) {
           if (safeExists(exists, explicitVcvars.value)) {
             kind = 'msvc';
             vcvars = explicitVcvars.value;
@@ -826,7 +982,7 @@ export function findToolchain(options = {}) {
             vcvars = auto.path;
             origins.compiler = auto.source;
           } else {
-            problems.push(`vcvars: not found (${HINTS.vcvars})`);
+            problems.push(`vcvars: not found (${hints.vcvars})`);
           }
         }
       } else if (explicitCc) {
@@ -836,7 +992,7 @@ export function findToolchain(options = {}) {
             : `configured path ${JSON.stringify(explicitCc.value)} does not exist (explicit paths are never replaced by discovery)`;
           problems.push(`cc: ${envOrCfg}`);
         } else {
-          const checked = validateExplicitCc(explicitCc.value, explicitCc.origin, mode, env, exists, run, injected);
+          const checked = validateExplicitCc(explicitCc.value, explicitCc.origin, mode, env, exists, run, injected, platform);
           if (checked.ok) {
             kind = checked.kind;
             cc = checked.cc;
@@ -850,49 +1006,7 @@ export function findToolchain(options = {}) {
           }
         }
       } else if (mode === 'gcc') {
-        const hit = findGccAuto(env, exists, run);
-        if (hit) {
-          kind = 'gcc';
-          cc = hit.cc;
-          ar = hit.ar;
-          vcvars = '';
-          version = hit.version;
-          target = hit.target;
-          origins.compiler = hit.source;
-        } else {
-          problems.push(`gcc: not found (${HINTS.gcc})`);
-        }
-      } else if (mode === 'clang') {
-        const hit = findClangAuto(env, exists, run, injected);
-        if (hit) {
-          kind = 'clang';
-          cc = hit.cc;
-          ar = hit.ar;
-          vcvars = '';
-          version = hit.version;
-          target = hit.target;
-          origins.compiler = hit.source;
-        } else {
-          problems.push(`clang: not found (${HINTS.clang})`);
-        }
-      } else if (mode === 'zig') {
-        const hit = findZigAuto(env, exists, run);
-        if (hit) {
-          kind = 'zig';
-          cc = hit.cc;
-          ar = hit.ar;
-          vcvars = '';
-          version = hit.version;
-          target = hit.target;
-          origins.compiler = hit.source;
-        } else {
-          problems.push(`zig: not found (${HINTS.zig})`);
-        }
-      } else {
-        // mode === 'auto': gcc -> clang -> zig -> msvc
-        const hit = findGccAuto(env, exists, run)
-          || findClangAuto(env, exists, run, injected)
-          || findZigAuto(env, exists, run);
+        const hit = findGccAuto(env, exists, run, platform);
         if (hit) {
           kind = hit.kind;
           cc = hit.cc;
@@ -902,14 +1016,58 @@ export function findToolchain(options = {}) {
           target = hit.target;
           origins.compiler = hit.source;
         } else {
+          problems.push(`gcc: not found (${hints.gcc})`);
+        }
+      } else if (mode === 'clang') {
+        const hit = findClangAuto(env, exists, run, injected, platform);
+        if (hit) {
+          kind = 'clang';
+          cc = hit.cc;
+          ar = hit.ar;
+          vcvars = '';
+          version = hit.version;
+          target = hit.target;
+          origins.compiler = hit.source;
+        } else {
+          problems.push(`clang: not found (${hints.clang})`);
+        }
+      } else if (mode === 'zig') {
+        const hit = findZigAuto(env, exists, run, platform);
+        if (hit) {
+          kind = 'zig';
+          cc = hit.cc;
+          ar = hit.ar;
+          vcvars = '';
+          version = hit.version;
+          target = hit.target;
+          origins.compiler = hit.source;
+        } else {
+          problems.push(`zig: not found (${hints.zig})`);
+        }
+      } else {
+        // mode === 'auto': gcc -> clang -> zig (-> msvc on Windows only)
+        const hit = findGccAuto(env, exists, run, platform)
+          || findClangAuto(env, exists, run, injected, platform)
+          || findZigAuto(env, exists, run, platform);
+        if (hit) {
+          kind = hit.kind;
+          cc = hit.cc;
+          ar = hit.ar;
+          vcvars = '';
+          version = hit.version;
+          target = hit.target;
+          origins.compiler = hit.source;
+        } else if (platform === 'win32') {
           const msvc = findVcvarsAuto(env, exists, run);
           if (msvc) {
             kind = 'msvc';
             vcvars = msvc.path;
             origins.compiler = msvc.source;
           } else {
-            problems.push(`compiler: not found (${HINTS.compiler})`);
+            problems.push(`compiler: not found (${hints.compiler})`);
           }
+        } else {
+          problems.push(`compiler: not found (${hints.compiler})`);
         }
       }
     }
@@ -930,12 +1088,12 @@ export function findToolchain(options = {}) {
         }
         continue;
       }
-      const auto = findBuildToolAuto(item, { root, env, exists, run, preferIdf });
+      const auto = findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform });
       if (auto) {
         found[item] = auto.path;
         origins[item] = auto.source;
       } else {
-        problems.push(`${item}: not found (${HINTS[item]})`);
+        problems.push(`${item}: not found (${hints[item]})`);
       }
     }
   } catch (e) {

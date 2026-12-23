@@ -28,6 +28,7 @@ import { FRAME_MS, normalizeTaps } from './taps.mjs';
 import { DRAG_SETTLE_MS, ENC_TURN_TICK_MS, KEY_HOLD_MS, normalizeGestures, shotGestureArg } from './gestures.mjs';
 import { resolveMockData } from './mock.mjs';
 import { checkManagedDirs, publishBundle } from './publish.mjs';
+import { shotExeName } from './platform.mjs';
 
 const DEFAULT_FRAMES = 12;
 const SHOT_TIMEOUT_MS = 120_000;
@@ -693,7 +694,8 @@ export function renderProject(ctx, options = {}) {
     }
   }
 
-  const shotPath = path.join(ctx.buildDir, 'shot.exe');
+  const shotBin = shotExeName();
+  const shotPath = path.join(ctx.buildDir, shotBin);
   const rawPath = path.join(ctx.buildDir, '.fb.bin');
   const pngPath = path.join(outDir, 'shot.png');
   const treePath = path.join(outDir, 'tree.json');
@@ -808,7 +810,7 @@ export function renderProject(ctx, options = {}) {
   }
 
   if (!fs.existsSync(shotPath)) {
-    return fail('build', `shot.exe not found after build: ${shotPath}`);
+    return fail('build', `${shotBin} not found after build: ${shotPath}`);
   }
 
   // Write resolved mock data into a private OS temp dir so it never enters

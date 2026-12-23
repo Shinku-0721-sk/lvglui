@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { cacheRootDir } from './platform.mjs';
 
 export const ENV_CACHE_VERSION = 1;
 
@@ -39,12 +40,15 @@ function normalizedPath(value) {
  * Directory holding user-level cache files. `LVGLUI_CACHE_DIR` overrides the
  * default so tests and isolated builds can point at a private directory.
  */
-export function cacheDirectory(env = process.env) {
+export function cacheDirectory(env = process.env, platform = process.platform, homeDir = undefined) {
   const override = typeof env?.LVGLUI_CACHE_DIR === 'string' ? env.LVGLUI_CACHE_DIR.trim() : '';
   if (override !== '') return path.resolve(override);
-  const localAppData = typeof env?.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
-  if (localAppData !== '') return path.join(localAppData, 'lvglui', 'cache');
-  return path.join(os.tmpdir(), 'lvglui-cache');
+  if (platform === 'win32') {
+    const localAppData = typeof env?.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
+    if (localAppData !== '') return path.join(localAppData, 'lvglui', 'cache');
+    return path.join(os.tmpdir(), 'lvglui-cache');
+  }
+  return path.posix.join(cacheRootDir(platform, env, homeDir), 'cache');
 }
 
 /** `LVGLUI_NO_CACHE=1` disables both memory and disk caches. */

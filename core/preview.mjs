@@ -294,6 +294,16 @@ export function previewProject(ctx, options = {}) {
   const problem = projectProblem(ctx);
   if (problem) return failure('ctx', problem);
 
+  const platform = typeof opts.platform === 'string' ? opts.platform : process.platform;
+  if (platform !== 'win32') {
+    return failure(
+      'platform',
+      '原生 Win32 预览窗口 (preview.exe) 仅支持 Windows；'
+        + '在 Linux/macOS 上请使用 `lvglui serve` 启动浏览器热重载预览，'
+        + '或使用无头 `lvglui render` / MCP `render_ui`。',
+    );
+  }
+
   const resolved = resolveToolchain(ctx);
   const toolchain = resolved.ok ? resolved.toolchain : null;
 
@@ -417,7 +427,8 @@ export function previewPidPath(ctx) {
  *
  * @returns {{ok: boolean, stopped: boolean, pid: number|null, message: string}}
  */
-export function stopPreview(ctx) {
+export function stopPreview(ctx, options = {}) {
+  const platform = typeof options?.platform === 'string' ? options.platform : process.platform;
   const file = previewPidPath(ctx);
   let data = null;
   try {
@@ -437,6 +448,19 @@ export function stopPreview(ctx) {
   } catch {
     try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
     return { ok: true, stopped: false, pid, message: 'preview is not running' };
+  }
+  if (platform !== 'win32') {
+    let ok = false;
+    try {
+      process.kill(pid, 'SIGTERM');
+      ok = true;
+    } catch {
+      ok = false;
+    }
+    try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+    return ok
+      ? { ok: true, stopped: true, pid, message: 'preview stopped' }
+      : { ok: false, stopped: false, pid, message: 'failed to send SIGTERM to preview process' };
   }
   let status = null;
   try {

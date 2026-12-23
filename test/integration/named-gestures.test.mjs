@@ -185,7 +185,7 @@ test('named gestures: rejects missing, hidden, hidden-ancestor and offscreen tar
 });
 
 test('named gestures: compiles and fails cleanly at runtime when LV_USE_OBJ_NAME is disabled', {
-  skip: SKIP,
+  skip: process.platform !== 'win32' ? 'direct Windows recompile check is Windows-only' : SKIP,
   timeout: 15 * 60 * 1000,
 }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-no-objname-'));

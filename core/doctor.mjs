@@ -333,7 +333,7 @@ function checkToolchain(toolchain) {
       );
     }
     const labels = {
-      gcc: 'gcc (MinGW-w64)',
+      gcc: process.platform === 'win32' ? 'gcc (MinGW-w64)' : 'gcc',
       clang: 'clang',
       zig: 'zig cc',
     };

@@ -4,7 +4,7 @@
 
 [简体中文](README.md) | English
 
-![Platform](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6?style=flat-square)
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-5.x%20%7C%206.x-E7352C?style=flat-square)
 ![LVGL](https://img.shields.io/badge/LVGL-9.x-2E8B57?style=flat-square)
 ![Toolchains](https://img.shields.io/badge/Toolchain-GCC%20%7C%20Clang%20%7C%20Zig%20%7C%20MSVC-4B5563?style=flat-square)
@@ -38,12 +38,19 @@
 
 ### 1. Prerequisites
 
-- **Windows 10/11** + **Node.js ≥ 22**
+- **Node.js ≥ 22** on **Windows 10/11, Linux, or macOS**:
+
+| Platform | Headless Build / Render / Gestures / MCP | Browser Live Reload (`serve`) | Native Preview Window (`preview`) |
+| --- | --- | --- | --- |
+| Windows 10/11 | ✅ | ✅ | ✅ (Win32 `preview.exe`) |
+| Linux / macOS | ✅ | ✅ | — (use `lvglui serve`) |
+
 - **Zero runtime dependencies for base compiling and rendering**: before using `font add` to generate custom fonts, run `npm install` once in the `lvglui` repository root (to install `lv_font_conv`).
-- **A C compiler** (auto-detected in order `GCC → Clang → zig cc → MSVC`):
-  - **Recommended (lightest):** extract portable [w64devkit](https://github.com/skeeto/w64devkit/releases) (MinGW-w64 GCC, tens of MB) into `%LOCALAPPDATA%\lvglui\toolchains\w64devkit` — no global PATH setup needed.
-  - **Also supported:** MSYS2 (`ucrt64`/`mingw64`), LLVM-MinGW / Clang, `zig cc`, or an existing Visual Studio 2022 install (automatic fallback).
-  - *CMake / Ninja* are automatically reused from your ESP-IDF tools directory when available.
+- **One-command toolchain setup** (auto-detected in order `GCC → Clang → zig cc → MSVC`):
+  - **Windows (recommended):** run `node cli/lvglui.mjs setup` (add `--yes` in non-TTY shells, or `--dry-run` to inspect the plan). It downloads a pinned official WinLibs MinGW-w64 GCC `.zip` (bundling CMake & Ninja), verifies its SHA-256 checksum, and silently extracts it with Windows native `tar -xf` into `%LOCALAPPDATA%\lvglui\toolchains\winlibs-gcc-16.2.0` (supports `--url`/`--sha256` and `LVGLUI_SETUP_URL`/`LVGLUI_SETUP_SHA256` mirror overrides).
+  - **Windows alternatives:** extract portable [w64devkit](https://github.com/skeeto/w64devkit/releases) into `%LOCALAPPDATA%\lvglui\toolchains\w64devkit`, or use MSYS2 (`ucrt64`/`mingw64`), LLVM-MinGW / Clang, `zig cc`, or Visual Studio 2022 (automatic fallback).
+  - **Linux / macOS:** run `node cli/lvglui.mjs setup` to check `gcc`/`clang` + `cmake` + `ninja`; if missing, it prints package-manager commands (Ubuntu/Debian: `sudo apt install build-essential cmake ninja-build`; macOS: `xcode-select --install && brew install cmake ninja`).
+  - *CMake / Ninja* on Windows are automatically reused from your ESP-IDF tools directory when available.
 - **An existing ESP-IDF 5.x (≥ 5.0) or 6.x + LVGL 9.x project** (IDF and LVGL are discovered from project metadata, never blindly from global shell env).
 
 ### 2. Three commands to your first PNG

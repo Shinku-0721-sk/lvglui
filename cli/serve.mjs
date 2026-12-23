@@ -100,6 +100,30 @@ function listenAttempt(server, port) {
  *   installSignalHandlers?: boolean}} [options]
  * @returns {Promise<number>} 0 once listening, 3 when no port can be bound
  */
+export function terminateChild(child, platform = process.platform, killSync = spawnSync) {
+  if (!child) return false;
+  try {
+    if (platform === 'win32' && typeof child.pid === 'number') {
+      // The render child spawns cmd -> cmake -> ninja. taskkill /T reaches
+      // the whole tree; a bare kill would leave builders holding the lock.
+      // Spawn it synchronously: the CLI exits right after close().
+      killSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      return true;
+    }
+    if (typeof child.kill === 'function') {
+      child.kill('SIGTERM');
+      return true;
+    }
+    return false;
+  } catch {
+    // best effort: the process already exited
+    return false;
+  }
+}
+
 export async function runServe(flags = {}, options = {}) {
   const opts = options !== null && typeof options === 'object' ? options : {};
   const ctx = opts.ctx ?? loadContext({
@@ -368,22 +392,7 @@ export async function runServe(flags = {}, options = {}) {
   const killRenderChild = () => {
     const child = renderChild;
     renderChild = null;
-    if (!child) return;
-    try {
-      if (process.platform === 'win32' && typeof child.pid === 'number') {
-        // The render child spawns cmd -> cmake -> ninja. taskkill /T reaches
-        // the whole tree; a bare kill would leave builders holding the lock.
-        // Spawn it synchronously: the CLI exits right after close().
-        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'ignore',
-        });
-      } else {
-        child.kill('SIGTERM');
-      }
-    } catch {
-      // best effort: the process already exited
-    }
+    terminateChild(child);
   };
 
   let closed = false;

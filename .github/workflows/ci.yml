@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
@@ -9,32 +10,70 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: windows-latest
-    timeout-minutes: 20
+  unit:
+    name: unit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-
       - run: npm ci
-
       - run: npm test
+      - run: npm pack --dry-run
 
-      # The integration tests render the committed fixture project against
-      # LVGL 9.6; the cache keeps the source download off the common path.
+  integration-posix:
+    name: integration (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      LVGLUI_TEST_REQUIRE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install build tools (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gcc cmake ninja-build
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja
+      - run: npm ci
       - uses: actions/cache@v4
         with:
           path: test/.tmp/lvgl
           key: lvgl-9.6.0-${{ hashFiles('test/fixtures/fetch-lvgl.mjs') }}
-
       - run: npm run test:fixture:fetch
-
       - run: npm run test:integration
-        env:
-          LVGLUI_TEST_REQUIRE: '1'
 
-      - run: npm pack --dry-run
+  integration-windows:
+    name: integration (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      LVGLUI_TEST_REQUIRE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/cache@v4
+        with:
+          path: test/.tmp/lvgl
+          key: lvgl-9.6.0-${{ hashFiles('test/fixtures/fetch-lvgl.mjs') }}
+      - run: npm run test:fixture:fetch
+      - run: npm run test:integration
