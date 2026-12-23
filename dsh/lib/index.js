@@ -9,7 +9,7 @@ const skillDir = path.resolve(here, '..', '..', 'skills', 'lvglui');
 const skillPath = path.join(skillDir, 'SKILL.md');
 
 const DESCRIPTION =
-  '用 lvglui 在 ESP-IDF 6.x + LVGL 9.x 工程里编写/调整 UI：渲染截图、读控件树、只改 UI 层，业务逻辑走 ui_port。';
+  '用 lvglui 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写/调整 UI：渲染截图、读控件树、只改 UI 层，业务逻辑走 ui_port。';
 const WHEN_TO_USE =
   '当用户要在 ESP32 LVGL 工程里新增/修改页面、布局、控件、字体，或要看当前 UI 的 PC 预览时。';
 

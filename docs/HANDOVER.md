@@ -7,14 +7,14 @@
 ## 1. 项目概览与当前状态
 
 - **项目名称 / 版本**：`lvglui` v1.2.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
-- **运行平台与前提**：Windows 10/11、Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、Visual Studio 2022（MSVC + CMake + Ninja）
+- **运行平台与前提**：Windows 10/11、Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、C 编译器（默认按 `MinGW-w64 GCC → Clang → zig cc → MSVC` 自动探测，推荐绿色版 `w64devkit`，自动兜底兼容 VS2022 MSVC）+ CMake + Ninja
 - **目标对象**：已有的 **ESP-IDF 5.x / 6.x + LVGL 9.x（16-bit RGB565）** 工程
 - **核心理念**：把被测工程的同一份 UI C 源码与同一份 LVGL 源码在 PC 上编译为原生程序：
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
   - 对外接口：CLI（`cli/lvglui.mjs`）、通用标准 MCP stdio Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）、通用 AI Skill（`skills/lvglui/SKILL.md`）以及可选的 DeepSeek Harness 薄适配层（`dsh/`）。
-- **当前仓库状态**（截至 `release: 1.2.0`）：
-  - 主分支 `main` 处于 `1.2.0` 稳定版，公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
+- **当前仓库状态**（已合入 M9.5 ESP-IDF 5.x / 6.x 双代兼容与 M9a 多工具链后端）：
+  - 主分支已支持 **ESP-IDF 5.x（≥ 5.0）与 6.x**、以及 **GCC / Clang / `zig cc` / MSVC** 四种编译器后端（默认 `auto` 自动探测，可通过 `LVGLUI_TOOLCHAIN` 或 `build.toolchain` 指定）；公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
   - 本地可能存在历史 `.claude/worktrees/` 及未跟踪的 `.dsh/`，改动前先确认所在 worktree 与 `git status`。
 
 ---
@@ -36,7 +36,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
               → build.mjs (lvglui.cmake + build.cmd) + lvconf.mjs (冷启动 lv_conf.h) + buildlock.mjs (.build-lock)
                                 │
                                 ▼
-  CMakeLists.txt + host/ (MSVC + Ninja) ──► 被测工程/.lvglui/build/
+  CMakeLists.txt + host/ (GCC / Clang / Zig / MSVC + Ninja) ──► 被测工程/.lvglui/build/
      ├── ui_obj      (host/ui_entry.c + 被测工程 uiDir/*.c)
      ├── ui.dll      (ui_obj + lvgl + host/ui.def)
      ├── preview.exe (host/preview_main.c，不含任何 LVGL 代码)
@@ -68,7 +68,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 
 | 分组 | 模块 | 关键职责与注意点 |
 | --- | --- | --- |
-| **上下文与发现** | `context.mjs` | `loadContext()`：只读组合缝，串联工程发现、配置校验、IDF/LVGL/分辨率/多页检测与路径派生。**故意不探测 MSVC 工具链**，保证无 VS 环境也能运行配置/发现类逻辑。 |
+| **上下文与发现** | `context.mjs` | `loadContext()`：只读组合缝，串联工程发现、配置校验、IDF/LVGL/分辨率/多页检测与路径派生。**故意不探测 C 编译器工具链**，保证无编译环境也能运行配置/发现类逻辑。 |
 | | `config.mjs` | `lvglui.json`（`schema: 1`）读写与规范化。校验 `display`（16..2048，色深仅 16）、`uiDir`/`build.dir`/`font.file` 不得逃逸工程根。 |
 | | `discover.mjs` | 向上查找工程根（`lvglui.json` 或 `CMakeLists.txt` 含 `project()` + `sdkconfig`/`main/`），**自动跳过 `toolRoot` 及其子目录**。探测 UI 目录与入口函数（配置 → `lv_screen_load(...)` 调用点 → `lv_obj_t *fn(...)` 定义）。 |
 | | `idf.mjs` | ESP-IDF 5.x / 6.x 发现，顺序：`config.idfPath` → `build/project_description.json` → `.vscode/settings.json`（支持 JSONC 去注释、`idf.currentSetup` / `idf.espIdfPathWin` / `idf.espIdfPath`）→ `env.IDF_PATH`。支持直接目录与 `<dir>/esp-idf` 布局；按 `esp_idf_version.h` → `tools/cmake/version.cmake` → `version.txt` 解析版本并校验主版本为 5 或 6。 |
@@ -76,10 +76,10 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | | `display.mjs` | 纯函数解析宽高与色深。优先级：`cli > config.display > sdkconfig > sourceText`。**绝不默认 240×320**；色深只接受 16-bit RGB565。 |
 | | `pages.mjs` | 静态正则检测可选多页契约（`ui_page_count` / `ui_page_name` / `ui_page_show`），只实现部分时直接报错；提供安全文件名生成（`pageFileStems`）。 |
 | **配置与构建** | `kconfig.mjs` | `sdkconfig` → `lv_conf.h` 翻译器。以 `lv_conf_template.h` 为白名单过滤，过滤 `BUILD_ONLY`、`DEPRECATED`（`LV_COLOR_DEPTH`）与空字符串宏；通过 `writeIfChanged` 避免无变化写盘触发全量重编。 |
-| | `toolchain.mjs` | 发现 `vcvars64.bat`、`cmake.exe`、`ninja.exe`。单项顺序：显式配置 → 环境变量（`LVGLUI_VCVARS`/`CMAKE`/`NINJA`）→ 自动发现（`VCINSTALLDIR`/`vswhere.exe`/`where.exe`/ESP-IDF tools 目录）。显式路径失效时不静默回退。探测结果缓存到进程内 Map 与用户级磁盘缓存（`LVGLUI_CACHE_DIR` 覆盖、`LVGLUI_NO_CACHE=1` 禁用），命中前用 `fs.existsSync` 复验三个路径；`IDF_TOOLS_PATH` 已设置时先查 IDF tools 目录再考虑 `where.exe`。 |
+| | `toolchain.mjs` | 发现 C 编译器后端（`auto`: `gcc → clang → zig → msvc`，支持绿色 `w64devkit` / MSYS2 / LLVM-MinGW / Zig / `vcvars64.bat`）、`cmake.exe`、`ninja.exe`。单项顺序：显式配置 → 环境变量（`LVGLUI_TOOLCHAIN`/`LVGLUI_CC`/`LVGLUI_VCVARS`/`LVGLUI_CMAKE`/`LVGLUI_NINJA`）→ 自动发现（`%LOCALAPPDATA%\lvglui\toolchains\`、常见安装目录、`VCINSTALLDIR`/`vswhere.exe`/`where.exe`/ESP-IDF tools）。显式路径失效时不静默回退；老配置仅设 `build.vcvars` / `LVGLUI_VCVARS` 时默认走 `msvc`。探测结果缓存到进程内 Map 与用户级磁盘缓存（`LVGLUI_CACHE_DIR` / `LVGLUI_NO_CACHE=1`），命中前用 `fs.existsSync` 复验。 |
 | | `envcache.mjs` | 用户级缓存目录与 `vcvars64.bat` 环境快照缓存（键含 vcvars 路径/size/mtime、平台架构与 `VSLANG`；命中前校验 `PATH`/`INCLUDE`/`LIB` 非空且 PATH 上能找到 `cl.exe`）；`LVGLUI_CACHE_DIR` / `LVGLUI_NO_CACHE=1` 控制隔离与禁用。 |
 | | `buildstamp.mjs` | `.configure-stamp.json`（跳过冗余 `cmake configure`）与 `.build-stamp.json`（保守 Fast Skip 指纹：UI `.c/.h`、`ui_port.h`、`lv_conf.h` 内容、`lvglui.cmake` 内容、`lvglui.json`/`sdkconfig`、工具源码、LVGL 路径与 `src`/`include`、可选 `LVGLUI_PREBUILT_LVGL` 路径/stat、工具链与 `CMAKE_BUILD_TYPE`；任何缺失/变更/mtime ≥ 上次构建开始时间一律回退完整构建）。导出 `walkFiles` / `hashFileList` 供 `lvglcache.mjs` 复用（热路径 Fast Skip 仍保持轻量 `mtimeMs` 检查）。 |
-| | `lvglcache.mjs` | 跨工程共享预编译 `lvgl.lib` 静态库缓存（零三方依赖，位于 `<cacheDir>/lvgl-lib/`）。键为强 `sha256`（协议版本 `lvgl-lib-cache-v2` + 配方版本 `2` + LVGL 源码内容 SHA-256 指纹〔按确定性相对路径排序，忽略 `mtimeMs` 与绝对目录路径〕+ `lv_conf.h` 内容哈希 + `cl.exe`/`vcvars` 路径与 size/mtime + `x64`/`Release`/`CFLAGS` + FreeType 开关与头文件指纹 + `CMakeLists.txt` LVGL 目标摘要）。写入与 LRU 淘汰复用 `.build-lock`，原子发布（`lvgl.lib.tmp.<pid>` → hash → rename `lvgl.lib` → 写 `manifest.json.tmp.<pid>` → 最后 rename `manifest.json`），命中严格重算 `sha256(lvgl.lib)`，损坏自动删条并返回 miss。默认上限 4 份 / 160 MB（`LVGLUI_LVGL_CACHE_MAX_ENTRIES` 可覆盖，`LVGLUI_NO_CACHE=1` 禁用读写）。 |
+| | `lvglcache.mjs` | 跨工程共享预编译 LVGL 静态库缓存（`lvgl.lib` / `liblvgl.a`，零三方依赖，位于 `<cacheDir>/lvgl-lib/`）。键为强 `sha256`（协议版本 `lvgl-lib-cache-v2` + 配方版本 `3` + 编译器类型与版本/路径 + LVGL 源码内容 SHA-256 指纹 + `lv_conf.h` 内容哈希 + `x64`/`Release`/`CFLAGS` + FreeType 开关与头文件指纹 + `CMakeLists.txt` LVGL 目标摘要）。写入与 LRU 淘汰复用 `.build-lock`，原子发布（先写临时文件、核验哈希再 rename `manifest.json`），命中严格重算 SHA-256，损坏自动删条并返回 miss。默认上限 4 份 / 160 MB（`LVGLUI_LVGL_CACHE_MAX_ENTRIES` 可覆盖，`LVGLUI_NO_CACHE=1` 禁用读写）。 |
 | | `hostsources.mjs` | 工具侧 host 源码清单（`LAUNCHER_SOURCES`），供 `preview.mjs` 启动器过期检测与 `buildstamp.mjs` 指纹共用，避免循环依赖。 |
 | | `build.mjs` | 生成 `lvglui.cmake` 与 `build.cmd`，检测并清理过期 CMakeCache（`clearStaleCmakeCache`，含 `LVGLUI_PREBUILT_LVGL` 与 `CMAKE_BUILD_TYPE`）；获取构建锁并确保 `lv_conf.h` 后优先用缓存的 vcvars 环境快照直调 `cmake`/`ninja`（冷构建或缓存失效时查 `lvglcache`：命中走 `LVGLUI_PREBUILT_LVGL` 极速链接，失败自动淘汰条目并置空回退源码重编一次，未命中编成功后发布 `lvgl.lib`；已就绪热工程保留本地 `lvgl.lib` 增量构建不重配）；并在 `.configure-stamp.json` 匹配时跳过 `cmake configure`；写 UTF-8 `build.log` 与 `.build-stamp.json`。 |
 | | `lvconf.mjs` | 冷启动 `lv_conf.h` 准备与复用辅助模块（由 `build.mjs` / `render.mjs` 共用），确保无缓存首次构建也能生成与固件一致的预览配置。 |
@@ -103,7 +103,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 
 ### 3.3 宿主 C 层 (`CMakeLists.txt` & `host/`)
 
-- `CMakeLists.txt`：强制 C11；CMake 4 + Ninja 单配置生成器默认强制 `Release`（避免 Debug 的 `/RTC1` 与 `/O2` 冲突导致 MSVC D8016）；MSVC 启用 `/utf-8`。通过 `LVGLUI_*` 缓存变量接收被测工程路径、入口、尺寸、字体、多页、端口头目录；当 `LVGLUI_PREBUILT_LVGL` 指向存在的预编译 `lvgl.lib` 时切换为 `STATIC IMPORTED` 目标并挂上等价的 `INTERFACE_*` 头路径、宏与 FreeType 依赖。
+- `CMakeLists.txt`：强制 C11；CMake 4 + Ninja 单配置生成器默认强制 `Release`（避免 Debug 的 `/RTC1` 与 `/O2` 冲突导致 MSVC D8016）；按 `LVGLUI_TOOLCHAIN_KIND`（`gcc|clang|zig|msvc`）配置编译器标志（MSVC 启用 `/utf-8`，GCC/Clang/Zig 静态链接兼容与 MinGW 运行时设置）。通过 `LVGLUI_*` 缓存变量接收被测工程路径、入口、尺寸、字体、多页、端口头目录；当 `LVGLUI_PREBUILT_LVGL` 指向存在的预编译静态库时切换为 `STATIC IMPORTED` 目标并挂上等价的 `INTERFACE_*` 头路径、宏与 FreeType 依赖。
 - `host/ui_host.h` & `host/ui.def`：定义 `preview.exe` 与 `ui.dll` 的 C ABI（`ui_attach`/`ui_tick`/`ui_pixels`/`ui_detach`/`ui_page_*`/`ui_scroll`/`ui_wheel`/`ui_mem_info`）。注意 **`ui_tap`/`ui_longpress`/`ui_swipe`/`ui_wait` 仅链接进 `shot.exe`，不导出到 `ui.def`**。
 - `host/ui_entry.c`：
   - `ui_flush_cb` 必须立即调用 `lv_display_flush_ready(disp)`，否则 LVGL 单缓冲路径会在第二次刷新时卡死在 `wait_for_flushing()`。
@@ -153,7 +153,7 @@ npm test
 
 执行 `test/unit/*.test.mjs`（共 29 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY`）、通用 MCP 启动参数/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
 
-### 5.2 集成测试（真实编译与渲染，需 MSVC + CMake + Ninja + LVGL 9.6）
+### 5.2 集成测试（真实编译与渲染，需 GCC/Clang/Zig/MSVC + CMake + Ninja + LVGL 9.6）
 
 ```bash
 # 1. 下载并缓存 LVGL 9.6.0 到 test/.tmp/lvgl（幂等；也可用环境变量 LVGLUI_TEST_LVGL 指定已有路径）
@@ -191,7 +191,7 @@ npm pack --dry-run
   - 无头交互扩展：基于控件名（`lv_obj_find_by_name`）的点击/手势定位，以及 `ui_port` 桩状态注入。
 - **平台与渲染扩展**：
   - 支持除 16-bit RGB565 之外的色深配置。
-  - Linux / macOS 宿主工具链与窗口壳支持（当前 CMake/toolchain/preview 强绑定 Windows + MSVC + Win32）。
+  - Linux / macOS 宿主工具链与窗口壳支持（当前 CMake/toolchain/preview 仍面向 Windows 平台，编译后端已解耦为 GCC/Clang/Zig/MSVC）。
 - **日常维护建议**：
   - 新增 `core/` 能力时，尽量保持纯函数或可注入 `fs`/`run` 依赖（参考 `display.mjs`、`toolchain.mjs`、`publish.mjs`），方便在 `test/unit/` 里做确定性单测。
   - 修改 `host/shot_main.c` 或 `host/ui_entry.c` 的 stdout 机器可读协议（如 `mem ...`、`scroll ...`、尾部 `<w> <h> <repaints> <path>`）时，必须同步更新 `core/render.mjs` 中的解析正则与单测。

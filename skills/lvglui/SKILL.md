@@ -1,6 +1,6 @@
 ---
 name: lvglui
-description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用 lvglui MCP 渲染截图、读控件树、只改 UI 层，业务数据通过 ui_port 注入。
+description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用 lvglui MCP 渲染截图、读控件树、只改 UI 层，业务数据通过 ui_port 注入。
 ---
 
 # lvglui：LVGL 页面编写
@@ -17,11 +17,11 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
    - `root` 是目标工程；
    - `uiDir` 是 UI 目录；
    - `entry` 是入口函数（如 `sensor_ui_create`）；
-   - `idf` 是 6.x，`lvgl` 是 9.x，`display` 是预期分辨率。
+   - `idf` 是 5.x（≥ 5.0）或 6.x，`lvgl` 是 9.x，`display` 是预期分辨率。
 2. 调 `doctor`。有 `fail` 先修：
    - `uiDir`/`entry` 只是 `warn` 且提示 `lvglui init` 时，说明 UI 还没注入，继续第 3 步即可；
    - IDF/LVGL 版本不对：让用户改工程，不要自己拉组件；
-   - 工具链缺失：让用户装 VS2022 Build Tools / CMake / Ninja；
+   - 工具链缺失：推荐让用户解压绿色 MinGW-w64 GCC（`w64devkit`）到 `%LOCALAPPDATA%\lvglui\toolchains\w64devkit`，或安装 Clang / `zig cc` / VS2022 MSVC（CMake / Ninja 可复用 ESP-IDF 工具）；
    - 平台头文件：UI 里只能 include LVGL 和 UI 自己的头；
    - 缺分辨率：让用户给 `--width/--height` 或在 `lvglui.json` 写 `display`。
 3. 工程还没有 UI 骨架时，调 `init_ui`（显式传 width/height，除非已有 `lvglui.json`/sdkconfig）。它只新增 `uiDir`、`lvglui.json` 和独立的 `components/ui_port/`（`include/ui_port.h` + `ui_port_impl.c`），返回接入片段；把片段交给用户粘到 `main`，**不要**自己改 `main/`。若工程已有 `components/ui_port/`（真实硬件工程的业务代码），`init_ui` 会原样保留、零字节修改，在 `skipped` 里报告并跳过该组件，只补缺失的 `app_ui`/`lvglui.json`；`uiDir` 里已有冲突源码时仍会被拒绝。
