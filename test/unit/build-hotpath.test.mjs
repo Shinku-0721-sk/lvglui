@@ -829,3 +829,21 @@ test('findToolchain prefers IDF tools directories before spawning where.exe', (t
   assertPathEqual(r2.ninja, ninja2);
   assert.equal(whereCalls, 0);
 });
+
+test('buildHost returns script and CLI/MCP do not call writeBuildScript outside buildHost (P1-5)', (t) => {
+  const proj = makeHotProject(t);
+  const mock = makeDirectRun(proj);
+  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env });
+  assert.equal(build.ok, true, build.stderr);
+  assert.equal(build.script, path.join(proj.buildDir, 'build.cmd'));
+  assert.equal(fs.existsSync(build.script), true);
+
+  for (const rel of ['cli/lvglui.mjs', 'cli/lvglui-mcp.mjs']) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.equal(
+      /\bwriteBuildScript\b/.test(src),
+      false,
+      `${rel} must delegate writeBuildScript to buildHost under .build-lock`,
+    );
+  }
+});

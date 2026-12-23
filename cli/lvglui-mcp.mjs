@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { buildErrors, buildHost, writeBuildScript } from '../core/build.mjs';
+import { buildErrors, buildHost } from '../core/build.mjs';
 import { loadContext } from '../core/context.mjs';
 import { doctor as runDoctor } from '../core/doctor.mjs';
 import { initProject } from '../core/init.mjs';
@@ -632,19 +632,13 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     const tc = resolveToolchain(ctx);
     if (!tc.ok) return errorResult('工具链发现失败', { problems: tc.problems });
     const buildCtx = { ...ctx, toolchain: tc.toolchain };
-    let script;
-    try {
-      ({ script } = writeBuildScript(buildCtx));
-    } catch (e) {
-      return errorResult(`无法生成构建脚本: ${e.message}`);
-    }
     const r = buildHost(buildCtx, { quiet: true });
     const payload = {
       ok: r.ok,
       exitCode: r.exitCode,
       durationMs: r.durationMs,
       logPath: r.logPath,
-      script,
+      script: r.script ?? null,
       errors: buildErrors(r),
     };
     if (!r.ok) {

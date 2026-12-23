@@ -34,6 +34,7 @@ import {
   computeLvglCacheKey,
   invalidateLvglCache,
   lookupLvglCache,
+  materializeLvglCacheLib,
   storeLvglCache,
 } from './lvglcache.mjs';
 
@@ -268,9 +269,24 @@ function writeZigWrappers(buildDir, zigPath) {
   const quoted = cmdQuote(zigPath, 'toolchain.cc');
   const ccCmd = path.join(buildDir, 'zig-cc.cmd');
   const arCmd = path.join(buildDir, 'zig-ar.cmd');
-  writeIfChanged(ccCmd, `@echo off\r\n${quoted} cc %*\r\n`);
-  writeIfChanged(arCmd, `@echo off\r\n${quoted} ar %*\r\n`);
+  writeIfChanged(ccCmd, `@echo off\r\n@chcp 65001 >nul\r\n${quoted} cc %*\r\n`);
+  writeIfChanged(arCmd, `@echo off\r\n@chcp 65001 >nul\r\n${quoted} ar %*\r\n`);
   return { ccCmd, arCmd };
+}
+
+function renderUiScript(values, buildDir) {
+  const tmp = `${cmdPath(buildDir, 'buildDir')}\\tmp`;
+  const ccDir = cmdPath(path.dirname(values.cc), 'toolchain.cc');
+  const lines = [
+    '@echo off',
+    '@chcp 65001 >nul',
+    `set "TMP=${tmp}"`,
+    'set "TEMP=%TMP%"',
+    'if not exist "%TMP%" mkdir "%TMP%"',
+    `set "PATH=${ccDir};%PATH%"`,
+    `${cmdQuote(values.ninja, 'toolchain.ninja')} -C ${cmdQuote(buildDir, 'buildDir')} ui`,
+  ];
+  return `${lines.join('\r\n')}\r\n`;
 }
 
 function renderCache(values, buildDir) {
@@ -460,6 +476,9 @@ export function writeBuildScript(ctx, options = {}) {
   const values = readCtx(ctx, effectiveOptions);
   const cacheScript = path.join(values.buildDir, 'lvglui.cmake');
   const script = path.join(values.buildDir, 'build.cmd');
+  const uiScript = values.toolchainKind !== 'msvc'
+    ? path.join(values.buildDir, 'build-ui.cmd')
+    : null;
 
   const cacheCleared = clearStaleCmakeCache(values.buildDir, values);
   if (values.toolchainKind === 'zig') {
@@ -467,8 +486,11 @@ export function writeBuildScript(ctx, options = {}) {
   }
   const cacheWrite = writeIfChanged(cacheScript, renderCache(values, values.buildDir));
   writeIfChanged(script, renderScript(values, values.buildDir, cacheScript));
+  if (uiScript) {
+    writeIfChanged(uiScript, renderUiScript(values, values.buildDir));
+  }
 
-  return { script, cacheScript, cacheCleared, cacheChanged: cacheWrite.changed };
+  return { script, cacheScript, uiScript, cacheCleared, cacheChanged: cacheWrite.changed };
 }
 
 // A checkout moved or cloned keeps the same relative .lvglui/build path, but
@@ -599,6 +621,7 @@ export function buildHost(ctx, options = {}) {
       stdout: '',
       stderr: `another lvglui build is running: ${describeHolder(lock.holder)}`,
       logPath: null,
+      script: null,
       busy: { holder: lock.holder, dir: lock.dir },
     };
   }
@@ -734,8 +757,16 @@ export function buildHost(ctx, options = {}) {
         cacheKey = keyResult.key;
         const hit = lookupLvglCache(cacheKey, { env });
         if (hit) {
-          prebuiltLvgl = hit.libPath;
-          cacheStatus = 'hit';
+          const localized = materializeLvglCacheLib(hit.libPath, buildDir, {
+            expectedSize: hit.manifest?.size,
+            expectedSha256: hit.manifest?.sha256,
+          });
+          if (localized.ok) {
+            prebuiltLvgl = localized.path;
+            cacheStatus = 'hit';
+          } else {
+            cacheStatus = 'miss';
+          }
         } else {
           cacheStatus = 'miss';
         }
@@ -1006,7 +1037,13 @@ export function buildHost(ctx, options = {}) {
   // Never let a corrupt or incompatible cached `lvgl.lib` break a build:
   // remove the entry, clear the stale CMake cache, and retry once from source.
   if (!ok && prebuiltLvgl !== '') {
+    const failedPrebuilt = prebuiltLvgl;
     if (cacheKey) invalidateLvglCache(cacheKey, { env });
+    // Remove project-local materialized copy/hardlink so no stale artifact lingers.
+    if (path.dirname(path.resolve(failedPrebuilt)).toLowerCase() === path.resolve(buildDir).toLowerCase()
+      && path.basename(failedPrebuilt).startsWith('.lvgl-prebuilt')) {
+      try { fs.rmSync(failedPrebuilt, { force: true }); } catch { /* ignore */ }
+    }
     prebuiltLvgl = '';
     cacheStatus = 'fallback';
     try {
@@ -1074,6 +1111,7 @@ export function buildHost(ctx, options = {}) {
         cacheText,
         cacheScriptPath: prepared.cacheScript,
         prebuiltLvgl,
+        env,
       });
     } else {
       fs.rmSync(buildStampPath(buildDir), { force: true });
@@ -1094,6 +1132,7 @@ export function buildHost(ctx, options = {}) {
     stdout,
     stderr,
     logPath: writtenLogPath,
+    script: prepared.script,
     lvglCache: {
       status: cacheStatus,
       key: cacheKey,

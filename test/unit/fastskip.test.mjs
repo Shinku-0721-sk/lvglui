@@ -15,6 +15,7 @@ import {
   BUILD_STAMP_FILE,
   buildStampPath,
   isBuildFresh,
+  toolchainKey,
   writeBuildStamp,
 } from '../../core/buildstamp.mjs';
 import { renderProject } from '../../core/render.mjs';
@@ -102,6 +103,7 @@ function makeSkipProject(t, base, name = 'proj') {
     cmake: path.join(root, 'no-vs', 'cmake.exe'),
     ninja: path.join(root, 'no-vs', 'ninja.exe'),
   };
+  writeFiles(root, { 'no-vs/vcvars64.bat': '@exit /b 0\r\n' });
 
   fs.mkdirSync(buildDir, { recursive: true });
   const ctx = {
@@ -284,4 +286,61 @@ test('renderProject skips buildHost on a fresh stamp, but forceRebuild/stale inp
   assert.equal(noBuild.buildMs, 0);
   assert.notEqual(noBuild.error?.stage, 'build');
   assert.equal(fs.existsSync(path.join(project3.buildDir, 'build.log')), false);
+});
+
+test('Fast Skip and toolchainKey invalidate on compiler binary stat or CFLAGS changes (P1-10)', (t) => {
+  const base = tempDir(t);
+  const proj = prime(makeSkipProject(t, base));
+  const ccPath = path.join(proj.root, 'fake-gcc.exe');
+  fs.writeFileSync(ccPath, 'gcc-v1');
+  const oldDate = new Date(Date.now() - 60_000);
+  fs.utimesSync(ccPath, oldDate, oldDate);
+
+  const gccCtx = {
+    ...proj.ctx,
+    toolchain: {
+      kind: 'gcc',
+      cc: ccPath,
+      ar: '',
+      vcvars: '',
+      cmake: proj.ctx.toolchain.cmake,
+      ninja: proj.ctx.toolchain.ninja,
+    },
+  };
+  const cacheText = expectedCacheScript(gccCtx);
+  fs.writeFileSync(proj.cacheScript, cacheText);
+  const prevCflags = process.env.CFLAGS;
+  try {
+    process.env.CFLAGS = '';
+    const startedAt = Date.now() - 5_000;
+    writeBuildStamp(gccCtx, gccCtx, startedAt, { cacheText, cacheScriptPath: proj.cacheScript });
+    assert.equal(isBuildFresh(gccCtx, gccCtx, { cacheText, cacheScriptPath: proj.cacheScript }), true);
+
+    const keyBase = toolchainKey({ ...gccCtx.toolchain, toolchainKind: 'gcc' });
+
+    // 1. In-place CFLAGS change invalidates both toolchainKey and Fast Skip.
+    process.env.CFLAGS = '-O3';
+    assert.notEqual(toolchainKey({ ...gccCtx.toolchain, toolchainKind: 'gcc' }), keyBase);
+    assert.equal(isBuildFresh(gccCtx, gccCtx, { cacheText, cacheScriptPath: proj.cacheScript }), false);
+    process.env.CFLAGS = '';
+    assert.equal(isBuildFresh(gccCtx, gccCtx, { cacheText, cacheScriptPath: proj.cacheScript }), true);
+
+    // 2. Compiler binary size change (even keeping old mtime) invalidates both.
+    fs.writeFileSync(ccPath, 'gcc-v2-upgraded-binary');
+    fs.utimesSync(ccPath, oldDate, oldDate);
+    assert.notEqual(toolchainKey({ ...gccCtx.toolchain, toolchainKind: 'gcc' }), keyBase);
+    assert.equal(isBuildFresh(gccCtx, gccCtx, { cacheText, cacheScriptPath: proj.cacheScript }), false);
+
+    // 3. Compiler binary mtime change (same size) invalidates both.
+    writeBuildStamp(gccCtx, gccCtx, startedAt, { cacheText, cacheScriptPath: proj.cacheScript });
+    assert.equal(isBuildFresh(gccCtx, gccCtx, { cacheText, cacheScriptPath: proj.cacheScript }), true);
+    const keyAfterSize = toolchainKey({ ...gccCtx.toolchain, toolchainKind: 'gcc' });
+    const later = new Date(oldDate.getTime() + 2_000);
+    fs.utimesSync(ccPath, later, later);
+    assert.notEqual(toolchainKey({ ...gccCtx.toolchain, toolchainKind: 'gcc' }), keyAfterSize);
+    assert.equal(isBuildFresh(gccCtx, gccCtx, { cacheText, cacheScriptPath: proj.cacheScript }), false);
+  } finally {
+    if (prevCflags === undefined) delete process.env.CFLAGS;
+    else process.env.CFLAGS = prevCflags;
+  }
 });

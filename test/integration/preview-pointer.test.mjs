@@ -45,6 +45,7 @@ static lv_obj_t * s_switch_swatch;
 static lv_obj_t * s_hold_swatch;
 static lv_obj_t * s_slider_swatch;
 static lv_obj_t * s_scroll_swatch;
+static lv_obj_t * s_scr2_scroll_swatch;
 
 static lv_obj_t * make_swatch(lv_obj_t * parent, int x, int y)
 {
@@ -57,6 +58,48 @@ static lv_obj_t * make_swatch(lv_obj_t * parent, int x, int y)
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
     return o;
+}
+
+static void on_scr2_scroll(lv_event_t * e)
+{
+    lv_obj_t * list = lv_event_get_target_obj(e);
+    int sy = (int)lv_obj_get_scroll_y(list);
+    if(sy < 0) sy = 0;
+    if(sy > 1023) sy = 1023;
+    lv_obj_set_style_bg_color(s_scr2_scroll_swatch,
+        lv_color_make(((sy >> 5) & 31) << 3, 0, (sy & 31) << 3), 0);
+}
+
+static void on_switch_screen_auto_del(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    lv_obj_t * scr2 = lv_obj_create(NULL);
+    lv_obj_set_style_pad_all(scr2, 0, 0);
+    lv_obj_set_style_bg_color(scr2, lv_color_make(0, 0, 0), 0);
+    lv_obj_set_style_bg_opa(scr2, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(scr2, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t * list2 = lv_obj_create(scr2);
+    lv_obj_set_pos(list2, 10, 20);
+    lv_obj_set_size(list2, 200, 200);
+    lv_obj_set_style_pad_all(list2, 0, 0);
+    lv_obj_set_style_pad_row(list2, 0, 0);
+    lv_obj_set_flex_flow(list2, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(list2, LV_DIR_VER);
+    lv_obj_add_event_cb(list2, on_scr2_scroll, LV_EVENT_SCROLL, NULL);
+    lv_obj_set_name(list2, "list_scr2");
+    for(int i = 0; i < 16; i++) {
+        lv_obj_t * row = lv_obj_create(list2);
+        lv_obj_set_size(row, lv_pct(100), 40);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t * lbl = lv_label_create(row);
+        lv_label_set_text_fmt(lbl, "s2 row %d", i);
+        lv_obj_center(lbl);
+    }
+
+    s_scr2_scroll_swatch = make_swatch(scr2, 124, 300);
+    /* auto_del=true frees the initial screen that ui_attach cached in s_screen. */
+    lv_screen_load_anim(scr2, LV_SCR_LOAD_ANIM_NONE, 0, 0, true);
 }
 
 static void on_click(lv_event_t * e)
@@ -133,6 +176,13 @@ lv_obj_t * ui_start(lv_obj_t * parent)
     lv_obj_add_event_cb(hold, on_long_press, LV_EVENT_LONG_PRESSED, NULL);
     lv_obj_set_name(hold, "btn_hold");
 
+    /* Button at (100, 60, 80x36), center (140, 78): loads scr2 with auto_del=true */
+    lv_obj_t * next_btn = lv_button_create(root);
+    lv_obj_set_pos(next_btn, 100, 60);
+    lv_obj_set_size(next_btn, 80, 36);
+    lv_obj_add_event_cb(next_btn, on_switch_screen_auto_del, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_name(next_btn, "btn_next_scr");
+
     /* Horizontal slider at (10, 110, 200x20), y center = 120 */
     lv_obj_t * slider = lv_slider_create(root);
     lv_obj_set_pos(slider, 10, 110);
@@ -167,6 +217,8 @@ lv_obj_t * ui_start(lv_obj_t * parent)
     s_hold_swatch   = make_swatch(root, 52,  300);
     s_slider_swatch = make_swatch(root, 76,  300);
     s_scroll_swatch = make_swatch(root, 100, 300);
+    lv_obj_set_name(s_click_swatch, "swatch_click");
+    s_scr2_scroll_swatch = NULL;
 
     if(!parent) lv_screen_load(root);
     return root;
@@ -184,6 +236,8 @@ typedef int (*fn_tick)(uint32_t);
 typedef const void *(*fn_pixels)(int *, int *, uint32_t *);
 typedef void (*fn_detach)(void);
 typedef int (*fn_pointer)(int, int, int);
+typedef int (*fn_wheel)(int, int, int, int);
+typedef int (*fn_scroll)(const char *);
 
 static uint16_t sample_px(fn_pixels pixels, int x, int y)
 {
@@ -228,6 +282,14 @@ static int read_scroll_y(fn_pixels pixels)
     return (r5 << 5) | b5;
 }
 
+static int read_scr2_scroll_y(fn_pixels pixels)
+{
+    uint16_t p = sample_px(pixels, 132, 308);
+    int r5 = (p >> 11) & 0x1F;
+    int b5 = p & 0x1F;
+    return (r5 << 5) | b5;
+}
+
 static int fail(const char *msg, int code)
 {
     fprintf(stderr, "FAIL: %s (code=%d)\\n", msg, code);
@@ -258,6 +320,8 @@ int wmain(int argc, wchar_t **argv)
     fn_pixels pixels = (fn_pixels)GetProcAddress(dll, "ui_pixels");
     fn_detach detach = (fn_detach)GetProcAddress(dll, "ui_detach");
     fn_pointer pointer = (fn_pointer)GetProcAddress(dll, "ui_pointer_event");
+    fn_wheel wheel = (fn_wheel)GetProcAddress(dll, "ui_wheel");
+    fn_scroll scroll = (fn_scroll)GetProcAddress(dll, "ui_scroll");
 
     /* Before attach, ui_pointer_event must fail cleanly with negative value. */
     if(pointer(0, 0, 0) >= 0) return fail("ui_pointer_event succeeded before attach", 4);
@@ -357,10 +421,29 @@ int wmain(int argc, wchar_t **argv)
         return 32;
     }
 
+    /* 6. P0-2: Switch screen via button click with auto_del=true destroying old s_screen,
+          then call ui_wheel and ui_scroll on the new screen (must not UAF/crash). */
+    if(pointer(140, 78, 1) != 0 || pointer(140, 78, 0) != 0) return fail("switch screen click failed", 33);
+    for(int i = 0; i < 6; i++) tick(33);
+    if(wheel(100, 120, 0, 80) != 0) return fail("ui_wheel after auto_del screen switch failed", 34);
+    for(int i = 0; i < 12; i++) tick(33);
+    int scr2_wheel = read_scr2_scroll_y(pixels);
+    if(scr2_wheel <= 0) {
+        fprintf(stderr, "FAIL: expected scr2 wheel scrollY > 0, got %d\\n", scr2_wheel);
+        return 35;
+    }
+    if(scroll("list_scr2=160") != 0) return fail("ui_scroll after auto_del screen switch failed", 36);
+    tick(33);
+    int scr2_scroll = read_scr2_scroll_y(pixels);
+    if(scr2_scroll < 150 || scr2_scroll > 170) {
+        fprintf(stderr, "FAIL: expected scr2 scrollY near 160, got %d\\n", scr2_scroll);
+        return 37;
+    }
+
     detach();
     FreeLibrary(dll);
-    printf("OK exports=13 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d\\n",
-           clicks1, sw1, longs1, slider75, slider100, scroll_rel, scroll_after, clicks_post_reload);
+    printf("OK exports=13 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d scr2Wheel=%d scr2Scroll=%d\\n",
+           clicks1, sw1, longs1, slider75, slider100, scroll_rel, scroll_after, clicks_post_reload, scr2_wheel, scr2_scroll);
     return 0;
 }
 `;
@@ -537,12 +620,40 @@ test('ui.dll exports ui_pointer_event and handles click, longpress, drag, scroll
   const lastLine = String(run.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
   assert.match(
     lastLine,
-    /^OK exports=13 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1$/,
+    /^OK exports=13 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1 scr2Wheel=[1-9]\d* scr2Scroll=\d+$/,
     `unexpected probe output: ${JSON.stringify(run.stdout)}`,
   );
   const scrollMatch = lastLine.match(/scrollRel=(\d+)\s+scrollAfter=(\d+)/);
   assert.ok(scrollMatch && Number(scrollMatch[2]) > Number(scrollMatch[1]),
     `expected scroll inertia to continue after release: ${lastLine}`);
+
+  // P1-8 (C side): verify shot.exe's ui_dump_tree exports "clickable":true only for clickable widgets.
+  const rawPath = path.join(ctx.buildDir, '.ptr-probe.bin');
+  const treePath = path.join(tmpDir, 'tree.json');
+  const shotRun = spawnSync(
+    shotExe,
+    ['--raw', rawPath, '--frames', '2', '--tree', treePath],
+    { cwd: tmpDir, env: cleanEnv, encoding: 'utf8', timeout: 60_000, windowsHide: true },
+  );
+  assert.equal(shotRun.status, 0, `shot.exe tree dump failed:\n${shotRun.stdout}\n${shotRun.stderr}`);
+  const tree = JSON.parse(fs.readFileSync(treePath, 'utf8'));
+  const findNode = (node, name) => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.name === name) return node;
+    for (const child of Array.isArray(node.children) ? node.children : []) {
+      const hit = findNode(child, name);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  for (const clickableName of ['btn_click', 'sw_toggle', 'btn_hold', 'btn_next_scr']) {
+    const node = findNode(tree.root, clickableName);
+    assert.ok(node, `missing node ${clickableName} in tree.json`);
+    assert.equal(node.clickable, true, `${clickableName} must export clickable:true`);
+  }
+  const swatchNode = findNode(tree.root, 'swatch_click');
+  assert.ok(swatchNode, 'missing swatch_click in tree.json');
+  assert.equal(Object.hasOwn(swatchNode, 'clickable'), false, 'non-clickable swatch must omit clickable');
 
   // Double-check host/ui.def matches our checked export list.
   const defText = fs.readFileSync(path.resolve(import.meta.dirname, '../../host/ui.def'), 'utf8');

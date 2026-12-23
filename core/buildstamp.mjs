@@ -136,17 +136,33 @@ export function uiSourcesListHash(ctx) {
   return sha256Text(list.join('\n'));
 }
 
-export function toolchainKey(values) {
+function compilerStat(filePath) {
+  if (typeof filePath !== 'string' || filePath.trim() === '') return null;
+  try {
+    const st = fs.statSync(filePath);
+    if (!validStat(st)) return null;
+    return { size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+export function toolchainKey(values, env = process.env) {
   const kind = typeof values?.toolchainKind === 'string' && values.toolchainKind !== ''
     ? values.toolchainKind
     : (typeof values?.kind === 'string' && values.kind !== '' ? values.kind : '');
+  const ccPath = normalizeOptionalPath(values?.cc);
+  const vcvarsPath = normalizeOptionalPath(values?.vcvars);
   return sha256Text(JSON.stringify({
     kind,
-    cc: normalizeOptionalPath(values?.cc),
+    cc: ccPath,
+    ccStat: compilerStat(values?.cc),
     ar: normalizeOptionalPath(values?.ar),
-    vcvars: normalizeOptionalPath(values?.vcvars),
+    vcvars: vcvarsPath,
+    vcvarsStat: compilerStat(values?.vcvars),
     cmake: normalizeOptionalPath(values?.cmake),
     ninja: normalizeOptionalPath(values?.ninja),
+    cflags: typeof env?.CFLAGS === 'string' ? env.CFLAGS : '',
     buildType: CMAKE_BUILD_TYPE,
   }));
 }
@@ -333,14 +349,18 @@ export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
     guardFiles.push({ file: resolvedPrebuilt, mtimeMs: st.mtimeMs });
   }
 
-  // 9. Resolved toolchain paths + kind + CMAKE_BUILD_TYPE.
+  // 9. Resolved toolchain paths + binary stats + kind + CFLAGS + CMAKE_BUILD_TYPE.
+  const env = isPlainObject(options.env) ? options.env : process.env;
   const toolchain = {
     kind: typeof buildCtx?.toolchain?.kind === 'string' ? buildCtx.toolchain.kind : '',
     cc: normalizeOptionalPath(buildCtx?.toolchain?.cc),
+    ccStat: compilerStat(buildCtx?.toolchain?.cc),
     ar: normalizeOptionalPath(buildCtx?.toolchain?.ar),
     vcvars: normalizeOptionalPath(buildCtx?.toolchain?.vcvars),
+    vcvarsStat: compilerStat(buildCtx?.toolchain?.vcvars),
     cmake: normalizeOptionalPath(buildCtx?.toolchain?.cmake),
     ninja: normalizeOptionalPath(buildCtx?.toolchain?.ninja),
+    cflags: typeof env.CFLAGS === 'string' ? env.CFLAGS : '',
     buildType: CMAKE_BUILD_TYPE,
   };
 

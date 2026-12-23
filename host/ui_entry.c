@@ -166,6 +166,9 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count, bool * t
             lv_obj_has_flag(obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE) ? "true" : "false",
             lv_obj_has_flag(obj, LV_OBJ_FLAG_SCROLLABLE) ? "true" : "false",
             lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) ? "true" : "false");
+    if(lv_obj_has_flag(obj, LV_OBJ_FLAG_CLICKABLE)) {
+        fputs(",\"clickable\":true", f);
+    }
     /* Scroll offsets let an agent verify drag/swipe effects on scrollable
        containers without guessing from pixel diffs. */
     if(lv_obj_has_flag(obj, LV_OBJ_FLAG_SCROLLABLE)) {
@@ -337,21 +340,33 @@ static lv_obj_t * first_scrollable(lv_obj_t * obj)
     return NULL;
 }
 
-/* (x,y) 处最深的、可竖滚的对象。不用 lv_obj_hit_test：它要求 CLICKABLE，
-   而滚动容器本身常常不可点击，它下面的 label 也不可点击。 */
-static lv_obj_t * scrollable_at(lv_obj_t * obj, const lv_point_t * p)
+static bool has_horizontal_overflow(lv_obj_t * obj)
+{
+    return lv_obj_get_scroll_left(obj) > 0 || lv_obj_get_scroll_right(obj) > 0;
+}
+
+/* (x,y) 处最深的、在当前滚动方向上确实有内容可滚的对象。不用 lv_obj_hit_test：
+   它要求 CLICKABLE，而滚动容器本身常常不可点击。同时检查 overflow，避免
+   LVGL 9 默认带 SCROLLABLE 的 lv_label 等无溢出子控件吞掉滚轮事件。 */
+static lv_obj_t * scrollable_at(lv_obj_t * obj, const lv_point_t * p, int dx, int dy)
 {
     if(!obj) return NULL;
     lv_area_t a;
     lv_obj_get_coords(obj, &a);
     if(p->x < a.x1 || p->x > a.x2 || p->y < a.y1 || p->y > a.y2) return NULL;
 
-    lv_obj_t * found = vertical_scrollable(obj) ? obj : NULL;
+    bool match = false;
+    if(lv_obj_has_flag(obj, LV_OBJ_FLAG_SCROLLABLE)) {
+        lv_dir_t dir = lv_obj_get_scroll_dir(obj);
+        if(dy && (dir & LV_DIR_VER) != 0 && has_vertical_overflow(obj)) match = true;
+        if(dx && (dir & LV_DIR_HOR) != 0 && has_horizontal_overflow(obj)) match = true;
+    }
+    lv_obj_t * found = match ? obj : NULL;
     uint32_t n = lv_obj_get_child_count(obj);
     for(uint32_t i = 0; i < n; ++i) {
         lv_obj_t * child = lv_obj_get_child(obj, (int32_t)i);
         if(!child || lv_obj_is_hidden(child)) continue;
-        lv_obj_t * sub = scrollable_at(child, p);
+        lv_obj_t * sub = scrollable_at(child, p, dx, dy);
         if(sub) found = sub;
     }
     return found;
@@ -359,7 +374,8 @@ static lv_obj_t * scrollable_at(lv_obj_t * obj, const lv_point_t * p)
 
 int ui_scroll(const char * spec)
 {
-    if(!s_attached || !s_screen) return -1;
+    lv_obj_t * scr = lv_screen_active();
+    if(!s_attached || !scr) return -1;
     if(!spec || !spec[0]) {
         fprintf(stderr, "[ui] scroll: 空参数\n");
         return -1;
@@ -385,7 +401,7 @@ int ui_scroll(const char * spec)
         fprintf(stderr, "[ui] scroll: LV_USE_OBJ_NAME 未开启，无法按名查找 \"%s\"\n", name);
         return -1;
 #else
-        target = lv_obj_find_by_name(s_screen, name);
+        target = lv_obj_find_by_name(scr, name);
         if(!target) {
             fprintf(stderr, "[ui] scroll: 找不到名为 \"%s\" 的控件\n", name);
             return -1;
@@ -397,7 +413,7 @@ int ui_scroll(const char * spec)
 #endif
     }
     else {
-        target = first_scrollable(s_screen);
+        target = first_scrollable(scr);
         if(!target) {
             fprintf(stderr, "[ui] scroll: 当前屏幕没有可竖向滚动的内容\n");
             return -1;
@@ -434,11 +450,12 @@ int ui_scroll(const char * spec)
 
 int ui_wheel(int x, int y, int dx, int dy)
 {
-    if(!s_attached || !s_screen) return -1;
-    lv_point_t p = { (lv_coord_t)x, (lv_coord_t)y };
-    lv_obj_t * target = scrollable_at(s_screen, &p);
-    if(!target) return -1;
+    lv_obj_t * scr = lv_screen_active();
+    if(!s_attached || !scr) return -1;
     if(dx == 0 && dy == 0) return -1;
+    lv_point_t p = { (lv_coord_t)x, (lv_coord_t)y };
+    lv_obj_t * target = scrollable_at(scr, &p, dx, dy);
+    if(!target) return -1;
 
     if(dy) {
         if((lv_obj_get_scroll_dir(target) & LV_DIR_VER) == 0) return -1;
@@ -897,11 +914,19 @@ int ui_attach(int width, int height)
     lv_init();
 
     s_disp = lv_display_create(width, height);
+    if(!s_disp) {
+        lv_deinit();
+        return -2;
+    }
     lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
 
     size_t sz = (size_t)width * (size_t)height * 2u;
     s_fb = (uint8_t *)malloc(sz);
-    if(!s_fb) return -2;
+    if(!s_fb) {
+        lv_deinit();
+        s_disp = NULL;
+        return -2;
+    }
     memset(s_fb, 0, sz);
     lv_display_set_buffers(s_disp, s_fb, NULL, sz, LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_flush_cb(s_disp, ui_flush_cb);
@@ -930,6 +955,10 @@ int ui_attach(int width, int height)
         s_page_screens = NULL;
         s_page_screens_n = 0;
 #endif
+        lv_deinit();
+        s_disp = NULL;
+        free(s_fb);
+        s_fb = NULL;
         return -3;
     }
 #ifdef LVGLUI_HAS_PAGES

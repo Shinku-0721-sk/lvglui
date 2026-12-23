@@ -154,28 +154,51 @@ test('previewArgs appends extra watch paths as repeated --watch pairs', () => {
   ]);
 });
 
-test('previewArgs passes the toolchain only when one is known', () => {
+test('previewArgs passes the toolchain fast-rebuild flags per backend', () => {
   const ctx = projectCtx();
 
   assert.equal(previewArgs(ctx).includes('--cmake'), false);
+  assert.equal(previewArgs(ctx).includes('--fast-build'), false);
 
-  const withTool = previewArgs(ctx, {
+  const withMsvc = previewArgs(ctx, {
     toolchain: { vcvars: 'D:/vs/vcvars64.bat', cmake: 'D:/cmake/bin/cmake.exe', ninja: 'D:/ninja/ninja.exe' },
   });
-  assert.equal(valueOf(withTool, '--cmake'), 'D:/cmake/bin/cmake.exe');
-  assert.equal(valueOf(withTool, '--vcvars'), 'D:/vs/vcvars64.bat');
+  assert.equal(valueOf(withMsvc, '--cmake'), 'D:/cmake/bin/cmake.exe');
+  assert.equal(valueOf(withMsvc, '--vcvars'), 'D:/vs/vcvars64.bat');
+  assert.equal(withMsvc.includes('--fast-build'), false);
+
+  // Non-MSVC backends pass --fast-build <buildDir>/build-ui.cmd and omit vcvars.
+  const withGcc = previewArgs(ctx, {
+    toolchain: {
+      kind: 'gcc',
+      cc: 'C:/w64devkit/bin/gcc.exe',
+      ar: 'C:/w64devkit/bin/ar.exe',
+      vcvars: '',
+      cmake: 'C:/cmake/bin/cmake.exe',
+      ninja: 'C:/ninja/ninja.exe',
+    },
+  });
+  assert.equal(valueOf(withGcc, '--fast-build'), path.join(path.resolve(ctx.buildDir), 'build-ui.cmd'));
+  assert.equal(withGcc.includes('--vcvars'), false);
+  assert.equal(withGcc.includes('--cmake'), false);
+
   // A partial toolchain is ignored rather than passed half-configured.
   const partial = previewArgs(ctx, { toolchain: { cmake: 'D:/cmake/bin/cmake.exe' } });
   assert.equal(partial.includes('--cmake'), false);
+  assert.equal(partial.includes('--fast-build'), false);
 });
 
 test('previewProject reports a failed spawn without an unhandled error', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-preview-spawn-'));
   const buildDir = path.join(dir, 'build');
+  const uiDir = path.join(dir, 'ui');
+  fs.mkdirSync(uiDir, { recursive: true });
   // existsSync is true, but CreateProcessW cannot execute a directory: the
-  // ENOENT arrives as an asynchronous ChildProcess "error" event.
+  // ENOENT arrives as an asynchronous ChildProcess "error" event. Also place
+  // a fresh ui.dll so the staleness check keeps the fast direct-spawn path.
   fs.mkdirSync(path.join(buildDir, 'preview.exe'), { recursive: true });
-  const ctx = projectCtx({ root: dir, buildDir, uiDir: path.join(dir, 'ui') });
+  fs.writeFileSync(path.join(buildDir, 'ui.dll'), 'fresh');
+  const ctx = projectCtx({ root: dir, buildDir, uiDir });
 
   const logged = [];
   const originalError = console.error;
@@ -195,6 +218,78 @@ test('previewProject reports a failed spawn without an unhandled error', async (
     assert.match(logged[0], /^\[preview\]/);
   } finally {
     console.error = originalError;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('previewProject triggers ui.dll rebuild when ui.dll is missing or stale (P0-1)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-preview-stale-'));
+  const buildDir = path.join(dir, 'build');
+  const uiDir = path.join(dir, 'ui');
+  const toolDir = path.join(dir, 'tool');
+  const uiC = path.join(uiDir, 'ui.c');
+  fs.mkdirSync(buildDir, { recursive: true });
+  fs.mkdirSync(uiDir, { recursive: true });
+  fs.mkdirSync(toolDir, { recursive: true });
+  fs.writeFileSync(uiC, 'void ui_start(void) {}\n');
+
+  const oldTime = new Date(Date.now() - 60_000);
+  const newTime = new Date(Date.now() - 5_000);
+  fs.utimesSync(uiC, oldTime, oldTime);
+
+  const exePath = path.join(buildDir, 'preview.exe');
+  const dllPath = path.join(buildDir, 'ui.dll');
+  fs.writeFileSync(exePath, 'exe');
+  fs.utimesSync(exePath, newTime, newTime);
+
+  const badToolchain = {
+    kind: 'gcc',
+    cc: path.join(dir, 'no-gcc.exe'),
+    vcvars: '',
+    cmake: path.join(dir, 'no-cmake.exe'),
+    ninja: path.join(dir, 'no-ninja.exe'),
+  };
+  const baseCtx = projectCtx({
+    toolDir,
+    root: dir,
+    buildDir,
+    uiDir,
+    sources: [uiC],
+    lvgl: { dir: path.join(dir, 'lvgl') },
+    entry: 'ui_start',
+    toolchain: badToolchain,
+  });
+
+  try {
+    // 1. Missing ui.dll must attempt to build ui.dll (not skip to spawn).
+    const missing = previewProject(baseCtx);
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error.stage, 'build');
+    assert.match(missing.error.message, /ui\.dll build failed/);
+
+    // 2. Stale ui.dll (older than ui.c) must also attempt a ui.dll rebuild.
+    fs.writeFileSync(dllPath, 'old-dll');
+    const veryOld = new Date(Date.now() - 120_000);
+    fs.utimesSync(dllPath, veryOld, veryOld);
+    const logged = [];
+    const origError = console.error;
+    console.error = (...parts) => logged.push(parts.join(' '));
+    try {
+      const stale = previewProject(baseCtx);
+      // Falls back to spawn after warning when old ui.dll exists on disk.
+      assert.ok(logged.some((line) => line.includes('ui.dll 重建失败')), JSON.stringify(logged));
+      assert.equal(stale.error?.stage, 'spawn');
+    } finally {
+      console.error = origError;
+    }
+
+    // 3. Fresh ui.dll + fresh preview.exe must skip buildHost completely.
+    fs.rmSync(path.join(buildDir, 'build.log'), { force: true });
+    fs.utimesSync(dllPath, newTime, newTime);
+    const fresh = previewProject(baseCtx);
+    assert.equal(fresh.error?.stage, 'spawn');
+    assert.equal(fs.existsSync(path.join(buildDir, 'build.log')), false);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

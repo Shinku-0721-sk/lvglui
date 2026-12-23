@@ -162,13 +162,17 @@ test('shared precompiled lvgl.lib cache speeds up Project B and invalidates on s
     const libAPath = path.join(lvglCacheRoot, keyA, expectedLibName);
     assert.equal(fs.statSync(libAPath).size, manifestA.size);
 
-    // 2. Project B cold build (cache hit -> uses LVGLUI_PREBUILT_LVGL).
+    // 2. Project B cold build (cache hit -> uses localized LVGLUI_PREBUILT_LVGL).
     const runB = runCliWithEnv(['render', '--project', projectB, '--frames', '1', '--json'], env);
     assert.equal(runB.status, 0, `Project B failed:\nstdout:\n${runB.stdout}\nstderr:\n${runB.stderr}`);
     const bodyB = runB.json();
     assert.equal(bodyB.ok, true, bodyB.error?.message ?? 'Project B render failed');
     const prebuiltB = readPrebuiltFromCmakeCache(path.join(projectB, '.lvglui', 'build'));
-    assert.ok(prebuiltB && prebuiltB.includes(keyA), `expected prebuilt path with ${keyA}, got ${prebuiltB}`);
+    const expectedLocalExt = tc.kind === 'msvc' ? '.lib' : '.a';
+    const expectedLocalPath = path.join(projectB, '.lvglui', 'build', `.lvgl-prebuilt${expectedLocalExt}`);
+    assert.ok(prebuiltB, 'expected non-empty LVGLUI_PREBUILT_LVGL on cache hit');
+    assert.equal(path.resolve(prebuiltB), path.resolve(expectedLocalPath));
+    assert.equal(fs.existsSync(expectedLocalPath), true);
 
     const logB = fs.readFileSync(path.join(projectB, '.lvglui', 'build', 'build.log'), 'utf8');
     assert.equal(countLvglCompileLines(logB), 0, 'Project B must not recompile LVGL sources on cache hit');
@@ -190,6 +194,18 @@ test('shared precompiled lvgl.lib cache speeds up Project B and invalidates on s
     assert.equal(skipB.status, 0, `Project B zero-change render failed:\n${skipB.stderr}`);
     assert.equal(skipB.json().buildMs, 0, 'zero-change re-render must hit Fast Skip with prebuilt lvgl.lib');
 
+    // Simulating LRU eviction of keyA from the global cache must NOT break Project B's
+    // localized prebuilt reference or its existing build.ninja / ui.dll rebuild path.
+    fs.rmSync(path.join(lvglCacheRoot, keyA), { recursive: true, force: true });
+    assert.equal(fs.existsSync(path.join(lvglCacheRoot, keyA)), false);
+    assert.equal(fs.existsSync(expectedLocalPath), true);
+    const uiNinja = spawnSync(tc.ninja, ['-C', path.join(projectB, '.lvglui', 'build'), 'ui'], {
+      encoding: 'utf8',
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    assert.equal(uiNinja.status, 0, `ninja ui failed after global cache eviction:\n${uiNinja.stdout}\n${uiNinja.stderr}`);
+
     // 3. Modify Project B's sdkconfig to change lv_conf.h -> miss, stale cache cleared, source rebuild.
     const sdkPath = path.join(projectB, 'sdkconfig');
     const sdkText = fs.readFileSync(sdkPath, 'utf8');
@@ -208,7 +224,8 @@ test('shared precompiled lvgl.lib cache speeds up Project B and invalidates on s
     assert.ok(countLvglCompileLines(logB2) > 100, 'Project B must recompile LVGL sources after lv_conf.h change');
 
     const entriesAfterB2 = listCacheEntries(lvglCacheRoot);
-    assert.equal(entriesAfterB2.length, 2, `expected 2 cache entries after sdkconfig change, got ${entriesAfterB2.length}`);
+    assert.equal(entriesAfterB2.length, 1, `expected 1 new cache entry after evicting keyA and changing sdkconfig, got ${entriesAfterB2.length}`);
+    assert.notEqual(entriesAfterB2[0], keyA);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

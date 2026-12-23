@@ -26,6 +26,7 @@ import {
   invalidateLvglCache,
   lookupLvglCache,
   lvglCacheDirectory,
+  materializeLvglCacheLib,
   maxCacheEntries,
   storeLvglCache,
 } from '../../core/lvglcache.mjs';
@@ -521,7 +522,20 @@ test('buildHost publishes on miss, hits on project B, keeps warm local builds, a
   assert.equal(buildB.ok, true, buildB.stderr);
   assert.equal(buildB.lvglCache.status, 'hit');
   assert.equal(buildB.lvglCache.key, buildA.lvglCache.key);
-  assert.equal(path.resolve(readConfiguredPrebuiltLvgl(buildDirB)), path.resolve(buildB.lvglCache.path));
+  const expectedLocalB = path.join(buildDirB, '.lvgl-prebuilt.lib');
+  assert.equal(path.resolve(buildB.lvglCache.path), path.resolve(expectedLocalB));
+  assert.equal(path.resolve(readConfiguredPrebuiltLvgl(buildDirB)), path.resolve(expectedLocalB));
+  assert.equal(fs.existsSync(expectedLocalB), true);
+
+  // Deleting the global cache entry (simulating LRU eviction by another project)
+  // must leave Project B's localized reference completely intact and readable.
+  const globalEntryDir = path.join(lvglCacheDirectory(fx.env), buildA.lvglCache.key);
+  fs.rmSync(globalEntryDir, { recursive: true, force: true });
+  assert.equal(fs.existsSync(globalEntryDir), false);
+  assert.equal(fs.existsSync(expectedLocalB), true);
+  assert.equal(fs.readFileSync(expectedLocalB, 'utf8'), 'compiled-lvgl-v1');
+  // Re-store entry so Project C fallback test below hits the cache.
+  assert.equal(storeLvglCache(buildA.lvglCache.key, expectedLocalB, { lvglVersion: '9.6.0' }, { env: fx.env }).ok, true);
 
   // 4. Fast Skip validates the prebuilt lvgl.lib path and invalidates if removed.
   freezeMtimes(fx.base);
@@ -696,4 +710,27 @@ test('LVGL cache key changes on same-size 1-byte edit even with identical mtimeM
   const keyAfterH = computeLvglCacheKey(keyInputs(fx, { lvglDir: lvglB }), opts);
   assert.notEqual(keyAfterH.key, keyA.key);
   assert.notEqual(keyAfterH.payload.lvglSourcesHash, keyA.payload.lvglSourcesHash);
+});
+
+test('materializeLvglCacheLib creates a stable local file immune to global deletion', (t) => {
+  const fx = makeFixture(t);
+  const src = path.join(fx.base, 'global', 'liblvgl.a');
+  const buildDir = path.join(fx.base, 'proj-local', '.lvglui', 'build');
+  fs.mkdirSync(path.dirname(src), { recursive: true });
+  fs.writeFileSync(src, '!<arch>\nhello-lvgl-a');
+
+  const first = materializeLvglCacheLib(src, buildDir);
+  assert.equal(first.ok, true, first.reason ?? '');
+  assert.equal(first.path, path.join(buildDir, '.lvgl-prebuilt.a'));
+  assert.equal(fs.readFileSync(first.path, 'utf8'), '!<arch>\nhello-lvgl-a');
+
+  // Re-materializing the same file reuses it cleanly.
+  const second = materializeLvglCacheLib(src, buildDir);
+  assert.equal(second.ok, true);
+  assert.equal(second.path, first.path);
+
+  // Deleting the global source leaves the localized copy/hardlink usable.
+  fs.rmSync(src, { force: true });
+  assert.equal(fs.existsSync(first.path), true);
+  assert.equal(fs.readFileSync(first.path, 'utf8'), '!<arch>\nhello-lvgl-a');
 });

@@ -81,18 +81,42 @@ test('an explicitly configured missing path is a problem and does not fall back'
     config: { build: { cmake: missing } },
     env: {
       LVGLUI_VCVARS: tools.vcvars,
-      LVGLUI_CMAKE: tools.cmake,
       LVGLUI_NINJA: tools.ninja,
     },
     run: () => ({ status: 0, stdout: tools.cmake }),
   });
   assert.equal(r.ok, false);
-  assert.equal(r.cmake, null, 'broken explicit cmake must not fall back to env or PATH');
+  assert.equal(r.cmake, null, 'broken explicit cmake must not fall back to PATH');
   assert.equal(r.vcvars, tools.vcvars);
   assert.equal(r.ninja, tools.ninja);
   assert.equal(r.problems.length, 1);
   assert.match(r.problems[0], /cmake/);
   assert.match(r.problems[0], /does not exist/);
+});
+
+test('env overrides explicit config paths for vcvars, cmake, and ninja (P1-6a)', (t) => {
+  const base = tempDir(t);
+  const cfgTools = fakeTools(path.join(base, 'cfg'));
+  const envTools = fakeTools(path.join(base, 'env'));
+  const r = findToolchain({
+    root: base,
+    config: {
+      build: {
+        vcvars: cfgTools.vcvars,
+        cmake: cfgTools.cmake,
+        ninja: cfgTools.ninja,
+      },
+    },
+    env: {
+      LVGLUI_VCVARS: envTools.vcvars,
+      LVGLUI_CMAKE: envTools.cmake,
+      LVGLUI_NINJA: envTools.ninja,
+    },
+    run: () => NOT_FOUND,
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.source, 'env');
+  assert.deepEqual([r.vcvars, r.cmake, r.ninja], [envTools.vcvars, envTools.cmake, envTools.ninja]);
 });
 
 test('env paths win when config has no build paths', (t) => {
@@ -884,20 +908,23 @@ test('auto priority prefers gcc > clang > zig > msvc', (t) => {
   assert.equal(r4.vcvars, vcvars);
 });
 
-test('rejects xtensa/riscv cross-compilers and ESP-IDF esp-clang', (t) => {
+test('rejects xtensa/riscv cross-compilers, ESP-IDF esp-clang, and MSVC-target clang', (t) => {
   const base = tempDir(t, 'lvglui-cross-');
   const xtensaGcc = touch(path.join(base, 'xtensa', 'bin', 'gcc.exe'));
   const riscvGcc = touch(path.join(base, 'riscv', 'bin', 'gcc.exe'));
   const espClang = touch(path.join(base, 'esp-clang', 'bin', 'clang.exe'));
   const bareClang = touch(path.join(base, 'llvm-no-sysroot', 'bin', 'clang.exe'));
+  const msvcClang = touch(path.join(base, 'ProgramFilesLLVM', 'bin', 'clang.exe'));
   const cmake = touch(path.join(base, 'cmake.exe'));
   const ninja = touch(path.join(base, 'ninja.exe'));
+  const vcvars = touch(path.join(base, 'vs', 'Auxiliary', 'Build', 'vcvars64.bat'));
 
   const run = (cmd, args) => {
     if (cmd === xtensaGcc && args[0] === '-dumpmachine') return { status: 0, stdout: 'xtensa-esp-elf\n' };
     if (cmd === riscvGcc && args[0] === '-dumpmachine') return { status: 0, stdout: 'riscv32-esp-elf\n' };
     if (cmd === espClang && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-w64-mingw32\n' };
     if (cmd === bareClang && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-w64-windows-gnu\n' };
+    if (cmd === msvcClang && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-pc-windows-msvc\n' };
     return NOT_FOUND;
   };
 
@@ -906,16 +933,34 @@ test('rejects xtensa/riscv cross-compilers and ESP-IDF esp-clang', (t) => {
     ['riscv', 'gcc', riscvGcc, /not a Windows x86\/x64 host|cross-compiler/i],
     ['esp-clang', 'clang', espClang, /esp-clang/i],
     ['bare-clang', 'clang', bareClang, /sysroot/i],
+    ['msvc-clang', 'clang', msvcClang, /MinGW\/GNU|MSVC-target/i],
   ]) {
     const r = findToolchain({
       root: base,
       config: { build: { toolchain: tc, cc, cmake, ninja } },
-      env: {},
+      env: { VCINSTALLDIR: path.join(base, 'vs') },
       run,
     });
     assert.equal(r.ok, false, `${label} must be rejected`);
     assert.match(r.problems.join('\n'), re, label);
   }
+
+  // Auto mode with official MSVC-target LLVM + VS2022 must reject clang and fall back to msvc.
+  const localAppData = path.join(base, 'local');
+  const autoMsvcClang = touch(path.join(localAppData, 'lvglui', 'toolchains', 'llvm', 'bin', 'clang.exe'));
+  const autoRun = (cmd, args) => {
+    if (cmd === autoMsvcClang && args[0] === '-dumpmachine') return { status: 0, stdout: 'x86_64-pc-windows-msvc\n' };
+    return NOT_FOUND;
+  };
+  const fallback = findToolchain({
+    root: base,
+    config: { build: { cmake, ninja } },
+    env: { LOCALAPPDATA: localAppData, VCINSTALLDIR: path.join(base, 'vs') },
+    run: autoRun,
+  });
+  assert.equal(fallback.ok, true, fallback.problems.join('; '));
+  assert.equal(fallback.kind, 'msvc');
+  assert.equal(fallback.vcvars, vcvars);
 });
 
 test('non-MSVC writeBuildScript omits vcvars, writes zig wrappers, and clears stale cache on switch', (t) => {
@@ -943,13 +988,26 @@ test('non-MSVC writeBuildScript omits vcvars, writes zig wrappers, and clears st
   assert.equal(/(^|[^\r])\n/.test(script), false, 'build.cmd must use CRLF only');
   assert.match(script, /set "PATH=C:\\w64devkit\\bin;%PATH%"/);
 
+  // Non-MSVC also generates lightweight build-ui.cmd (no configure, ui target only).
+  assert.equal(r.uiScript, path.join(buildDir, 'build-ui.cmd'));
+  const uiBuf = fs.readFileSync(r.uiScript);
+  const uiScript = uiBuf.toString('utf8');
+  assert.notEqual(uiBuf[0], 0xef, 'build-ui.cmd must not start with a UTF-8 BOM');
+  assert.ok(uiScript.startsWith('@echo off\r\n@chcp 65001 >nul\r\n'));
+  assert.equal(/(^|[^\r])\n/.test(uiScript), false, 'build-ui.cmd must use CRLF only');
+  assert.match(uiScript, /set "PATH=C:\\w64devkit\\bin;%PATH%"/);
+  assert.match(uiScript, /"C:\\ninja\\ninja\.exe" -C ".*" ui/);
+  assert.ok(!/cmake\.exe/i.test(uiScript), 'build-ui.cmd must not re-run cmake configure');
+  assert.ok(!/\b(?:shot|preview)\b/.test(uiScript), 'build-ui.cmd must build ui target only');
+
   // Seed CMakeCache.txt as gcc, then switch to msvc -> must clear stale cache.
   fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cacheTextFromScript(r.cacheScript));
   const switched = writeBuildScript(planCtx(buildDir));
   assert.equal(switched.cacheCleared, true);
+  assert.equal(switched.uiScript, null);
   assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), false);
 
-  // Zig mode writes zig-cc.cmd and zig-ar.cmd wrappers and sets CMAKE_C_COMPILER.
+  // Zig mode writes zig-cc.cmd and zig-ar.cmd wrappers with @chcp 65001 >nul + CRLF.
   const zigDir = tempDir(t, 'lvglui-zig-build-');
   const zigRes = writeBuildScript({
     ...planCtx(zigDir),
@@ -965,8 +1023,12 @@ test('non-MSVC writeBuildScript omits vcvars, writes zig wrappers, and clears st
   const zigCache = fs.readFileSync(zigRes.cacheScript, 'utf8');
   assert.match(zigCache, /^set\(LVGLUI_TOOLCHAIN_KIND "zig" CACHE STRING ""\)$/m);
   assert.match(zigCache, /zig-cc\.cmd/);
-  assert.match(fs.readFileSync(path.join(zigDir, 'zig-cc.cmd'), 'utf8'), /"C:\\zig\\zig\.exe" cc %\*/);
-  assert.match(fs.readFileSync(path.join(zigDir, 'zig-ar.cmd'), 'utf8'), /"C:\\zig\\zig\.exe" ar %\*/);
+  const zigCcBuf = fs.readFileSync(path.join(zigDir, 'zig-cc.cmd'));
+  const zigArBuf = fs.readFileSync(path.join(zigDir, 'zig-ar.cmd'));
+  assert.notEqual(zigCcBuf[0], 0xef);
+  assert.notEqual(zigArBuf[0], 0xef);
+  assert.equal(zigCcBuf.toString('utf8'), '@echo off\r\n@chcp 65001 >nul\r\n"C:\\zig\\zig.exe" cc %*\r\n');
+  assert.equal(zigArBuf.toString('utf8'), '@echo off\r\n@chcp 65001 >nul\r\n"C:\\zig\\zig.exe" ar %*\r\n');
 });
 
 test('non-MSVC buildHost spawns cmake and ninja directly without vcvars or cmd.exe', (t) => {

@@ -58,6 +58,7 @@ static int                    (*p_pointer)(int, int, int);
 static int                    (*p_mem)(char *, int);
 
 static int   g_ptr_down;
+static int   g_ptr_dirty;
 static int   g_ptr_last_x;
 static int   g_ptr_last_y;
 static int   g_win_dragging;
@@ -88,7 +89,10 @@ static wchar_t g_cmake[PATH_CAP];       /* --cmake: cmake.exe                */
 static wchar_t g_vcvars[PATH_CAP];      /* --vcvars: vcvars64.bat            */
 static wchar_t g_vsenv_path[PATH_CAP];  /* <build-dir>\vsenv.txt             */
 static wchar_t g_fast_cmd_path[PATH_CAP]; /* <build-dir>\build-fast.cmd      */
+static wchar_t g_fast_build_cmd[PATH_CAP]; /* --fast-build: build-ui.cmd     */
 static int     g_env_ready;
+static int     g_build_used_fast;
+static int     g_fast_fallback_done;
 static HANDLE  g_env_proc;              /* background vcvars capture         */
 static DWORD   g_env_pid;
 static DWORD   g_build_started;
@@ -127,12 +131,12 @@ static BITMAPINFO g_bmi;
 static HBITMAP    g_dib;
 
 /* ---- small path helpers --------------------------------------------- */
-static int set_path(wchar_t *dst, const wchar_t *src)
+static int set_wstr(wchar_t *dst, size_t cap, const wchar_t *src)
 {
     size_t n;
-    if(!src) return -1;
+    if(!dst || !src || cap == 0) return -1;
     n = wcslen(src);
-    if(n >= PATH_CAP) return -1;
+    if(n >= cap) return -1;
     memcpy(dst, src, (n + 1) * sizeof(wchar_t));
     return 0;
 }
@@ -161,7 +165,7 @@ static int join_path(wchar_t *out, const wchar_t *a, const wchar_t *b)
 {
     size_t n;
     const wchar_t *sep;
-    if(!a[0]) return set_path(out, b);
+    if(!a[0]) return set_wstr(out, PATH_CAP, b);
     n = wcslen(a);
     sep = (a[n - 1] == L'\\' || a[n - 1] == L'/') ? L"" : L"\\";
     return swprintf(out, PATH_CAP, L"%ls%ls%ls", a, sep, b) < 0 ? -1 : 0;
@@ -171,7 +175,10 @@ static void dir_of(const wchar_t *file, wchar_t *out)
 {
     wchar_t *slash;
     wchar_t *fwd;
-    set_path(out, file);
+    if(set_wstr(out, PATH_CAP, file) != 0) {
+        out[0] = 0;
+        return;
+    }
     slash = wcsrchr(out, L'\\');
     fwd = wcsrchr(out, L'/');
     if(fwd > slash) slash = fwd;
@@ -216,7 +223,6 @@ static int load_window_pos(int *x, int *y, int *topmost)
     FILE *f;
     long a, b;
     int t = 0;
-    RECT work;
     POINT corner;
 
     if(!g_pos_path[0]) return -1;
@@ -225,10 +231,9 @@ static int load_window_pos(int *x, int *y, int *topmost)
     if(fscanf(f, "%ld %ld %d", &a, &b, &t) < 2) { fclose(f); return -1; }
     fclose(f);
 
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     corner.x = (LONG)a + 32;
-    corner.y = (LONG)b + 32;
-    if(!PtInRect(&work, corner)) return -1;
+    corner.y = (LONG)b + 16;
+    if(!MonitorFromPoint(corner, MONITOR_DEFAULTTONULL)) return -1;
     *x = (int)a;
     *y = (int)b;
     if(topmost) *topmost = t != 0;
@@ -300,12 +305,13 @@ static int put_ascii(FILE *f, const wchar_t *s)
     return put_raw(f, s);
 }
 
-/* `set "K=V"` with % doubled, so cmd cannot expand anything inside a value. */
+/* `set "K=V"` with % doubled, so cmd cannot expand anything inside a value.
+ * Values containing double quotes are skipped so batch syntax stays valid. */
 static int put_assign(FILE *f, const wchar_t *pair)
 {
     const wchar_t *p;
 
-    if(!is_ascii(pair)) return -1;
+    if(!is_ascii(pair) || wcschr(pair, L'"') != NULL) return -1;
     fputs("set \"", f);
     for(p = pair; *p; ++p) {
         if(*p == L'%') fputc('%', f);   /* keep cmd from expanding a value */
@@ -408,9 +414,9 @@ static int write_fast_cmd(void)
     }
 
     for(i = 0; i < count && status == 0; ++i) {
-        if(!is_ascii(items[i])) {
-            /* e.g. some IDE's VM_OPTIONS pointing into a non-ASCII folder.
-             * Harmless for the build, but PATH/INCLUDE/LIB cannot be dropped. */
+        if(!is_ascii(items[i]) || wcschr(items[i], L'"') != NULL) {
+            /* e.g. some IDE's VM_OPTIONS pointing into a non-ASCII folder or
+             * carrying quotes. Harmless to skip, except PATH/INCLUDE/LIB. */
             const wchar_t *eq = wcschr(items[i], L'=');
             size_t name = eq ? (size_t)(eq - items[i]) : 0;
             int critical = (name == 4 && !_wcsnicmp(items[i], L"PATH", 4))
@@ -549,7 +555,7 @@ static void usage(void)
     fprintf(stderr,
             "usage: preview.exe --dll <ui.dll> --build-cmd <build.cmd>\n"
             "                   [--project <root>] [--ui-dir <dir>] [--build-dir <dir>]\n"
-            "                   [--cmake <exe>] [--vcvars <bat>]\n"
+            "                   [--fast-build <build-ui.cmd>] [--cmake <exe>] [--vcvars <bat>]\n"
             "                   [--width <n>] [--height <n>] [--topmost] [--page <name>]\n"
             "                   [--watch <path>]...\n");
 }
@@ -658,28 +664,39 @@ static unsigned long long dll_stamp(void)
 static void set_title(const wchar_t *state)
 {
     wchar_t title[400];
-    wchar_t page[192] = L"";
+    wchar_t page[96] = L"";
     wchar_t label[64];
     if(state) {
         lstrcpynW(g_title_state, state, 128);
     }
-    if(g_page_total > 0) {
+    if(g_page_total > 1) {
         if(g_page_index >= 0) {
-            label[0] = 0;
-            if(g_page_name[0]) utf8_to_wide(g_page_name, label, 64);
-            swprintf(page, 192, L"  -  page %d/%d%s%ls",
-                     g_page_index + 1, g_page_total,
-                     label[0] ? L" " : L"", label);
+            swprintf(page, 96, L" \u00b7 %d/%d", g_page_index + 1, g_page_total);
         }
         else {
-            swprintf(page, 192, L"  -  entry (%d pages)", g_page_total);
-        }
-        if(g_page_total > 1) {
-            wcsncat(page, L"  [PgUp/PgDn]", 191 - wcslen(page));
+            swprintf(page, 96, L" \u00b7 %dp", g_page_total);
         }
     }
-    swprintf(title, 400, L"LVGL Preview %dx%d  -  %ls%ls  (Esc quit, RMB drag move)%ls",
-             g_w, g_h, g_title_state, page, g_topmost ? L"  [topmost]" : L"");
+    if(wcsncmp(g_title_state, L"building", 8) == 0) {
+        if(g_page_total > 1) {
+            swprintf(title, 400, L"%ls%ls%ls",
+                     g_title_state, page, g_topmost ? L" [top]" : L"");
+        }
+        else {
+            swprintf(title, 400, L"%ls \u00b7 %dx%d%ls",
+                     g_title_state, g_w, g_h, g_topmost ? L" [top]" : L"");
+        }
+    }
+    else {
+        label[0] = 0;
+        if(g_page_total > 1 && g_page_index >= 0 && g_page_name[0]) {
+            utf8_to_wide(g_page_name, label, 64);
+        }
+        swprintf(title, 400, L"%ls%ls \u00b7 %dx%d%ls%ls%ls",
+                 g_title_state, page, g_w, g_h,
+                 label[0] ? L" \u00b7 " : L"", label,
+                 g_topmost ? L" [top]" : L"");
+    }
     if(g_hwnd) SetWindowTextW(g_hwnd, title);
 }
 
@@ -719,11 +736,14 @@ static void log_memory(void)
     }
 }
 
+static void release_pointer(void);
+
 static void goto_page(int index)
 {
     const char *name;
     if(!p_goto_page || g_page_total <= 0) return;
     if(index < 0 || index >= g_page_total) return;
+    release_pointer();
     if(p_goto_page(index) != 0) return;
     log_memory();
 
@@ -750,6 +770,7 @@ static void release_pointer(void)
 {
     if(!g_ptr_down) return;
     g_ptr_down = 0;
+    g_ptr_dirty = 0;
     if(p_pointer) p_pointer(g_ptr_last_x, g_ptr_last_y, 0);
     if(g_hwnd && GetCapture() == g_hwnd) ReleaseCapture();
     if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
@@ -831,7 +852,11 @@ static int load_ui(void)
     swprintf(live, PATH_CAP, L"%ls\\ui_live_%u.dll", g_build_dir, ++g_live_seq);
 
     if(!CopyFileW(g_dll_src, live, FALSE)) {
-        printf("[host] cannot copy %ls (err %lu)\n", g_dll_src, GetLastError());
+        err = GetLastError();
+        printf("[host] cannot copy %ls (err %lu)\n", g_dll_src, err);
+        if(err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+            return -3;
+        }
         return -1;
     }
 
@@ -968,7 +993,7 @@ static int load_ui(void)
     }
     if(g_live_path[0]) DeleteFileW(g_live_path);
 
-    set_path(g_live_path, live);
+    set_wstr(g_live_path, PATH_CAP, live);
     g_dll = lib;
     p_attach = attach;
     p_tick = tick;
@@ -1040,10 +1065,17 @@ static int process_is_alive(DWORD pid)
     int alive;
     if(pid == 0) return 0;
     h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if(!h) return 0;
+    if(!h) return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
     alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
     CloseHandle(h);
     return alive;
+}
+
+static int build_lock_exists(void)
+{
+    wchar_t dir[PATH_CAP];
+    build_lock_dir(dir, PATH_CAP);
+    return GetFileAttributesW(dir) != INVALID_FILE_ATTRIBUTES;
 }
 
 static void release_build_lock(void)
@@ -1090,22 +1122,26 @@ static int try_acquire_build_lock(void)
 }
 
 /* ---- asynchronous rebuild -------------------------------------------- */
-static int start_build(const char *fp)
+static int spawn_build_locked(const char *fp, int force_full)
 {
     wchar_t cmd[PATH_CAP * 2 + 64];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    int fast;
+    int fast = 0;
+    const wchar_t *fast_path = NULL;
 
-    if(g_building) return 0;
-
-    CreateDirectoryW(g_build_dir, NULL);
-    if(!try_acquire_build_lock()) return 0;
-    fast = (g_env_ready || ensure_vsenv() == 0) && g_fast_cmd_path[0] != 0;
-    if(fast) {
+    if(!force_full) {
+        if(g_fast_build_cmd[0] && GetFileAttributesW(g_fast_build_cmd) != INVALID_FILE_ATTRIBUTES) {
+            fast_path = g_fast_build_cmd;
+        }
+        else if((g_env_ready || ensure_vsenv() == 0) && g_fast_cmd_path[0] != 0) {
+            fast_path = g_fast_cmd_path;
+        }
+    }
+    if(fast_path) {
         fast = swprintf(cmd, PATH_CAP * 2 + 64,
                         L"cmd.exe /c \"\"%ls\" > \"%ls\" 2>&1\"",
-                        g_fast_cmd_path, g_log_path) >= 0;
+                        fast_path, g_log_path) >= 0;
     }
     /* One /c command line: cmd.exe /c ""<build-cmd>" > "<build-dir>\build.log" 2>&1"
      * The doubled opening quote and single closing quote are what cmd expects
@@ -1136,12 +1172,29 @@ static int start_build(const char *fp)
     g_build_proc = pi.hProcess;
     g_build_pid = pi.dwProcessId;
     g_building = 1;
+    g_build_used_fast = fast;
+    if(force_full) g_fast_fallback_done = 1;
     g_change_pending = 0;
     g_build_started = GetTickCount();
     snprintf(g_build_fp, sizeof(g_build_fp), "%s", fp);
     set_title(L"building...");
-    printf("\n[host] change detected, rebuilding...\n");
+    if(force_full) {
+        printf("[host] retrying with full build.cmd...\n");
+    }
+    else {
+        printf("\n[host] change detected, rebuilding...\n");
+    }
     return 0;
+}
+
+static int start_build(const char *fp)
+{
+    if(g_building) return 0;
+
+    CreateDirectoryW(g_build_dir, NULL);
+    if(!try_acquire_build_lock()) return 0;
+    g_fast_fallback_done = 0;
+    return spawn_build_locked(fp, 0);
 }
 
 static void finish_build(void)
@@ -1160,18 +1213,37 @@ static void finish_build(void)
     g_build_proc = NULL;
     g_build_pid = 0;
     g_building = 0;
-    release_build_lock();
     if(g_build_started) {
         printf("[host] build took %lu ms\n",
                (unsigned long)(GetTickCount() - g_build_started));
         g_build_started = 0;
     }
 
+    if(code != 0 && g_build_used_fast && !g_fast_fallback_done) {
+        printf("[host] fast build exited %lu; falling back to full build.cmd once\n",
+               (unsigned long)code);
+        if(spawn_build_locked(g_build_fp, 1) == 0) {
+            return;
+        }
+        /* spawn_build_locked already released the lock and updated title. */
+        snprintf(g_fp, sizeof(g_fp), "%s", g_build_fp);
+        g_change_pending = 0;
+        return;
+    }
+
+    release_build_lock();
+
     src_fingerprint(now, sizeof(now));
     if(code == 0) {
-        if(load_ui() == 0) {
+        int loaded = load_ui();
+        if(loaded == 0) {
             set_title(L"ready");
             printf("[host] reloaded ok\n");
+        }
+        else if(loaded == -3) {
+            /* Transient sharing/lock violation: keep g_loaded_stamp untouched
+             * so poll_files retries automatically on the next tick. */
+            printf("[host] ui.dll temporarily locked; will retry reload\n");
         }
         else {
             printf("[host] new ui.dll could not be loaded; keeping the previous UI\n");
@@ -1225,14 +1297,20 @@ static void poll_files(void)
     g_change_pending = 0;
 
     /* Someone else rebuilt ui.dll (terminal, CI, the agent): swap it in
-     * without invoking the compiler ourselves. */
+     * without invoking the compiler ourselves. Wait while .build-lock is held. */
     {
         unsigned long long stamp = dll_stamp();
         if(stamp && stamp != g_loaded_stamp) {
+            int loaded;
+            if(build_lock_exists()) return;
             printf("[host] new ui.dll detected, reloading\n");
-            if(load_ui() == 0) {
+            loaded = load_ui();
+            if(loaded == 0) {
                 set_title(L"ready");
                 printf("[host] reloaded ok\n");
+            }
+            else if(loaded == -3) {
+                printf("[host] ui.dll temporarily locked; will retry reload\n");
             }
             else {
                 printf("[host] ui.dll reload failed; keeping the previous UI\n");
@@ -1378,12 +1456,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int lx, ly;
             dbg("msg=0x%04X wp=%llu lp=%lld cursor=%d,%d",
                 msg, (unsigned long long)wp, (long long)lp, cx, cy);
+            if(g_win_dragging) return 0;
             if(GetKeyState(VK_MENU) & 0x8000) {
                 start_window_drag(hwnd);
                 return 0;
             }
             if(p_pointer && client_to_lvgl(hwnd, cx, cy, 0, &lx, &ly)) {
                 g_ptr_down = 1;
+                g_ptr_dirty = 0;
                 g_ptr_last_x = lx;
                 g_ptr_last_y = ly;
                 SetCapture(hwnd);
@@ -1405,7 +1485,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g_ptr_last_x = lx;
                     g_ptr_last_y = ly;
                     p_pointer(lx, ly, 1);
-                    refresh_now(hwnd);
+                    g_ptr_dirty = 1;
                 }
                 return 0;
             }
@@ -1432,6 +1512,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g_ptr_last_y = ly;
                 }
                 g_ptr_down = 0;
+                g_ptr_dirty = 0;
                 if(p_pointer) p_pointer(g_ptr_last_x, g_ptr_last_y, 0);
                 if(GetCapture() == hwnd) ReleaseCapture();
                 refresh_now(hwnd);
@@ -1519,25 +1600,28 @@ static int parse_args(int argc, wchar_t **argv)
     for(i = 1; i < argc; ++i) {
         const wchar_t *a = argv[i];
         if(!wcscmp(a, L"--dll")) {
-            if(++i >= argc || set_path(g_dll_src, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_dll_src, PATH_CAP, argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--project")) {
-            if(++i >= argc || set_path(g_project, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_project, PATH_CAP, argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--ui-dir")) {
-            if(++i >= argc || set_path(g_ui_dir, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_ui_dir, PATH_CAP, argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--build-dir")) {
-            if(++i >= argc || set_path(g_build_dir, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_build_dir, PATH_CAP, argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--build-cmd")) {
-            if(++i >= argc || set_path(g_build_cmd, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_build_cmd, PATH_CAP, argv[i]) != 0) return 2;
+        }
+        else if(!wcscmp(a, L"--fast-build")) {
+            if(++i >= argc || set_wstr(g_fast_build_cmd, PATH_CAP, argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--cmake")) {
-            if(++i >= argc || set_path(g_cmake, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_cmake, PATH_CAP, argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--vcvars")) {
-            if(++i >= argc || set_path(g_vcvars, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_vcvars, PATH_CAP, argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--width")) {
             int value;
@@ -1558,11 +1642,11 @@ static int parse_args(int argc, wchar_t **argv)
             g_topmost_forced = 1;
         }
         else if(!wcscmp(a, L"--page")) {
-            if(++i >= argc || set_path(g_page_request, argv[i]) != 0) return 2;
+            if(++i >= argc || set_wstr(g_page_request, sizeof(g_page_request) / sizeof(g_page_request[0]), argv[i]) != 0) return 2;
         }
         else if(!wcscmp(a, L"--watch")) {
             if(++i >= argc || g_watch_count >= MAX_WATCH) return 2;
-            if(set_path(g_watch[g_watch_count], argv[i]) != 0) return 2;
+            if(set_wstr(g_watch[g_watch_count], PATH_CAP, argv[i]) != 0) return 2;
             g_watch_count++;
         }
         else {
@@ -1590,12 +1674,19 @@ int wmain(int argc, wchar_t **argv)
 
     join_path(g_vsenv_path, g_build_dir, L"vsenv.txt");
     join_path(g_fast_cmd_path, g_build_dir, L"build-fast.cmd");
+    if(!g_fast_build_cmd[0] && !g_vcvars[0]) {
+        wchar_t fallback_ui_cmd[PATH_CAP];
+        if(join_path(fallback_ui_cmd, g_build_dir, L"build-ui.cmd") == 0
+           && GetFileAttributesW(fallback_ui_cmd) != INVALID_FILE_ATTRIBUTES) {
+            set_wstr(g_fast_build_cmd, PATH_CAP, fallback_ui_cmd);
+        }
+    }
     join_path(g_pos_path, g_build_dir, L"preview-window.txt");
     join_path(g_dbg_path, g_build_dir, L"preview-debug.log");
     g_debug = _wgetenv(L"LVGLUI_PREVIEW_DEBUG") != NULL;
 
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
     {
-        HMODULE user32 = GetModuleHandleW(L"user32.dll");
         BOOL (WINAPI *set_ctx)(HANDLE) = user32
             ? (BOOL (WINAPI *)(HANDLE))GetProcAddress(user32, "SetProcessDpiAwarenessContext")
             : NULL;
@@ -1626,6 +1717,25 @@ int wmain(int argc, wchar_t **argv)
         fprintf(stderr, "[host] cannot create the preview window (err %lu)\n", GetLastError());
         unload_ui();
         return 1;
+    }
+    /* Re-adjust window size for the monitor's actual DPI so scaled desktops
+     * (150%/200%) get a 1:1 client area without title-bar clipping. */
+    {
+        UINT (WINAPI *get_dpi)(HWND) = user32
+            ? (UINT (WINAPI *)(HWND))GetProcAddress(user32, "GetDpiForWindow")
+            : NULL;
+        BOOL (WINAPI *adjust_dpi)(LPRECT, DWORD, BOOL, DWORD, UINT) = user32
+            ? (BOOL (WINAPI *)(LPRECT, DWORD, BOOL, DWORD, UINT))GetProcAddress(user32, "AdjustWindowRectExForDpi")
+            : NULL;
+        if(get_dpi && adjust_dpi) {
+            UINT dpi = get_dpi(g_hwnd);
+            RECT adj = { 0, 0, g_w, g_h };
+            if(dpi > 0 && adjust_dpi(&adj, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi)) {
+                SetWindowPos(g_hwnd, NULL, 0, 0,
+                             adj.right - adj.left, adj.bottom - adj.top,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
     }
     ShowWindow(g_hwnd, SW_SHOW);
     {
@@ -1661,7 +1771,11 @@ int wmain(int argc, wchar_t **argv)
     src_fingerprint(g_fp, sizeof(g_fp));
     {
         int load = load_ui();
-        if(load != 0) {
+        if(load == -3) {
+            printf("[host] initial ui.dll temporarily locked; will retry reload\n");
+            set_title(L"reloading...");
+        }
+        else if(load != 0) {
             printf("[host] initial ui.dll load failed - fix the build then save again\n");
             /* Do not hot-loop on an unloadable ui.dll; wait for a changed stamp. */
             g_loaded_stamp = dll_stamp();
@@ -1692,6 +1806,11 @@ int wmain(int argc, wchar_t **argv)
             if(msg.message == WM_QUIT) goto done;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if(g_ptr_dirty) {
+            g_ptr_dirty = 0;
+            refresh_now(g_hwnd);
         }
 
         LARGE_INTEGER now;

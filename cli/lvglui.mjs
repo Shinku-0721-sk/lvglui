@@ -11,7 +11,7 @@ import { loadContext } from '../core/context.mjs';
 import { renderProject, firstBuildError } from '../core/render.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 import { doctor } from '../core/doctor.mjs';
-import { buildHost, writeBuildScript } from '../core/build.mjs';
+import { buildHost } from '../core/build.mjs';
 import { previewProject, stopPreview } from '../core/preview.mjs';
 import { initProject } from '../core/init.mjs';
 import { newPage } from '../core/newpage.mjs';
@@ -595,14 +595,6 @@ async function runBuild(flags) {
   }
 
   const buildCtx = { ...ctx, toolchain: toolchainPaths(found) };
-  try {
-    writeBuildScript(buildCtx);
-  } catch (e) {
-    console.error(`[lvglui] cannot write build script: ${e.message}`);
-    if (flags.json) writeJson({ ok: false, stage: 'ctx', problems: [e.message] });
-    return 2;
-  }
-
   const build = buildHost(buildCtx);
   let diagnostics = null;
   let logText = build.stderr;

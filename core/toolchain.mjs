@@ -2,9 +2,10 @@
 // binaries: MinGW-w64 GCC, Windows-host Clang, `zig cc`, or MSVC vcvars64.bat,
 // plus cmake.exe and ninja.exe.
 //
-// Per item the order is explicit config -> environment -> auto discovery.
-// For compiler selection, `LVGLUI_TOOLCHAIN` overrides `build.toolchain` and
-// `LVGLUI_CC` overrides `build.cc`. Legacy configs that set `build.vcvars` or
+// Per item the order is environment -> explicit config -> auto discovery.
+// `LVGLUI_TOOLCHAIN` overrides `build.toolchain`, `LVGLUI_CC` overrides
+// `build.cc`, and `LVGLUI_VCVARS`/`LVGLUI_CMAKE`/`LVGLUI_NINJA` override the
+// matching `build.*` entries. Legacy configs that set `build.vcvars` or
 // `LVGLUI_VCVARS` without an explicit toolchain mode default to `msvc`.
 // An explicitly configured path that does not exist is reported as a problem
 // and is never silently replaced by a fallback; auto candidates that do not
@@ -249,6 +250,11 @@ function findSiblingAr(ccPath, kind, exists) {
 }
 
 function hasClangHostSysroot(ccPath, target, env, exists, injected) {
+  // Only MinGW/GNU ABI Windows clang builds match our CMake flags and linker
+  // model. Standalone official LLVM targeting MSVC (`x86_64-pc-windows-msvc`)
+  // must be rejected so auto discovery falls back cleanly to MSVC.
+  if (!/mingw|gnu/i.test(String(target ?? ''))) return false;
+
   const dir = path.dirname(ccPath);
   const prefix = path.dirname(dir);
   // Check common LLVM-MinGW / MSYS2 clang64 / bundled MinGW header locations.
@@ -259,12 +265,6 @@ function hasClangHostSysroot(ccPath, target, env, exists, injected) {
   ];
   for (const header of headerCandidates) {
     if (safeExists(exists, header)) return true;
-  }
-
-  // On Windows, standalone LLVM (`C:\Program Files\LLVM\bin\clang.exe`) targets
-  // MSVC and needs Windows Kits + VC headers to compile host C code.
-  if (/msvc/i.test(target) && typeof env?.VCINSTALLDIR === 'string' && env.VCINSTALLDIR.trim() !== '') {
-    return true;
   }
 
   // Real runs can probe compilation of <windows.h> + <stdio.h> directly to catch
@@ -325,6 +325,9 @@ function validateClangCandidate(candidate, source, env, exists, run, injected) {
   const target = firstLine(machineRes.stdout);
   if (!isWindowsHostTriple(target)) {
     return { ok: false, reason: `target ${JSON.stringify(target)} is not a Windows x86/x64 host` };
+  }
+  if (!/mingw|gnu/i.test(target)) {
+    return { ok: false, reason: `target ${JSON.stringify(target)} is not a MinGW/GNU ABI Windows host (MSVC-target clang excluded)` };
   }
   if (!hasClangHostSysroot(candidate, target, env, exists, injected)) {
     return { ok: false, reason: `clang has no usable Windows host sysroot: ${candidate}` };
@@ -569,35 +572,32 @@ function normalizedCachePath(value) {
 }
 
 function configuredPath(root, build, item, env, envKey) {
-  const configured = typeof build[item] === 'string' ? build[item].trim() : '';
-  if (configured !== '') return normalizedCachePath(resolveAgainst(root, configured));
   const fromEnv = typeof env[envKey] === 'string' ? env[envKey].trim() : '';
   if (fromEnv !== '') return normalizedCachePath(resolveAgainst(root, fromEnv));
+  const configured = typeof build[item] === 'string' ? build[item].trim() : '';
+  if (configured !== '') return normalizedCachePath(resolveAgainst(root, configured));
   return '';
 }
 
 function toolchainCacheKey({ root, build, env }) {
   const envToolchain = typeof env[ENV_KEYS.toolchain] === 'string' ? env[ENV_KEYS.toolchain].trim().toLowerCase() : '';
   const cfgToolchain = typeof build.toolchain === 'string' ? build.toolchain.trim().toLowerCase() : '';
-  const envCc = typeof env[ENV_KEYS.cc] === 'string' && env[ENV_KEYS.cc].trim() !== ''
-    ? normalizedCachePath(resolveAgainst(root, env[ENV_KEYS.cc].trim()))
-    : '';
-  const cfgCc = typeof build.cc === 'string' && build.cc.trim() !== ''
-    ? normalizedCachePath(resolveAgainst(root, build.cc.trim()))
-    : '';
+  const normalizeOptional = (val) => (typeof val === 'string' && val.trim() !== ''
+    ? normalizedCachePath(resolveAgainst(root, val.trim()))
+    : '');
 
   const inputs = {
     version: TOOLCHAIN_CACHE_VERSION,
     config: {
       toolchain: cfgToolchain,
-      cc: cfgCc,
-      vcvars: configuredPath(root, build, 'vcvars', env, ENV_KEYS.vcvars),
-      cmake: configuredPath(root, build, 'cmake', env, ENV_KEYS.cmake),
-      ninja: configuredPath(root, build, 'ninja', env, ENV_KEYS.ninja),
+      cc: normalizeOptional(build.cc),
+      vcvars: normalizeOptional(build.vcvars),
+      cmake: normalizeOptional(build.cmake),
+      ninja: normalizeOptional(build.ninja),
     },
     env: {
       LVGLUI_TOOLCHAIN: envToolchain,
-      LVGLUI_CC: envCc,
+      LVGLUI_CC: normalizeOptional(env[ENV_KEYS.cc]),
       LVGLUI_VCVARS: configuredPath(root, build, 'vcvars', env, ENV_KEYS.vcvars),
       LVGLUI_CMAKE: configuredPath(root, build, 'cmake', env, ENV_KEYS.cmake),
       LVGLUI_NINJA: configuredPath(root, build, 'ninja', env, ENV_KEYS.ninja),
@@ -731,10 +731,10 @@ function resolveMode(build, env) {
 }
 
 function resolveExplicitPath(root, build, env, item, envKey) {
-  const cfgVal = typeof build[item] === 'string' ? build[item].trim() : '';
-  if (cfgVal !== '') return { value: resolveAgainst(root, cfgVal), origin: 'config' };
   const envVal = typeof env[envKey] === 'string' ? env[envKey].trim() : '';
   if (envVal !== '') return { value: resolveAgainst(root, envVal), origin: 'env' };
+  const cfgVal = typeof build[item] === 'string' ? build[item].trim() : '';
+  if (cfgVal !== '') return { value: resolveAgainst(root, cfgVal), origin: 'config' };
   return null;
 }
 

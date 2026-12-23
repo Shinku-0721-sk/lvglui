@@ -267,6 +267,33 @@ test('translate re-escapes backslashes before quotes in string values', () => {
   assert.match(strings.text, /^#define LV_MIXED_VALUE "a\\"b\\\\c"$/m);
 });
 
+test('DEFAULT_OVERRIDES force-disables MCU/RTOS/embedded-FS options even if sdkconfig enables them', (t) => {
+  const mcuOptions = [
+    'LV_USE_OS',
+    'LV_USE_PPA',
+    'LV_USE_DRAW_SW_ASM',
+    'LV_USE_FS_FATFS',
+    'LV_USE_FS_LITTLEFS',
+    'LV_USE_FS_ARDUINO_ESP_LITTLEFS',
+    'LV_USE_FS_ARDUINO_SD',
+  ];
+  const template = [
+    '#ifndef LV_CONF_TEMPLATE_H',
+    '#define LV_CONF_TEMPLATE_H',
+    ...mcuOptions.map((name) => `#define ${name} 0`),
+    '#endif',
+  ].join('\n') + '\n';
+  const sdkconfig = mcuOptions.map((name) => `CONFIG_${name}=y`).join('\n') + '\n';
+  const proj = makeProject(t, { sdkconfig, template });
+
+  const r = writeLvConf(proj);
+  for (const name of mcuOptions) {
+    assert.equal(DEFAULT_OVERRIDES[name], '0', `${name} must be forced to 0`);
+    assert.match(r.text, new RegExp(`^#define ${name} 0$`, 'm'), `${name} must override sdkconfig`);
+    assert.equal((r.text.match(new RegExp(`^#define ${name}\\b`, 'gm')) || []).length, 1);
+  }
+});
+
 test('parseSdkconfig + translate keeps Windows paths as valid C strings', (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, 'sdkconfig');

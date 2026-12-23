@@ -17,6 +17,7 @@ import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 
 import { findToolchain } from '../../core/toolchain.mjs';
+import { compactTree } from '../../core/tree.mjs';
 import { ensureFixture, runCli } from './helpers/fixture.mjs';
 
 const fx = ensureFixture('named-gestures');
@@ -228,9 +229,10 @@ test('named gestures: compiles and fails cleanly at runtime when LV_USE_OBJ_NAME
     const ninjaText = fs.readFileSync(path.join(buildDir, 'build.ninja'), 'utf8');
     const linkMatch = ninjaText.match(/build shot\.exe:[\s\S]*?LINK_LIBRARIES = ([^\r\n]+)/);
     const linkLine = linkMatch ? linkMatch[1] : '';
-    const lvglLib = linkLine.match(/"([^"]*(?:lvgl\.lib|liblvgl\.a))"/)?.[1]
-      ?? linkLine.match(/(\S*(?:lvgl\.lib|liblvgl\.a))/)?.[1];
-    assert.ok(lvglLib, `could not locate lvgl static library in build.ninja: ${linkLine}`);
+    const rawLvglLib = linkLine.match(/"([^"]*(?:lvgl\.lib|liblvgl\.a|\.lvgl-prebuilt\.(?:lib|a)))"/)?.[1]
+      ?? linkLine.match(/(\S*(?:lvgl\.lib|liblvgl\.a|\.lvgl-prebuilt\.(?:lib|a)))/)?.[1];
+    assert.ok(rawLvglLib, `could not locate lvgl static library in build.ninja: ${linkLine}`);
+    const lvglLib = path.isAbsolute(rawLvglLib) ? rawLvglLib : path.join(buildDir, rawLvglLib);
     const objFiles = [
       uiEntryObj,
       path.join(buildDir, 'CMakeFiles', 'ui_obj.dir', 'host', 'path_utf8.c.obj'),
@@ -502,8 +504,8 @@ test('MCP render_ui slim mode: includeImage=false, treeMode=interactive|none, st
     assert.equal(compat.result.content.filter((part) => part.type === 'image').length, 1);
     const compatBody = JSON.parse(compat.result.content.find((part) => part.type === 'text').text);
     assert.ok(compatBody.tree.root && Array.isArray(compatBody.tree.root.children));
-    // Record interactive vs compact JSON size savings in test output.
-    const compactBytes = Buffer.byteLength(JSON.stringify(compatBody.tree));
+    // Compare interactive vs compact JSON size on the SAME screen (page 2).
+    const compactBytes = Buffer.byteLength(JSON.stringify(compactTree(diskTree)));
     const interactiveBytes = Buffer.byteLength(JSON.stringify(body.tree));
     assert.ok(interactiveBytes < compactBytes, `expected interactive (${interactiveBytes}) < compact (${compactBytes})`);
   } finally {

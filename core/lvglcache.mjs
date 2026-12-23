@@ -463,13 +463,72 @@ function removeEntrySafe(entryDir) {
 }
 
 function writeManifestAtomic(manifestPath, manifest) {
-  const tmp = `${manifestPath}.tmp.${process.pid}`;
+  const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  const tmp = `${manifestPath}.tmp.${suffix}`;
   try {
     fs.writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     fs.renameSync(tmp, manifestPath);
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     throw e;
+  }
+}
+
+/**
+ * Create a stable project-local reference to a cached LVGL static library
+ * inside `buildDir` (`<buildDir>/.lvgl-prebuilt.<ext>`), so LRU eviction of
+ * the global cache by another project never breaks an active `build.ninja` or
+ * `preview.exe`. Prefers a same-volume hardlink and falls back to copying into
+ * a temp file followed by atomic rename.
+ */
+export function materializeLvglCacheLib(sourceLibPath, buildDir, options = {}) {
+  const src = path.resolve(String(sourceLibPath));
+  const targetDir = path.resolve(String(buildDir));
+  const rawExt = path.extname(src).toLowerCase();
+  const ext = rawExt === '.a' || rawExt === '.lib' ? rawExt : '.lib';
+  const dest = path.join(targetDir, `.lvgl-prebuilt${ext}`);
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  const srcStat = fs.statSync(src);
+
+  try {
+    const dstStat = fs.statSync(dest);
+    if (dstStat.isFile()) {
+      if (srcStat.ino !== 0 && dstStat.dev === srcStat.dev && dstStat.ino === srcStat.ino) {
+        return { ok: true, path: dest, method: 'hardlink-reused' };
+      }
+      const expectedSize = Number.isInteger(options.expectedSize) ? options.expectedSize : srcStat.size;
+      const expectedSha = typeof options.expectedSha256 === 'string' ? options.expectedSha256 : '';
+      if (expectedSha && dstStat.size === expectedSize) {
+        try {
+          if (sha256File(dest).sha256 === expectedSha) {
+            return { ok: true, path: dest, method: 'copy-reused' };
+          }
+        } catch {
+          // Proceed to refresh dest below.
+        }
+      }
+    }
+  } catch {
+    // dest does not exist yet.
+  }
+
+  const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  const tmp = path.join(targetDir, `.lvgl-prebuilt${ext}.tmp.${suffix}`);
+  let method = 'hardlink';
+  try {
+    try {
+      fs.linkSync(src, tmp);
+    } catch {
+      method = 'copy';
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      fs.copyFileSync(src, tmp);
+    }
+    fs.renameSync(tmp, dest);
+    return { ok: true, path: dest, method };
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    return { ok: false, path: null, method, reason: e.message };
   }
 }
 
@@ -529,8 +588,13 @@ export function lookupLvglCache(key, options = {}) {
   const updated = { ...manifest, lastUsedAt: now };
   try {
     writeManifestAtomic(manifestPath, updated);
-  } catch {
-    // Concurrent access on lastUsedAt update must not turn a valid hit into a miss.
+  } catch (e) {
+    // Concurrent access (EBUSY/EPERM/ENOENT/EACCES) on lastUsedAt update must
+    // never turn a valid cache hit into a miss or break a build.
+    const code = e?.code;
+    if (code === 'EBUSY' || code === 'EPERM' || code === 'ENOENT' || code === 'EACCES') {
+      // swallow transient lock race
+    }
   }
 
   return {

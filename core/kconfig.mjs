@@ -40,6 +40,14 @@ export const DEFAULT_OVERRIDES = {
   LV_USE_THEME_DEFAULT: '1',
   LV_USE_FLEX: '1',
   LV_USE_GRID: '1',
+  // Host preview cannot run MCU/RTOS/embedded-FS backends enabled in firmware sdkconfig.
+  LV_USE_OS: '0',
+  LV_USE_PPA: '0',
+  LV_USE_DRAW_SW_ASM: '0',
+  LV_USE_FS_FATFS: '0',
+  LV_USE_FS_LITTLEFS: '0',
+  LV_USE_FS_ARDUINO_ESP_LITTLEFS: '0',
+  LV_USE_FS_ARDUINO_SD: '0',
 };
 
 export function parseSdkconfig(file) {

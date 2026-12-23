@@ -130,6 +130,74 @@ function toolSourcesNewer(exePath, toolDir) {
   return false;
 }
 
+function anyFileNewerThan(dir, exts, stamp) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (anyFileNewerThan(full, exts, stamp)) return true;
+    } else if (entry.isFile()) {
+      if (exts && !exts.has(path.extname(entry.name).toLowerCase())) continue;
+      try {
+        if (fs.statSync(full).mtimeMs > stamp) return true;
+      } catch {
+        // Ignore transient stat failures.
+      }
+    }
+  }
+  return false;
+}
+
+const UI_SOURCE_EXTS = new Set(['.c', '.h']);
+const HEADER_EXTS = new Set(['.h']);
+
+function isUiDllStale(dllPath, ctx) {
+  let stamp;
+  try {
+    stamp = fs.statSync(dllPath).mtimeMs;
+  } catch {
+    return true;
+  }
+  const checkFile = (filePath) => {
+    if (typeof filePath !== 'string' || filePath === '') return false;
+    try {
+      return fs.statSync(filePath).mtimeMs > stamp;
+    } catch {
+      return false;
+    }
+  };
+  if (Array.isArray(ctx.sources)) {
+    for (const src of ctx.sources) {
+      if (checkFile(src)) return true;
+    }
+  }
+  if (typeof ctx.uiDir === 'string' && ctx.uiDir !== '') {
+    if (anyFileNewerThan(ctx.uiDir, UI_SOURCE_EXTS, stamp)) return true;
+  }
+  if (typeof ctx.portInclude === 'string' && ctx.portInclude !== '') {
+    if (anyFileNewerThan(ctx.portInclude, HEADER_EXTS, stamp)) return true;
+  }
+  const buildDir = path.resolve(ctx.buildDir);
+  const root = path.resolve(ctx.root);
+  const lvConfPath = text(ctx.lvConfPath) !== '' ? ctx.lvConfPath : path.join(buildDir, 'lv_conf.h');
+  const configPath = text(ctx.configFile) !== '' ? ctx.configFile : path.join(root, 'lvglui.json');
+  const sdkPath = text(ctx.sdkconfig) !== '' ? ctx.sdkconfig : path.join(root, 'sdkconfig');
+  for (const file of [lvConfPath, path.join(buildDir, 'lvglui.cmake'), configPath, sdkPath]) {
+    if (checkFile(file)) return true;
+  }
+  if (typeof ctx.toolDir === 'string' && ctx.toolDir !== '') {
+    for (const rel of LAUNCHER_SOURCES) {
+      if (checkFile(path.join(ctx.toolDir, rel))) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Build the preview.exe argv array. Pure: no filesystem access, no spawn.
  *
@@ -166,12 +234,22 @@ export function previewArgs(ctx, options = {}) {
     if (typeof entry === 'string' && entry !== '') args.push('--watch', entry);
   }
 
-  // Optional fast-rebuild path: with cmake and vcvars the window captures the
-  // MSVC environment once and then skips vcvars on every later save.
-  // Non-MSVC backends (gcc/clang/zig) have no vcvars and invoke build.cmd directly.
+  // Optional fast-rebuild path:
+  // - MSVC passes cmake and vcvars so preview.exe captures the env once and
+  //   generates build-fast.cmd.
+  // - Non-MSVC backends (gcc/clang/zig) pass build-ui.cmd so preview.exe
+  //   rebuilds only the `ui` target without re-running configure or relinking
+  //   shot.exe/preview.exe.
   const toolchain = validToolchain(opts.toolchain);
   if (toolchain && toolchain.vcvars) {
     args.push('--cmake', toolchain.cmake, '--vcvars', toolchain.vcvars);
+  } else if (toolchain && (toolchain.kind === 'gcc' || toolchain.kind === 'clang' || toolchain.kind === 'zig')) {
+    const fastBuild = text(opts.fastBuild) !== ''
+      ? opts.fastBuild
+      : path.join(buildDir, 'build-ui.cmd');
+    args.push('--fast-build', fastBuild);
+  } else if (text(opts.fastBuild) !== '') {
+    args.push('--fast-build', opts.fastBuild);
   }
 
   // Start on a specific page when the UI exposes the multi-page contract.
@@ -214,27 +292,36 @@ export function previewProject(ctx, options = {}) {
 
   const buildDir = path.resolve(ctx.buildDir);
   const exe = path.join(buildDir, 'preview.exe');
+  const dll = path.join(buildDir, 'ui.dll');
 
-  // Rebuild the launcher when the tool's own host sources changed, otherwise a
-  // project that already has a preview.exe keeps the old window behaviour.
-  // A rebuild can fail for mundane reasons (a window is already running and
-  // holds the exe open); in that case an existing binary is still usable.
+  // Rebuild the launcher when missing or when tool host sources changed; also
+  // rebuild ui.dll when missing or older than UI sources / config (for example
+  // after `render` only built `targets: ['shot']`). When both are already up
+  // to date, spawn directly with no build overhead.
   const hadExe = fs.existsSync(exe);
-  if (!hadExe || toolSourcesNewer(exe, ctx.toolDir)) {
+  const hadDll = fs.existsSync(dll);
+  const needExe = !hadExe || toolSourcesNewer(exe, ctx.toolDir);
+  const needUi = needExe || !hadDll || isUiDllStale(dll, ctx);
+  if (needExe || needUi) {
+    const targets = needExe ? ['ui', 'preview'] : ['ui'];
     if (!toolchain) {
-      if (!hadExe) return failure('toolchain', resolved.message, args);
+      if (!hadExe || !hadDll) return failure('toolchain', resolved.message, args);
     } else {
-      const build = buildHost({ ...ctx, buildDir, toolchain });
+      const build = buildHost({ ...ctx, buildDir, toolchain }, { targets });
       if (!build.ok) {
         const detail = text(build.stderr).trim();
-        const message = `preview.exe build failed (exit ${build.exitCode ?? '?'})`
+        const label = needExe ? 'preview.exe' : 'ui.dll';
+        const message = `${label} build failed (exit ${build.exitCode ?? '?'})`
           + (detail ? `: ${tail(detail)}` : '');
-        if (!hadExe) return failure('build', message, args);
-        console.error(`[lvglui] 启动器重建失败，先用旧的 preview.exe：${message}`);
+        if (!hadExe || !hadDll) return failure('build', message, args);
+        console.error(`[lvglui] ${label} 重建失败，先用旧二进制：${message}`);
       }
     }
     if (!fs.existsSync(exe)) {
       return failure('build', `preview.exe not found after build: ${exe}`, args);
+    }
+    if (!fs.existsSync(dll)) {
+      return failure('build', `ui.dll not found after build: ${dll}`, args);
     }
   }
 
