@@ -4,13 +4,27 @@ All notable changes to lvglui are documented here.
 
 ## Unreleased
 
+## [1.2.0] - 2026-12-23
+
+Performance and AI-MCP interaction release. Delivers end-to-end build/render
+speedups with a cross-project precompiled `lvgl.lib` cache, runtime `@name`
+cross-page headless gestures, and compact MCP `render_ui` responses with
+automatic state diffs and built-in assertions.
+
+### Added
+
+- **编译与渲染链路全套提速**：新增 `core/envcache.mjs`（`vcvars64.bat` 无损 JSON 环境快照 + Node 直调 `cmake`/`ninja`，支持 `LVGLUI_CACHE_DIR` / `LVGLUI_NO_CACHE`）、`.configure-stamp.json` 跳过冗余热 `cmake configure`、`core/buildstamp.mjs` 零改动保守 Fast Skip（保留 CLI `--rebuild` / MCP `rebuild: true` 强制重建）、`findToolchain` 进程内与磁盘缓存，以及 `core/lvglcache.mjs` 跨工程共享预编译 `lvgl.lib` 静态库缓存（基于 LVGL 源码内容 SHA-256 + `lv_conf.h` 哈希 + 编译器/配置强校验键、文件锁、manifest-last 原子发布、SHA-256 命中核验、LRU 淘汰与失败自动回退源码编译）。
+- **按控件名 `@name` 运行时跨页无头手势**：CLI `--gesture` 与 MCP `render_ui.gestures` 支持 `tap:@name[,wait]`、`longpress:@name[,hold][,wait]`、`swipe:@name,<dir>[,dur][,wait]`、`drag:@name,<pct%|dir>[,dur][,wait]`；每步执行前在 C 宿主层实时解析当前活跃屏幕（兜底 `lv_layer_top()`）可见坐标，原生支持单次调用跨页连招，兼容 `LV_USE_OBJ_NAME=0` 条件编译并记录解析坐标到 `meta.json`。
+- **MCP `render_ui` 瘦身、自动状态 Diff 与内置断言**：新增 `includeImage`（默认 `true`，`false` 省略 base64 图块）、`treeMode`（`compact` / `interactive` / `none`，`interactive` 剥离装饰性容器减重 57%–73%）、Step 0 初始基线 + `core/stepdiff.mjs` 自动 `stepDiffs`（含跨页 `screenChanged` 摘要）与 13 条件内置 `expect` 断言。
+
 ### Changed
 
-- 热增量与零改动渲染提速：`CMakeLists.txt` 在 `project()` 之前固定默认 `Release`（避免 CMake 3.24+/4 预置 Debug 的 PDB/增量链接首跑惩罚），`CMAKE_BUILD_TYPE` 写入 `lvglui.cmake` 并纳入 `clearStaleCmakeCache`（旧 Debug 缓存自动清一次）。
-- 新增 `vcvars64.bat` 环境快照缓存（`core/envcache.mjs`）与 Node 直调 `cmake`/`ninja`（跳过 `cmd.exe`/`vcvars`，天然支持 Unicode 路径）；疑似环境过期时自动失效缓存并经 `build.cmd` 回退重试一次。
-- 新增 `.configure-stamp.json`：构建输入（lvglui.cmake 内容、CMakeLists.txt、UI 源文件列表、工具链）未变时跳过冗余 `cmake configure`。
-- 新增保守 Fast Skip 指纹（`.build-stamp.json`）：`render` / MCP `render_ui` 默认在源码与配置零改动时跳过构建（`buildMs=0`），任何缺失/变更/mtime 竞态一律回退构建；CLI 新增 `--rebuild`（`--force-build` 同义），MCP 显式 `rebuild:true` 强制走构建。
-- `findToolchain()` 增加进程内与用户级磁盘缓存，并在设置 `IDF_TOOLS_PATH` 时优先扫描 IDF tools 目录、避免无效的 `where.exe` 子进程；`render` 仅构建 `shot` 目标。
+- `CMakeLists.txt` 将 `CMAKE_BUILD_TYPE=Release` 移至 `project()` 之前并纳入 `CMakeEntries` / `clearStaleCmakeCache`（消除新版 CMake 静默退回 Debug 导致 `shot.exe` 重链首跑 ~0.6–1.0s 惩罚及旧缓存残留）。
+- `render` 构建目标默认精简为 `['shot']`；升级 `skills/lvglui/SKILL.md` 及中英文 README 写入“无图快测 + `@name` 跨页连招 + 自动断言 → 终检看图”极速三步法。
+
+### Verified
+
+- Windows 本地验证：386 个单元测试、28 个真实 MSVC/LVGL 9.6 集成测试与 `npm pack --dry-run`（94 文件）全绿；真实 3 页中文工程实测：跨工程冷编译命中共享缓存 `19.5s → 2.41s`（8.1×），改 1 行热增量 `5.30s → 0.90s`（5.9×），零改动重渲 `3.67s → 0.34s`（10.9×），MCP 常驻连续调用 `3.24s → 0.13s`（25.5×）。
 
 ## [1.1.0] - 2026-12-22
 

@@ -6,15 +6,15 @@
 
 ## 1. 项目概览与当前状态
 
-- **项目名称 / 版本**：`lvglui` v1.1.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
+- **项目名称 / 版本**：`lvglui` v1.2.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
 - **运行平台与前提**：Windows 10/11、Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、Visual Studio 2022（MSVC + CMake + Ninja）
 - **目标对象**：已有的 **ESP-IDF 6.x + LVGL 9.x（16-bit RGB565）** 工程
 - **核心理念**：把被测工程的同一份 UI C 源码与同一份 LVGL 源码在 PC 上编译为原生程序：
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
   - 对外接口：CLI（`cli/lvglui.mjs`）、通用标准 MCP stdio Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）、通用 AI Skill（`skills/lvglui/SKILL.md`）以及可选的 DeepSeek Harness 薄适配层（`dsh/`）。
-- **当前仓库状态**（截至 `release: 1.1.0`）：
-  - 主分支 `main` 处于 `1.1.0` 稳定版，公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
+- **当前仓库状态**（截至 `release: 1.2.0`）：
+  - 主分支 `main` 处于 `1.2.0` 稳定版，公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
   - 本地可能存在历史 `.claude/worktrees/` 及未跟踪的 `.dsh/`，改动前先确认所在 worktree 与 `git status`。
 
 ---
@@ -184,7 +184,7 @@ npm pack --dry-run
 
 ## 6. 后续开发与 2.0 演进参考
 
-根据 `CHANGELOG.md` 与当前 1.1.0 架构，后续迭代可重点关注以下方向：
+根据 `CHANGELOG.md` 与当前 1.2.0 架构，后续迭代可重点关注以下方向：
 
 - **交互能力增强（2.0 方向）**：
   - 实时 `preview.exe` 窗口接入鼠标点击/拖拽/手势输入（目前仅支持滚轮与整窗拖拽，点击与手势仅在无头 `shot.exe` 的 `--tap`/`--gesture` 可用）。
