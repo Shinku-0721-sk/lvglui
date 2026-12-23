@@ -8,7 +8,7 @@
 
 - **项目名称 / 版本**：`lvglui` v1.2.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
 - **运行平台与前提**：Windows 10/11、Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、Visual Studio 2022（MSVC + CMake + Ninja）
-- **目标对象**：已有的 **ESP-IDF 6.x + LVGL 9.x（16-bit RGB565）** 工程
+- **目标对象**：已有的 **ESP-IDF 5.x / 6.x + LVGL 9.x（16-bit RGB565）** 工程
 - **核心理念**：把被测工程的同一份 UI C 源码与同一份 LVGL 源码在 PC 上编译为原生程序：
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
@@ -29,7 +29,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
      ┌──────────────┬──────────────┬──────────────┬──────────────┐
      ▼              ▼              ▼              ▼              ▼
   discover.mjs   config.mjs     idf.mjs       lvgl.mjs      display.mjs / pages.mjs
-  (工程/UI/入口) (lvglui.json) (IDF 6.x)     (LVGL 9.x)    (分辨率/RGB565/多页契约)
+  (工程/UI/入口) (lvglui.json) (IDF 5.x/6.x) (LVGL 9.x)    (分辨率/RGB565/多页契约)
                                 │
                                 ▼
   工具链与构建：toolchain.mjs → kconfig.mjs (sdkconfig→lv_conf.h)
@@ -71,7 +71,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | **上下文与发现** | `context.mjs` | `loadContext()`：只读组合缝，串联工程发现、配置校验、IDF/LVGL/分辨率/多页检测与路径派生。**故意不探测 MSVC 工具链**，保证无 VS 环境也能运行配置/发现类逻辑。 |
 | | `config.mjs` | `lvglui.json`（`schema: 1`）读写与规范化。校验 `display`（16..2048，色深仅 16）、`uiDir`/`build.dir`/`font.file` 不得逃逸工程根。 |
 | | `discover.mjs` | 向上查找工程根（`lvglui.json` 或 `CMakeLists.txt` 含 `project()` + `sdkconfig`/`main/`），**自动跳过 `toolRoot` 及其子目录**。探测 UI 目录与入口函数（配置 → `lv_screen_load(...)` 调用点 → `lv_obj_t *fn(...)` 定义）。 |
-| | `idf.mjs` | ESP-IDF 6.x 发现，顺序：`config.idfPath` → `build/project_description.json` → `.vscode/settings.json`（支持 JSONC 去注释）→ `env.IDF_PATH`。校验 `esp_idf_version.h` 主版本为 6。 |
+| | `idf.mjs` | ESP-IDF 5.x / 6.x 发现，顺序：`config.idfPath` → `build/project_description.json` → `.vscode/settings.json`（支持 JSONC 去注释、`idf.currentSetup` / `idf.espIdfPathWin` / `idf.espIdfPath`）→ `env.IDF_PATH`。支持直接目录与 `<dir>/esp-idf` 布局；按 `esp_idf_version.h` → `tools/cmake/version.cmake` → `version.txt` 解析版本并校验主版本为 5 或 6。 |
 | | `lvgl.mjs` | LVGL 9.x 发现，顺序：`config.lvglDir` → `managed_components/lvgl__lvgl` → `components/lvgl` → 工程根深度 4 遍历。兼容 9.6 根目录弃用 shim 头，跳过无定义的 shim 读取真实版本头。 |
 | | `display.mjs` | 纯函数解析宽高与色深。优先级：`cli > config.display > sdkconfig > sourceText`。**绝不默认 240×320**；色深只接受 16-bit RGB565。 |
 | | `pages.mjs` | 静态正则检测可选多页契约（`ui_page_count` / `ui_page_name` / `ui_page_show`），只实现部分时直接报错；提供安全文件名生成（`pageFileStems`）。 |

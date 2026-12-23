@@ -41,23 +41,128 @@ test('readIdfVersion reads 6.1.0 from a fixture header', () => {
   assert.equal(r.header, headerPath(idf));
 });
 
-test('findIdf rejects a 5.3 IDF from config.idfPath and names 6.x', () => {
+test('findIdf accepts 5.0.0, 5.3.1, 5.5.0, 6.0.0 and 6.1.0 from config.idfPath', (t) => {
   const root = makeProject();
-  const idf = makeIdf(5, 3, 0);
-  const r = findIdf({ root, config: { idfPath: idf }, env: {} });
-  assert.equal(r.ok, false);
-  assert.equal(r.source, 'config');
-  assert.equal(r.path, path.resolve(idf));
-  assert.equal(r.version.major, 5);
-  assert.match(r.problem, /需要 ESP-IDF 6\.x/);
-  assert.match(r.problem, /5\.3\.0/);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [major, minor, patch] of [
+    [5, 0, 0],
+    [5, 3, 1],
+    [5, 5, 0],
+    [6, 0, 0],
+    [6, 1, 0],
+  ]) {
+    const idf = makeIdf(major, minor, patch);
+    t.after(() => fs.rmSync(idf, { recursive: true, force: true }));
+    const r = findIdf({ root, config: { idfPath: idf }, env: {} });
+    assert.equal(r.ok, true, `expected ${major}.${minor}.${patch} to be accepted: ${r.problem}`);
+    assert.equal(r.source, 'config');
+    assert.equal(r.path, path.resolve(idf));
+    assert.deepEqual(r.version, { major, minor, patch });
+    assert.equal(r.problem, null);
+  }
+});
+
+test('findIdf rejects 4.4.7 (< 5.0) and 7.0.0 (> 6.x) with clear messages', (t) => {
+  const root = makeProject();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const oldIdf = makeIdf(4, 4, 7);
+  t.after(() => fs.rmSync(oldIdf, { recursive: true, force: true }));
+  const oldRes = findIdf({ root, config: { idfPath: oldIdf }, env: {} });
+  assert.equal(oldRes.ok, false);
+  assert.equal(oldRes.source, 'config');
+  assert.equal(oldRes.path, path.resolve(oldIdf));
+  assert.deepEqual(oldRes.version, { major: 4, minor: 4, patch: 7 });
+  assert.match(oldRes.problem, /需要 ESP-IDF 5\.x \/ 6\.x/);
+  assert.match(oldRes.problem, /最低 5\.0/);
+  assert.match(oldRes.problem, /4\.4\.7/);
+
+  const futureIdf = makeIdf(7, 0, 0);
+  t.after(() => fs.rmSync(futureIdf, { recursive: true, force: true }));
+  const futureRes = findIdf({ root, config: { idfPath: futureIdf }, env: {} });
+  assert.equal(futureRes.ok, false);
+  assert.equal(futureRes.source, 'config');
+  assert.equal(futureRes.path, path.resolve(futureIdf));
+  assert.deepEqual(futureRes.version, { major: 7, minor: 0, patch: 0 });
+  assert.match(futureRes.problem, /需要 ESP-IDF 5\.x \/ 6\.x/);
+  assert.match(futureRes.problem, /7\.0\.0/);
+});
+
+test('readIdfVersion falls back to tools/cmake/version.cmake and version.txt', (t) => {
+  const cmakeOnly = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-idf-cmake-'));
+  t.after(() => fs.rmSync(cmakeOnly, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(cmakeOnly, 'tools', 'cmake'), { recursive: true });
+  fs.writeFileSync(path.join(cmakeOnly, 'tools', 'idf.py'), '');
+  fs.writeFileSync(
+    path.join(cmakeOnly, 'tools', 'cmake', 'version.cmake'),
+    'set(IDF_VERSION_MAJOR 5)\nset(IDF_VERSION_MINOR 3)\nset(IDF_VERSION_PATCH 1)\n',
+  );
+  const cmakeRes = readIdfVersion(cmakeOnly);
+  assert.equal(cmakeRes.ok, true);
+  assert.deepEqual(cmakeRes.version, { major: 5, minor: 3, patch: 1 });
+  assert.equal(cmakeRes.header, path.join(cmakeOnly, 'tools', 'cmake', 'version.cmake'));
+  assert.equal(cmakeRes.problem, null);
+
+  const txtOnly = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-idf-txt-'));
+  t.after(() => fs.rmSync(txtOnly, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(txtOnly, 'tools'), { recursive: true });
+  fs.writeFileSync(path.join(txtOnly, 'tools', 'idf.py'), '');
+  fs.writeFileSync(path.join(txtOnly, 'version.txt'), 'v5.5.0-dirty\n');
+  const txtRes = readIdfVersion(txtOnly);
+  assert.equal(txtRes.ok, true);
+  assert.deepEqual(txtRes.version, { major: 5, minor: 5, patch: 0 });
+  assert.equal(txtRes.header, path.join(txtOnly, 'version.txt'));
+  assert.equal(txtRes.problem, null);
+
+  const shortTxt = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-idf-short-txt-'));
+  t.after(() => fs.rmSync(shortTxt, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(shortTxt, 'version.txt'), 'v5.3\n');
+  const shortRes = readIdfVersion(shortTxt);
+  assert.equal(shortRes.ok, true);
+  assert.deepEqual(shortRes.version, { major: 5, minor: 3, patch: 0 });
+});
+
+test('findIdf resolves common Espressif/frameworks layouts including nested esp-idf/', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-frameworks-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = makeProject();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // Layout 1: Espressif/frameworks/esp-idf-v5.3.1
+  const named = makeIdfAt(path.join(base, 'Espressif', 'frameworks', 'esp-idf-v5.3.1'), 5, 3, 1);
+  const r1 = findIdf({ root, config: {}, env: { IDF_PATH: named } });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.source, 'env');
+  assert.equal(r1.path, path.resolve(named));
+  assert.deepEqual(r1.version, { major: 5, minor: 3, patch: 1 });
+
+  // Layout 2: Espressif/frameworks/v5.3.1/esp-idf (pointed at parent dir)
+  const parent = path.join(base, 'Espressif', 'frameworks', 'v5.3.1');
+  const nested = makeIdfAt(path.join(parent, 'esp-idf'), 5, 3, 1);
+  const r2 = findIdf({ root, config: { idfPath: parent }, env: {} });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.source, 'config');
+  assert.equal(r2.path, path.resolve(nested));
+  assert.deepEqual(r2.version, { major: 5, minor: 3, patch: 1 });
+
+  // Layout 3: .vscode/settings.json using idf.espIdfPathWin fallback
+  fs.mkdirSync(path.join(root, '.vscode'), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, '.vscode', 'settings.json'),
+    JSON.stringify({ 'idf.espIdfPathWin': nested }),
+  );
+  const r3 = findIdf({ root, config: {}, env: {} });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.source, 'vscode');
+  assert.equal(r3.path, path.resolve(nested));
+  assert.deepEqual(r3.version, { major: 5, minor: 3, patch: 1 });
 });
 
 test('project_description beats a stale env IDF_PATH', () => {
   const root = makeProject();
   fs.mkdirSync(path.join(root, 'build'), { recursive: true });
   const good = makeIdf(6, 1, 0);
-  const stale = makeIdf(5, 3, 0);
+  const stale = makeIdf(4, 4, 7);
   fs.writeFileSync(
     path.join(root, 'build', 'project_description.json'),
     JSON.stringify({ idf_path: good, project_name: 'demo' }),

@@ -113,14 +113,18 @@ function checkProject(ctx) {
 
 function checkIdf(ctx) {
   const idf = ctx?.idf;
+  const major = isPlainObject(idf?.version) ? idf.version.major : null;
   if (isPlainObject(idf) && typeof idf.path === 'string' && idf.path !== ''
-    && isPlainObject(idf.version) && idf.version.major === 6) {
-    return makeCheck('idf', 'ok', `ESP-IDF ${idf.version.major}.${idf.version.minor ?? '?'}：${idf.path}`);
+    && (major === 5 || major === 6)) {
+    return makeCheck('idf', 'ok', `ESP-IDF ${major}.${idf.version.minor ?? '?'}：${idf.path}`);
   }
+  const message = major !== null && major < 5
+    ? `ESP-IDF 版本过低（发现 ${major}.${idf.version.minor ?? '?'}）：需要 ESP-IDF 5.x / 6.x（最低 5.0）`
+    : '未找到 ESP-IDF 5.x / 6.x（支持 IDF 5.x / 6.x）';
   return makeCheck(
     'idf',
     'fail',
-    '未找到 ESP-IDF 6.x（v1 只支持 IDF 6）',
+    message,
     isPlainObject(idf) ? { path: idf.path ?? null, version: idf.version ?? null, problem: idf.problem ?? null } : null,
   );
 }

@@ -257,3 +257,37 @@ test('platformHeaders ignores commented and string-embedded includes', (t) => {
   const r = doctor(ctx(t, source), { toolchain: { ok: true } });
   assert.equal(r.checks.find((c) => c.id === 'platformHeaders').status, 'ok');
 });
+
+test('doctor accepts ESP-IDF 5.0, 5.3 and 5.5 and rejects < 5.0 and 7.x', (t) => {
+  for (const version of [
+    { major: 5, minor: 0 },
+    { major: 5, minor: 3 },
+    { major: 5, minor: 5 },
+    { major: 6, minor: 0 },
+    { major: 6, minor: 1 },
+  ]) {
+    const project = ctx(t, CLEAN_UI);
+    project.idf.version = version;
+    const r = doctor(project, { toolchain: { ok: true } });
+    const check = r.checks.find((c) => c.id === 'idf');
+    assert.equal(check.status, 'ok', `expected IDF ${version.major}.${version.minor} ok`);
+    assert.match(check.message, new RegExp(`ESP-IDF ${version.major}\\.${version.minor}`));
+  }
+
+  const tooOld = ctx(t, CLEAN_UI);
+  tooOld.idf.version = { major: 4, minor: 4 };
+  const oldRes = doctor(tooOld, { toolchain: { ok: true } });
+  assert.equal(oldRes.ok, false);
+  const oldCheck = oldRes.checks.find((c) => c.id === 'idf');
+  assert.equal(oldCheck.status, 'fail');
+  assert.match(oldCheck.message, /版本过低/);
+  assert.match(oldCheck.message, /5\.x \/ 6\.x/);
+
+  const future = ctx(t, CLEAN_UI);
+  future.idf.version = { major: 7, minor: 0 };
+  const futureRes = doctor(future, { toolchain: { ok: true } });
+  assert.equal(futureRes.ok, false);
+  const futureCheck = futureRes.checks.find((c) => c.id === 'idf');
+  assert.equal(futureCheck.status, 'fail');
+  assert.match(futureCheck.message, /5\.x \/ 6\.x/);
+});

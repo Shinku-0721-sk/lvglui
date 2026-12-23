@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { findProjectRoot, discoverProject, walkSources } from '../../core/discover.mjs';
+import { loadContext } from '../../core/context.mjs';
+import { initProject } from '../../core/init.mjs';
+import { doctor } from '../../core/doctor.mjs';
 import { readText, decodeBuffer, writeIfChanged, sha256File } from '../../core/fsutil.mjs';
 
 function tempDir(t, prefix = 'lvglui-detect-') {
@@ -245,4 +248,70 @@ test('discoverProject ignores commented-out call sites and definitions', (t) => 
   assert.equal(p.ok, true);
   assert.equal(p.entry, 'real_entry_create');
   assert.equal(p.entryHow, 'call-site');
+});
+
+test('ESP-IDF 5.3.1 project supports init -> discover -> loadContext -> doctor chain', (t) => {
+  const root = tempDir(t, 'lvglui-idf5-chain-');
+  const idf = path.join(root, 'esp-idf-v5.3.1');
+  const lvgl = path.join(root, 'managed_components', 'lvgl__lvgl');
+
+  write(path.join(root, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.16)\nproject(demo)\n');
+  write(path.join(root, 'main', 'app_main.c'), 'void app_main(void) {}\n');
+  write(path.join(root, 'sdkconfig'), [
+    '#',
+    '# Automatically generated file. DO NOT EDIT.',
+    '# Espressif IoT Development Framework (ESP-IDF) 5.3.1 Project Configuration',
+    '#',
+    'CONFIG_IDF_TARGET="esp32s3"',
+    'CONFIG_LV_COLOR_DEPTH=16',
+    'CONFIG_LV_USE_OBJ_NAME=y',
+    '',
+  ].join('\n'));
+
+  write(path.join(idf, 'tools', 'idf.py'), '');
+  write(
+    path.join(idf, 'tools', 'cmake', 'version.cmake'),
+    'set(IDF_VERSION_MAJOR 5)\nset(IDF_VERSION_MINOR 3)\nset(IDF_VERSION_PATCH 1)\n',
+  );
+
+  fs.mkdirSync(path.join(lvgl, 'src'), { recursive: true });
+  write(path.join(lvgl, 'lvgl.h'), '#pragma once\n');
+  write(
+    path.join(lvgl, 'lv_version.h'),
+    '#define LVGL_VERSION_MAJOR 9\n#define LVGL_VERSION_MINOR 6\n#define LVGL_VERSION_PATCH 0\n',
+  );
+
+  write(path.join(root, '.vscode', 'settings.json'), JSON.stringify({ 'idf.espIdfPathWin': idf }));
+
+  const preCtx = loadContext({ projectDir: root, cliWidth: 240, cliHeight: 320, requireUi: false });
+  assert.equal(preCtx.ok, true, preCtx.problems.join('; '));
+  assert.deepEqual(preCtx.idf.version, { major: 5, minor: 3, patch: 1 });
+  assert.equal(preCtx.idf.source, 'vscode');
+
+  const initRes = initProject(preCtx, { width: 240, height: 320 });
+  assert.equal(initRes.ok, true, initRes.problems.join('; '));
+
+  const discovered = discoverProject(root);
+  assert.equal(discovered.ok, true, discovered.problems.join('; '));
+  assert.equal(discovered.uiDir, path.resolve(root, 'components', 'app_ui'));
+  assert.equal(discovered.entry, 'ui_start');
+
+  const ctx = loadContext({ projectDir: root });
+  assert.equal(ctx.ok, true, ctx.problems.join('; '));
+  assert.deepEqual(ctx.idf.version, { major: 5, minor: 3, patch: 1 });
+
+  const toolDir = path.resolve(import.meta.dirname, '..', '..');
+  const docRes = doctor(ctx, {
+    toolchain: {
+      ok: true,
+      vcvars: path.join(toolDir, 'package.json'),
+      cmake: path.join(toolDir, 'package.json'),
+      ninja: path.join(toolDir, 'package.json'),
+    },
+  });
+  assert.equal(docRes.ok, true, JSON.stringify(docRes.problems));
+  assert.deepEqual(docRes.problems, []);
+  const idfCheck = docRes.checks.find((c) => c.id === 'idf');
+  assert.equal(idfCheck.status, 'ok');
+  assert.match(idfCheck.message, /ESP-IDF 5\.3/);
 });
