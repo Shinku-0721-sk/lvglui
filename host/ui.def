@@ -15,3 +15,5 @@ EXPORTS
     ui_key_event
     ui_encoder_event
     ui_mem_info
+    ui_mock_load_file
+    ui_mock_clear

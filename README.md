@@ -165,6 +165,7 @@ node cli/lvglui.mjs preview --project D:/my_project
 - `--scroll <spec>`：`120`、`name=120`、`name=top` / `name=bottom`（滚动后截图，不能与 `--all-pages` 同用）
 - `--tap <x,y[,Nf|Nms]>` / `--gesture <spec>`：无头点击或高层手势序列，支持绝对像素与 `@name` 跨页定位（不能与 `--all-pages` 同用）
 - `--max-heap-pct <1-100>`：LVGL 堆使用率预算检查（超限将 `meta.budget.exceeded` 置为 `true`，退出码仍为 `0`）
+- `--mock <k=v>` / `--mock-file <path>`：运行时注入 `ui_port` 桩假数据（仅用于 `render`/`preview`，支持重复 `--mock`，`--mock` 覆盖 `--mock-file` 同名键）；仅改数据时零重编 Fast Skip 命中（`buildMs === 0`），`preview` 监听 `--mock-file` 保存即实时热切换数据
 - `--topmost` / `--stop`：`preview` 窗口置顶（也可用 `Ctrl+Alt+T` 切换）或关闭已启动窗口
 - `--json`：结构化 JSON 输出到 stdout（日志走 stderr）
 

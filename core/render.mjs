@@ -7,6 +7,7 @@
 // `meta.json` carries a timestamp.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -25,6 +26,7 @@ import { detectPages, pageFileStems } from './pages.mjs';
 import { composeSheet } from './sheet.mjs';
 import { FRAME_MS, normalizeTaps } from './taps.mjs';
 import { DRAG_SETTLE_MS, ENC_TURN_TICK_MS, KEY_HOLD_MS, normalizeGestures, shotGestureArg } from './gestures.mjs';
+import { resolveMockData } from './mock.mjs';
 import { checkManagedDirs, publishBundle } from './publish.mjs';
 
 const DEFAULT_FRAMES = 12;
@@ -548,6 +550,7 @@ export function renderProject(ctx, options = {}) {
     scroll: null,
     memory: null,
     budget: null,
+    mock: null,
     buildMs: 0,
     shotMs: 0,
     encodeMs: 0,
@@ -557,14 +560,29 @@ export function renderProject(ctx, options = {}) {
   // Set while a taps render holds a private stage directory; every early return
   // goes through fail(), so cleanup cannot be forgotten on a failure path.
   let stageCleanup = null;
-  const fail = (stage, message, diagnostics = result.diagnostics, extra = null) => {
+  // Set while a mock render holds a private temp JSON file outside buildDir so
+  // mock data changes never invalidate Fast Skip or dirty the project tree.
+  let mockCleanup = null;
+  const cleanupTemp = () => {
     if (stageCleanup) {
       try {
         stageCleanup();
       } catch {
         // Best effort: a leftover private stage directory is not a bundle file.
       }
+      stageCleanup = null;
     }
+    if (mockCleanup) {
+      try {
+        mockCleanup();
+      } catch {
+        // Best effort: OS temp cleanup removes any leftover mock file.
+      }
+      mockCleanup = null;
+    }
+  };
+  const fail = (stage, message, diagnostics = result.diagnostics, extra = null) => {
+    cleanupTemp();
     result.ok = false;
     result.diagnostics = diagnostics;
     result.error = { stage, message, ...(extra ?? {}) };
@@ -638,6 +656,18 @@ export function renderProject(ctx, options = {}) {
         + 'own process; render pages one at a time.',
     );
   }
+
+  let mockData = null;
+  try {
+    mockData = resolveMockData({
+      mock: opts.mock,
+      mockFile: opts.mockFile,
+      baseDir: opts.mockBaseDir ?? ctx.root,
+    });
+  } catch (e) {
+    return fail('mock', e.message);
+  }
+  result.mock = mockData;
 
   // Font coverage belongs in the render result: a stale subset shows up as
   // boxes in the PNG with no other clue. Only the generated project font has a
@@ -781,6 +811,20 @@ export function renderProject(ctx, options = {}) {
     return fail('build', `shot.exe not found after build: ${shotPath}`);
   }
 
+  // Write resolved mock data into a private OS temp dir so it never enters
+  // buildDir or invalidates the Fast Skip build stamp.
+  let mockFilePath = null;
+  if (mockData !== null) {
+    try {
+      const mockScratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-mock-'));
+      mockCleanup = () => fs.rmSync(mockScratch, { recursive: true, force: true });
+      mockFilePath = path.join(mockScratch, 'mock.json');
+      fs.writeFileSync(mockFilePath, `${JSON.stringify(mockData)}\n`, 'utf8');
+    } catch (e) {
+      return fail('mock', `cannot prepare temporary mock file: ${e.message}`);
+    }
+  }
+
   // A stale tree would let `--tree` silently failing pass on old state, so the
   // tree (and the raw framebuffer) must be produced fresh by this run. A
   // interaction render is excluded: its artifacts are staged privately and published
@@ -871,6 +915,7 @@ export function renderProject(ctx, options = {}) {
         '--page', String(i),
       ];
       if (displayShape === 'round') pageArgs.push('--round');
+      if (mockFilePath !== null) pageArgs.push('--mock-file', mockFilePath);
       const run = shotRun(shotPath, pageArgs);
       result.shotMs += run.elapsed;
       if (run.error || run.status !== 0) {
@@ -1024,6 +1069,7 @@ export function renderProject(ctx, options = {}) {
       allPages: true,
       ...(fontReport ? { font: fontReport } : {}),
       ...(allPagesMemory ? { memory: allPagesMemory } : {}),
+      ...(mockData ? { mock: mockData } : {}),
       artifact: { png: sheetFile, bytes: sheetPng.length, sha256: sheetSha256 },
       buildMs: result.buildMs,
       shotMs: result.shotMs,
@@ -1059,6 +1105,7 @@ export function renderProject(ctx, options = {}) {
       return fail('meta', `cannot write meta ${metaPath}: ${e.message}`, diagnostics);
     }
     result.meta = meta;
+    cleanupTemp();
     return result;
   }
 
@@ -1089,6 +1136,7 @@ export function renderProject(ctx, options = {}) {
 
   const shotArgs = ['--raw', workRawPath, '--frames', String(frameCount), '--tree', workTreePath];
   if (displayShape === 'round') shotArgs.push('--round');
+  if (mockFilePath !== null) shotArgs.push('--mock-file', mockFilePath);
   if (pageIndex !== null) shotArgs.push('--page', String(pageIndex));
   if (scrollSpec !== null) shotArgs.push('--scroll', scrollSpec);
   let scratch = null;
@@ -1249,6 +1297,7 @@ export function renderProject(ctx, options = {}) {
     ...(memory ? { memory: { lvgl: memory } } : {}),
     ...(budget ? { budget } : {}),
     ...(fontReport ? { font: fontReport } : {}),
+    ...(mockData ? { mock: mockData } : {}),
     ...(artifact ? { artifact } : {}),
     repaints,
     buildMs: result.buildMs,
@@ -1355,14 +1404,7 @@ export function renderProject(ctx, options = {}) {
     }
   }
 
-  if (stageCleanup) {
-    try {
-      stageCleanup();
-    } catch {
-      // The private stage is disposable; a leftover copy is not a bundle file.
-    }
-    stageCleanup = null;
-  }
+  cleanupTemp();
   if (steps.length === 0) {
     try {
       fs.rmSync(rawPath, { force: true });
@@ -1386,5 +1428,6 @@ export function renderProject(ctx, options = {}) {
     memory: memory ? { lvgl: memory } : null,
     budget,
     font: fontReport,
+    mock: mockData,
   };
 }

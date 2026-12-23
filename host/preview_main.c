@@ -58,6 +58,8 @@ static int                    (*p_pointer)(int, int, int);
 static int                    (*p_key)(uint32_t, int);
 static int                    (*p_encoder)(int, int);
 static int                    (*p_mem)(char *, int);
+static int                    (*p_mock_load)(const char *);
+static void                   (*p_mock_clear)(void);
 
 static int      g_ptr_down;
 static int      g_ptr_dirty;
@@ -87,6 +89,10 @@ static wchar_t g_log_path[PATH_CAP];   /* <build-dir>\build.log            */
 static wchar_t g_live_path[PATH_CAP];  /* currently loaded ui_live_N.dll   */
 static wchar_t g_watch[MAX_WATCH][PATH_CAP];
 static int     g_watch_count;
+static wchar_t g_mock_file[PATH_CAP];  /* --mock-file: JSON KV overrides   */
+static char    g_mock_file_utf8[PATH_CAP];
+static unsigned long long g_mock_stamp;
+static int     g_mock_stamp_valid;
 static unsigned g_live_seq;
 
 /* rebuild acceleration: one captured VS environment, then plain cmake */
@@ -562,7 +568,7 @@ static void usage(void)
             "                   [--project <root>] [--ui-dir <dir>] [--build-dir <dir>]\n"
             "                   [--fast-build <build-ui.cmd>] [--cmake <exe>] [--vcvars <bat>]\n"
             "                   [--width <n>] [--height <n>] [--topmost] [--round] [--page <name>]\n"
-            "                   [--watch <path>]...\n");
+            "                   [--mock-file <json>] [--watch <path>]...\n");
 }
 
 /* ---- fingerprint ----------------------------------------------------- */
@@ -663,6 +669,14 @@ static unsigned long long dll_stamp(void)
     if(!GetFileAttributesExW(g_dll_src, GetFileExInfoStandard, &fa)) return 0;
     return ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32)
            | fa.ftLastWriteTime.dwLowDateTime;
+}
+
+static unsigned long long mock_stamp(void)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    if(!g_mock_file[0]) return 0;
+    fp_add_stat(&h, g_mock_file);
+    return h;
 }
 
 /* ---- title ----------------------------------------------------------- */
@@ -860,6 +874,7 @@ static void unload_ui(void)
     release_inputs();
     if(g_dll) {
         if(p_detach) p_detach();
+        if(p_mock_clear) p_mock_clear();
         FreeLibrary(g_dll);
         g_dll = NULL;
         p_attach = NULL; p_tick = NULL; p_pixels = NULL; p_detach = NULL;
@@ -867,6 +882,7 @@ static void unload_ui(void)
         p_set_page = NULL; p_goto_page = NULL; p_scroll = NULL; p_pointer = NULL;
         p_key = NULL; p_encoder = NULL;
         p_mem = NULL;
+        p_mock_load = NULL; p_mock_clear = NULL;
         g_page_total = 0;
     }
     if(g_live_path[0]) {
@@ -932,6 +948,8 @@ static int load_ui(void)
     int (*key_fn)(uint32_t, int);
     int (*encoder_fn)(int, int);
     int (*mem)(char *, int);
+    int (*mock_load)(const char *);
+    void (*mock_clear)(void);
     /* The page and input exports are optional: an older ui.dll built without
        them simply omits those features and keeps working without crashing. */
     page_total    = (int (*)(void))               GetProcAddress(lib, "ui_page_total");
@@ -944,6 +962,8 @@ static int load_ui(void)
     key_fn        = (int (*)(uint32_t, int))      GetProcAddress(lib, "ui_key_event");
     encoder_fn    = (int (*)(int, int))           GetProcAddress(lib, "ui_encoder_event");
     mem           = (int (*)(char *, int))        GetProcAddress(lib, "ui_mem_info");
+    mock_load     = (int (*)(const char *))       GetProcAddress(lib, "ui_mock_load_file");
+    mock_clear    = (void (*)(void))              GetProcAddress(lib, "ui_mock_clear");
 
     /* Resolve the page before attach so the very first screen is the one the
        user asked for; on hot reload the page they are looking at wins. */
@@ -1004,6 +1024,12 @@ static int load_ui(void)
     }
     if(requested >= 0 && set_page) set_page(requested);
 
+    if(g_mock_file_utf8[0] && mock_load) {
+        if(mock_load(g_mock_file_utf8) != 0) {
+            printf("[host] failed to load mock file %ls\n", g_mock_file);
+        }
+    }
+
     if(attach(g_w, g_h) != 0) {
         printf("[host] ui_attach failed; keeping the previous UI\n");
         FreeLibrary(lib);
@@ -1057,8 +1083,14 @@ static int load_ui(void)
     p_key = key_fn;
     p_encoder = encoder_fn;
     p_mem = mem;
+    p_mock_load = mock_load;
+    p_mock_clear = mock_clear;
     log_memory();
     g_loaded_stamp = dll_stamp();
+    if(g_mock_file[0]) {
+        g_mock_stamp = mock_stamp();
+        g_mock_stamp_valid = 1;
+    }
     InvalidateRect(g_hwnd, NULL, FALSE);
     return 0;
 }
@@ -1320,6 +1352,27 @@ static void finish_build(void)
     }
 }
 
+static void reload_mock(void)
+{
+    if(!g_mock_file_utf8[0] || !g_dll || !p_mock_load || !p_attach || !p_detach) return;
+    printf("[host] mock file changed, reloading data (no rebuild)\n");
+    release_pointer();
+    release_inputs();
+    p_detach();
+    if(p_mock_load(g_mock_file_utf8) != 0) {
+        printf("[host] mock reload failed; keeping defaults\n");
+    }
+    if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
+    if(p_attach(g_w, g_h) != 0) {
+        printf("[host] ui_attach failed after mock reload\n");
+        set_title(L"mock reload failed");
+        return;
+    }
+    log_memory();
+    refresh_now(g_hwnd);
+    set_title(L"ready");
+}
+
 static void poll_files(void)
 {
     char now[32];
@@ -1367,6 +1420,18 @@ static void poll_files(void)
                 g_loaded_stamp = stamp;
                 set_title(L"reload failed (see build.log)");
             }
+        }
+    }
+
+    if(g_mock_file[0] && g_dll && p_mock_load) {
+        unsigned long long mstamp = mock_stamp();
+        if(!g_mock_stamp_valid) {
+            g_mock_stamp = mstamp;
+            g_mock_stamp_valid = 1;
+        }
+        else if(mstamp != g_mock_stamp) {
+            g_mock_stamp = mstamp;
+            reload_mock();
         }
     }
 }
@@ -1782,6 +1847,10 @@ static int parse_args(int argc, wchar_t **argv)
             if(++i >= argc || g_watch_count >= MAX_WATCH) return 2;
             if(set_wstr(g_watch[g_watch_count], PATH_CAP, argv[i]) != 0) return 2;
             g_watch_count++;
+        }
+        else if(!wcscmp(a, L"--mock-file")) {
+            if(++i >= argc || !argv[i][0] || set_wstr(g_mock_file, PATH_CAP, argv[i]) != 0) return 2;
+            if(wide_to_utf8(g_mock_file, g_mock_file_utf8, (int)sizeof(g_mock_file_utf8)) <= 0) return 2;
         }
         else {
             return 2;

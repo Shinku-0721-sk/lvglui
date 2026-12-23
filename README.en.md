@@ -165,6 +165,7 @@ Once every assertion passes, call `render_ui({ allPages: true })` once to inspec
 - `--scroll <spec>`: `120`, `name=120`, `name=top` / `name=bottom` (cannot combine with `--all-pages`)
 - `--tap <x,y[,Nf|Nms]>` / `--gesture <spec>`: headless tap/gesture sequences using pixels or `@name` cross-page targets (cannot combine with `--all-pages`)
 - `--max-heap-pct <1-100>`: LVGL heap budget check (sets `meta.budget.exceeded: true` if exceeded; exit code stays `0`)
+- `--mock <k=v>` / `--mock-file <path>`: inject runtime mock key-value data for `ui_port` stubs (`render`/`preview` only; repeatable `--mock` overrides matching keys from `--mock-file`); changing mock data hits Fast Skip with zero rebuild (`buildMs === 0`), and `preview` watches `--mock-file` to hot-reload data without compiling
 - `--topmost` / `--stop`: keep `preview` on top (toggle anytime with `Ctrl+Alt+T`) or close the running window
 - `--json`: emit structured JSON on stdout (logs go to stderr)
 

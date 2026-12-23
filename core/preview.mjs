@@ -11,6 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 
 import { buildHost } from './build.mjs';
 import { findToolchain } from './toolchain.mjs';
+import { resolveMockData } from './mock.mjs';
 import { LAUNCHER_SOURCES } from './hostsources.mjs';
 
 export { LAUNCHER_SOURCES };
@@ -268,6 +269,12 @@ export function previewArgs(ctx, options = {}) {
   }
   const shape = opts.shape ?? ctx.display?.shape ?? 'rect';
   if (shape === 'round') args.push('--round');
+
+  // Optional runtime mock JSON file (preview.exe watches its mtime and reloads
+  // data in-place without triggering a rebuild).
+  if (typeof opts.mockFile === 'string' && opts.mockFile !== '') {
+    args.push('--mock-file', opts.mockFile);
+  }
   return args;
 }
 
@@ -290,16 +297,47 @@ export function previewProject(ctx, options = {}) {
   const resolved = resolveToolchain(ctx);
   const toolchain = resolved.ok ? resolved.toolchain : null;
 
-  let args;
-  try {
-    args = previewArgs(ctx, { ...opts, toolchain });
-  } catch (e) {
-    return failure('ctx', e.message);
-  }
-
   const buildDir = path.resolve(ctx.buildDir);
   const exe = path.join(buildDir, 'preview.exe');
   const dll = path.join(buildDir, 'ui.dll');
+
+  // Resolve optional mock data: a lone mockFile is passed straight through so
+  // editing the JSON file live-reloads data without rebuilding; inline mock
+  // (alone or merged over mockFile) is materialized to preview-mock.json.
+  const hasInlineMock = opts.mock !== undefined && opts.mock !== null;
+  const hasMockFile = opts.mockFile !== undefined && opts.mockFile !== null;
+  const mockBaseDir = text(opts.mockBaseDir) !== '' ? opts.mockBaseDir : ctx.root;
+  let effectiveMockFile;
+  if (hasMockFile || hasInlineMock) {
+    let resolvedMock;
+    try {
+      resolvedMock = resolveMockData({
+        mock: hasInlineMock ? opts.mock : undefined,
+        mockFile: hasMockFile ? opts.mockFile : undefined,
+        baseDir: mockBaseDir,
+      });
+    } catch (e) {
+      return failure('mock', e.message);
+    }
+    if (hasMockFile && !hasInlineMock) {
+      effectiveMockFile = path.resolve(mockBaseDir, opts.mockFile);
+    } else if (resolvedMock !== null) {
+      try {
+        fs.mkdirSync(buildDir, { recursive: true });
+        effectiveMockFile = path.join(buildDir, 'preview-mock.json');
+        fs.writeFileSync(effectiveMockFile, `${JSON.stringify(resolvedMock, null, 2)}\n`, 'utf8');
+      } catch (e) {
+        return failure('mock', `cannot write ${path.join(buildDir, 'preview-mock.json')}: ${e.message}`);
+      }
+    }
+  }
+
+  let args;
+  try {
+    args = previewArgs(ctx, { ...opts, toolchain, mockFile: effectiveMockFile });
+  } catch (e) {
+    return failure('ctx', e.message);
+  }
 
   // Rebuild the launcher when missing or when tool host sources changed; also
   // rebuild ui.dll when missing or older than UI sources / config (for example

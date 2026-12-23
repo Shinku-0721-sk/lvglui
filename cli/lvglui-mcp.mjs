@@ -23,6 +23,7 @@ import { MAX_EXPECTATIONS, evaluateExpectations, validateExpectations } from '..
 import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
+import { validateMockObject } from '../core/mock.mjs';
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const FALLBACK_PROTOCOL = PROTOCOL_VERSIONS[0];
@@ -139,6 +140,15 @@ const SHAPE_ARG = {
   type: 'string',
   enum: DISPLAY_SHAPES,
   description: '屏幕形状：rect（矩形，默认）或 round（圆屏遮罩与内切圆越界诊断）',
+};
+const MOCK_ARG = {
+  type: 'object',
+  description: '运行时注入 ui_port 桩的平面假数据键值（最多 128 项，键名匹配 [A-Za-z0-9_.-]{1,64}，值仅允许 string/number/boolean，字符串 <= 255 UTF-8 字节）；仅改 mock 时零重编 Fast Skip 命中（buildMs === 0）',
+  additionalProperties: { type: ['string', 'number', 'boolean'] },
+};
+const MOCK_FILE_ARG = {
+  type: 'string',
+  description: '运行时假数据 JSON 文件路径（平面对象，相对路径基于工程根目录）；与 mock 同时传入时内联 mock 覆盖同名键',
 };
 
 const GESTURE_DURATION_MAX_FRAMES = MAX_TOTAL_MS / FRAME_MS;
@@ -347,6 +357,8 @@ const TOOLS = [
           description: '控件树返回模式（默认 "compact"）："compact" 返回标准紧凑树；"interactive" 仅保留语义/交互/状态/告警节点；"none" 省略 tree 字段仅保留 treePath',
         },
         expect: EXPECT_ARG,
+        mock: MOCK_ARG,
+        mockFile: MOCK_FILE_ARG,
         maxHeapPct: {
           type: 'number',
           description: 'LVGL 堆使用率上限（1-100）；超过时返回 budget.exceeded=true，应先优化界面',
@@ -412,6 +424,8 @@ const TOOLS = [
         width: WIDTH_ARG,
         height: HEIGHT_ARG,
         shape: SHAPE_ARG,
+        mock: MOCK_ARG,
+        mockFile: MOCK_FILE_ARG,
         topmost: { type: 'boolean', description: '让窗口保持在其它窗口之上（Ctrl+Alt+T 也可以随时切换）' },
         page: { type: 'string', description: '启动页：页名或从 1 开始的页号（需要 ui_page_* 契约）' },
         stop: { type: 'boolean', description: '关闭本工具启动的预览窗口，不再打开新窗口' },
@@ -506,6 +520,8 @@ export function renderToolOptions(args = {}) {
     gestures: args.gestures,
     maxHeapPct: args.maxHeapPct,
     shape: args.shape,
+    mock: args.mock,
+    mockFile: args.mockFile,
   };
 }
 
@@ -532,6 +548,18 @@ export async function callTool(name, args = {}, serverOptions = {}) {
   if (Object.prototype.hasOwnProperty.call(props, 'shape') && args.shape !== undefined) {
     if (!DISPLAY_SHAPES.includes(args.shape)) {
       return errorResult(`shape 必须是 rect 或 round，收到 ${JSON.stringify(args.shape)}`);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(props, 'mock') && args.mock !== undefined) {
+    try {
+      validateMockObject(args.mock, 'mock');
+    } catch (e) {
+      return errorResult(e.message);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(props, 'mockFile') && args.mockFile !== undefined) {
+    if (typeof args.mockFile !== 'string' || args.mockFile.trim() === '') {
+      return errorResult('mockFile 必须是非空文件路径字符串');
     }
   }
 
@@ -773,7 +801,15 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     }
     // ui_port.h lives outside uiDir; the preview window must watch it too.
     const extraWatch = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? [ctx.portInclude] : [];
-    const p = previewProject(ctx, { topmost: args.topmost === true, page: args.page, extraWatch, shape: args.shape });
+    const p = previewProject(ctx, {
+      topmost: args.topmost === true,
+      page: args.page,
+      extraWatch,
+      shape: args.shape,
+      mock: args.mock,
+      mockFile: args.mockFile,
+      mockBaseDir: ctx.root,
+    });
     return toolResult(p, !p.ok);
   }
 

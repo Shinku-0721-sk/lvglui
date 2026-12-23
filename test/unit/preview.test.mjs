@@ -32,7 +32,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
 
   // Regenerating preview.exe must notice a changed header or module-definition
   // file too, otherwise a fix there keeps the stale window behaviour.
-  for (const rel of ['host/ui.def', 'host/png_write.h', 'host/path_utf8.c', 'host/path_utf8.h']) {
+  for (const rel of ['host/ui.def', 'host/png_write.h', 'host/path_utf8.c', 'host/path_utf8.h', 'host/ui_mock.c', 'host/ui_mock.h']) {
     assert.ok(LAUNCHER_SOURCES.includes(rel), `${rel} must trigger a launcher rebuild`);
   }
   for (const rel of LAUNCHER_SOURCES) {
@@ -40,7 +40,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
   }
 });
 
-test('host ABI declares and exports 15 symbols including pointer, keypad and encoder', () => {
+test('host ABI declares and exports 17 symbols including pointer, keypad, encoder and mock', () => {
   const toolDir = path.resolve(import.meta.dirname, '../..');
   const def = fs.readFileSync(path.join(toolDir, 'host/ui.def'), 'utf8');
   const exports = def
@@ -48,7 +48,7 @@ test('host ABI declares and exports 15 symbols including pointer, keypad and enc
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('LIBRARY') && !line.startsWith('EXPORTS') && !line.startsWith(';'));
 
-  assert.equal(exports.length, 15);
+  assert.equal(exports.length, 17);
   assert.deepEqual(exports, [
     'ui_attach',
     'ui_tick',
@@ -65,17 +65,23 @@ test('host ABI declares and exports 15 symbols including pointer, keypad and enc
     'ui_key_event',
     'ui_encoder_event',
     'ui_mem_info',
+    'ui_mock_load_file',
+    'ui_mock_clear',
   ]);
 
   const header = fs.readFileSync(path.join(toolDir, 'host/ui_host.h'), 'utf8');
   assert.match(header, /UI_EXPORT\s+int\s+ui_pointer_event\s*\(\s*int\s+x\s*,\s*int\s+y\s*,\s*int\s+pressed\s*\)\s*;/);
   assert.match(header, /UI_EXPORT\s+int\s+ui_key_event\s*\(\s*uint32_t\s+key\s*,\s*int\s+pressed\s*\)\s*;/);
   assert.match(header, /UI_EXPORT\s+int\s+ui_encoder_event\s*\(\s*int\s+diff\s*,\s*int\s+pressed\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+int\s+ui_mock_load_file\s*\(\s*const\s+char\s*\*\s*utf8_path\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+void\s+ui_mock_clear\s*\(\s*void\s*\)\s*;/);
 
   const preview = fs.readFileSync(path.join(toolDir, 'host/preview_main.c'), 'utf8');
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_pointer_event"\s*\)/);
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_key_event"\s*\)/);
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_encoder_event"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_mock_load_file"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_mock_clear"\s*\)/);
   assert.doesNotMatch(preview, /if\s*\(\s*hit\s*==\s*HTCLIENT\s*\)\s*hit\s*=\s*HTCAPTION/);
 });
 

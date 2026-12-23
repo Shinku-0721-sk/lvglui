@@ -151,6 +151,13 @@ int ui_resolve_target(const char * name, int dir, int percent, int is_drag_pct,
  */
 UI_EXPORT int         ui_mem_info(char *buf, int cap);
 
+/* ---- runtime mock data (optional) --------------------------------------
+ * Load a flat JSON object {"key": number | boolean | string} into the host
+ * KV store before calling ui_attach(). Clears prior entries; returns 0 on
+ * success or -1 on error (leaving the store empty). */
+UI_EXPORT int         ui_mock_load_file(const char *utf8_path);
+UI_EXPORT void        ui_mock_clear(void);
+
 #ifdef __cplusplus
 }
 #endif

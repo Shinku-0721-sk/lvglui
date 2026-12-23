@@ -40,6 +40,7 @@
 #include <math.h>
 #include <wchar.h>
 #include "ui_host.h"
+#include "ui_mock.h"
 #include "png_write.h"
 #include "path_utf8.h"
 
@@ -525,6 +526,7 @@ int main(int argc, char ** argv)
     const char *scroll_spec = NULL;
     const char *tap_out = NULL;
     const char *gesture_out = NULL;
+    const char *mock_path = NULL;
     step_t steps[MAX_STEPS];
     int step_count = 0, total_wait = 0;
     int frames = 12;
@@ -585,6 +587,13 @@ int main(int argc, char ** argv)
             if(i + 1 >= argc || argv[i + 1][0] == '\0') return 2;
             gesture_out = argv[++i];
         }
+        else if(strcmp(argv[i], "--mock-file") == 0) {
+            if(i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "invalid --mock-file: expected non-empty path\n");
+                return 2;
+            }
+            mock_path = argv[++i];
+        }
     }
 
     if(tap_out && gesture_out) {
@@ -604,13 +613,20 @@ int main(int argc, char ** argv)
         return 3;
     }
 
+    if(mock_path && ui_mock_load_file(mock_path) != 0) {
+        fprintf(stderr, "cannot load mock file: %s\n", mock_path);
+        return 2;
+    }
+
     if(ui_attach(LVGLUI_WIDTH, LVGLUI_HEIGHT) != 0) {
         fprintf(stderr, "ui_attach failed\n");
+        ui_mock_clear();
         return 1;
     }
     if(scroll_spec && ui_scroll(scroll_spec) != 0) {
         fprintf(stderr, "scroll failed: %s\n", scroll_spec);
         ui_detach();
+        ui_mock_clear();
         return 2;
     }
     for(int i = 0; i < frames; ++i) ui_tick(FRAME_MS);
@@ -621,6 +637,7 @@ int main(int argc, char ** argv)
         if(capture_tap(step_out, 0, NULL, NULL) != 0) {
             fprintf(stderr, "cannot write initial baseline framebuffer\n");
             ui_detach();
+            ui_mock_clear();
             return 1;
         }
     }
@@ -636,6 +653,7 @@ int main(int argc, char ** argv)
                         i + 1, step_type_name(step->type), step->target,
                         err[0] ? err : "target resolution failed");
                 ui_detach();
+                ui_mock_clear();
                 return 1;
             }
         }
@@ -688,11 +706,13 @@ int main(int argc, char ** argv)
                 fprintf(stderr, "cannot inject step %d\n", i + 1);
             }
             ui_detach();
+            ui_mock_clear();
             return 1;
         }
         if(capture_tap(step_out, i + 1, step, &coords) != 0) {
             fprintf(stderr, "cannot write step %d framebuffer\n", i + 1);
             ui_detach();
+            ui_mock_clear();
             return 1;
         }
     }
@@ -709,17 +729,24 @@ int main(int argc, char ** argv)
     int w = 0, h = 0;
     unsigned int ver = 0;
     const void *px = ui_pixels(&w, &h, &ver);
-    if(!px) { fprintf(stderr, "no framebuffer\n"); return 1; }
+    if(!px) {
+        fprintf(stderr, "no framebuffer\n");
+        ui_detach();
+        ui_mock_clear();
+        return 1;
+    }
 
     if(raw) {
         /* Raw RGB565 dump: lets the Node CLI do a proper (small) PNG. */
         if(write_raw(raw, px, w, h) != 0) {
             fprintf(stderr, "cannot write %s\n", raw);
             ui_detach();
+            ui_mock_clear();
             return 1;
         }
         printf("%d %d %u %s\n", w, h, ver, raw);
         ui_detach();
+        ui_mock_clear();
         return 0;
     }
 
@@ -727,15 +754,19 @@ int main(int argc, char ** argv)
     if(g_round_mask && !masked) {
         fprintf(stderr, "out of memory applying round mask\n");
         ui_detach();
+        ui_mock_clear();
         return 1;
     }
     int write_rc = png_write_rgb565(out, (const unsigned char *)(masked ? (const void *)masked : px), w, h);
     free(masked);
     if(write_rc != 0) {
         fprintf(stderr, "cannot write %s\n", out);
+        ui_detach();
+        ui_mock_clear();
         return 1;
     }
     printf("rendered %dx%d (%u repaints) -> %s\n", w, h, ver, out);
     ui_detach();
+    ui_mock_clear();
     return 0;
 }

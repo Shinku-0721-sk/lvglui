@@ -22,6 +22,7 @@ import { parseDiagnostics } from '../core/diagnostics.mjs';
 import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { normalizeTaps, parseTap } from '../core/taps.mjs';
 import { normalizeGestures, parseGesture } from '../core/gestures.mjs';
+import { parseMockPairs } from '../core/mock.mjs';
 import { extraWatchPaths, runWatch } from './watch.mjs';
 import { runServe } from './serve.mjs';
 
@@ -55,7 +56,7 @@ const COMMANDS = new Set([
   'help',
 ]);
 
-const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct']);
+const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file']);
 const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct']);
 const KNOWN_FLAGS = new Set([
   'project',
@@ -86,6 +87,8 @@ const KNOWN_FLAGS = new Set([
   'tap',
   'gesture',
   'maxHeapPct',
+  'mock',
+  'mockFile',
   'allPages',
   'dryRun',
   'help',
@@ -136,6 +139,8 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
                    key:<name>[,<wait>]、enc:<+N|-N|press|longpress>[,<hold>][,<wait>]；
                    时长用 <N>f 或 <N>ms，可与 --tap 混排，不能与 --all-pages 同用
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
+  --mock <k=v>      运行时注入 ui_port 假数据（可重复，仅用于 render/preview；零重编切换状态）
+  --mock-file <p>   运行时假数据 JSON 文件路径（平面对象；与 --mock 同用时 --mock 优先）
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
   --dry-run         new 只报告会改哪些文件，不落盘
   --version         打印工具版本与 CLI 路径后退出
@@ -201,6 +206,8 @@ export function parseArgs(argv = []) {
       // Ordered raw sequence: runRender must replay --tap and --gesture in
       // exactly the argv order the user typed them.
       (flags.interactions ??= []).push({ type: key, value });
+    } else if (key === 'mock') {
+      (flags.mock ??= []).push(value);
     } else if (VALUE_FLAGS.has(key)) {
       flags[name] = value === undefined
         ? true
@@ -293,6 +300,7 @@ function exitForRender(result) {
     case 'scroll':
     case 'taps':
     case 'budget':
+    case 'mock':
       return 2;
     default:
       return 3;
@@ -537,6 +545,22 @@ export function validationProblem(command, flags, positionals) {
       || Number(flags.maxHeapPct) < 1 || Number(flags.maxHeapPct) > 100)) {
     return '--max-heap-pct 需要 1-100 的整数';
   }
+  if (flags.mock !== undefined && command !== 'render' && command !== 'preview') {
+    return '--mock 只用于 render 或 preview';
+  }
+  if (flags.mockFile !== undefined && command !== 'render' && command !== 'preview') {
+    return '--mock-file 只用于 render 或 preview';
+  }
+  if (flags.mockFile !== undefined && (typeof flags.mockFile !== 'string' || flags.mockFile.trim() === '')) {
+    return '--mock-file 需要一个 JSON 文件路径';
+  }
+  if (flags.mock !== undefined) {
+    try {
+      parseMockPairs(flags.mock);
+    } catch (e) {
+      return e.message;
+    }
+  }
   return null;
 }
 
@@ -563,6 +587,9 @@ async function runRender(flags) {
     scroll: flags.scroll,
     maxHeapPct: flags.maxHeapPct,
     shape: flags.shape,
+    mock: flags.mock !== undefined ? parseMockPairs(flags.mock) : undefined,
+    mockFile: flags.mockFile,
+    mockBaseDir: process.cwd(),
   };
   if (flags.gesture !== undefined) {
     // Any --gesture (even `tap:...`) switches to the ordered gesture channel.
@@ -840,6 +867,9 @@ export async function runPreview(flags, options = {}) {
     page: flags.page,
     extraWatch,
     shape: flags.shape,
+    mock: flags.mock !== undefined ? parseMockPairs(flags.mock) : undefined,
+    mockFile: flags.mockFile,
+    mockBaseDir: process.cwd(),
   });
   if (!result.ok) {
     if (flags.json) writeJson(result);
@@ -847,6 +877,7 @@ export async function runPreview(flags, options = {}) {
     switch (result.error?.stage) {
       case 'ctx':
       case 'toolchain':
+      case 'mock':
         return 2;
       case 'build':
         return 1;
