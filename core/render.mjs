@@ -36,17 +36,40 @@ function writePng(file, png) {
   fs.renameSync(tmp, file);
 }
 
+function readStepCoords(coordFile) {
+  let text;
+  try {
+    text = fs.readFileSync(coordFile, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  const fields = {};
+  for (const token of text.trim().split(/\s+/)) {
+    const eq = token.indexOf('=');
+    if (eq <= 0) continue;
+    const key = token.slice(0, eq);
+    const val = Number(token.slice(eq + 1));
+    if (Number.isInteger(val)) fields[key] = val;
+  }
+  return Object.keys(fields).length > 0 ? fields : null;
+}
+
 // Build the per-step interaction record. `atMs` is the virtual time when the
 // step starts; `releaseMs` is when the pointer is released (gestures) and
 // `captureMs` is when the post-step wait ends and the snapshot is taken.
-function stepRecord(step, number, atMs, artifacts) {
+function stepRecord(step, number, atMs, artifacts, resolved = null) {
   if (step.type === 'tap') {
     const captureMs = atMs + step.waitMs;
+    const coords = step.target !== undefined
+      ? (resolved && Number.isInteger(resolved.x) && Number.isInteger(resolved.y)
+        ? { target: step.target, x: resolved.x, y: resolved.y }
+        : (() => { throw new Error(`step ${number} (tap ${step.target}): resolved coordinates missing`); })())
+      : { x: step.x, y: step.y };
     return {
       step: number,
       type: 'tap',
-      x: step.x,
-      y: step.y,
+      ...coords,
       ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
       waitMs: step.waitMs,
       atMs,
@@ -57,11 +80,15 @@ function stepRecord(step, number, atMs, artifacts) {
   if (step.type === 'longpress') {
     const releaseMs = atMs + step.holdMs;
     const captureMs = releaseMs + step.waitMs;
+    const coords = step.target !== undefined
+      ? (resolved && Number.isInteger(resolved.x) && Number.isInteger(resolved.y)
+        ? { target: step.target, x: resolved.x, y: resolved.y }
+        : (() => { throw new Error(`step ${number} (longpress ${step.target}): resolved coordinates missing`); })())
+      : { x: step.x, y: step.y };
     return {
       step: number,
       type: 'longpress',
-      x: step.x,
-      y: step.y,
+      ...coords,
       ...(step.holdFrames !== undefined && { holdFrames: step.holdFrames }),
       holdMs: step.holdMs,
       ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
@@ -76,13 +103,22 @@ function stepRecord(step, number, atMs, artifacts) {
     const settleMs = step.type === 'drag' ? DRAG_SETTLE_MS : 0;
     const releaseMs = atMs + step.durationMs + settleMs;
     const captureMs = releaseMs + step.waitMs;
+    const coords = step.target !== undefined
+      ? (resolved
+        && Number.isInteger(resolved.x1) && Number.isInteger(resolved.y1)
+        && Number.isInteger(resolved.x2) && Number.isInteger(resolved.y2)
+        ? {
+            target: step.target,
+            ...(step.dir !== undefined && { dir: step.dir }),
+            ...(step.percent !== undefined && { percent: step.percent }),
+            x1: resolved.x1, y1: resolved.y1, x2: resolved.x2, y2: resolved.y2,
+          }
+        : (() => { throw new Error(`step ${number} (${step.type} ${step.target}): resolved coordinates missing`); })())
+      : { x1: step.x1, y1: step.y1, x2: step.x2, y2: step.y2 };
     return {
       step: number,
       type: step.type,
-      x1: step.x1,
-      y1: step.y1,
-      x2: step.x2,
-      y2: step.y2,
+      ...coords,
       ...(step.durationFrames !== undefined && { durationFrames: step.durationFrames }),
       durationMs: step.durationMs,
       ...(step.type === 'drag' && { settleMs: DRAG_SETTLE_MS }),
@@ -128,8 +164,11 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
     );
     writePng(path.join(outDir, png), frame);
     fs.copyFileSync(rawTree, path.join(outDir, tree));
+    const resolved = step.target !== undefined
+      ? readStepCoords(path.join(scratch, `${stepNumber}.coord`))
+      : null;
     const sha256 = createHash('sha256').update(frame).digest('hex');
-    const record = stepRecord(step, stepNumber, atMs, { png, tree, sha256 });
+    const record = stepRecord(step, stepNumber, atMs, { png, tree, sha256 }, resolved);
     atMs = record.captureMs;
     return record;
   });
@@ -964,9 +1003,10 @@ export function renderProject(ctx, options = {}) {
   try {
     if (steps.length > 0) {
       scratch = fs.mkdtempSync(path.join(ctx.buildDir, '.tap-'));
-      if (steps.every((step) => step.type === 'tap')) {
-        // Keep the original protocol for tap-only sequences so an older
-        // shot.exe that only knows --tap keeps working unchanged.
+      if (steps.every((step) => step.type === 'tap' && step.target === undefined)) {
+        // Keep the original protocol for pixel tap-only sequences so an older
+        // shot.exe that only knows --tap keeps working unchanged. Any @name
+        // gesture must always use --gesture / --gesture-out.
         shotArgs.push('--tap-out', scratch);
         for (const { x, y, waitMs } of steps) shotArgs.push('--tap', `${x},${y},${waitMs}`);
       }

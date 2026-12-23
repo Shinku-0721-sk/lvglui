@@ -381,6 +381,10 @@ int ui_scroll(const char * spec)
 
     lv_obj_t * target = NULL;
     if(name[0]) {
+#if !LV_USE_OBJ_NAME
+        fprintf(stderr, "[ui] scroll: LV_USE_OBJ_NAME 未开启，无法按名查找 \"%s\"\n", name);
+        return -1;
+#else
         target = lv_obj_find_by_name(s_screen, name);
         if(!target) {
             fprintf(stderr, "[ui] scroll: 找不到名为 \"%s\" 的控件\n", name);
@@ -390,6 +394,7 @@ int ui_scroll(const char * spec)
             fprintf(stderr, "[ui] scroll: \"%s\" 不能竖向滚动\n", name);
             return -1;
         }
+#endif
     }
     else {
         target = first_scrollable(s_screen);
@@ -589,6 +594,216 @@ int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms)
 void ui_wait(int wait_ms)
 {
     if(wait_ms > 0) tick_advance(wait_ms);
+}
+
+int ui_resolve_target(const char * name, int dir, int percent, int is_drag_pct,
+                      ui_gesture_coords_t * out, char * err, int err_cap)
+{
+    if(!out) {
+        if(err && err_cap > 0) snprintf(err, (size_t)err_cap, "internal error: null coords output");
+        return -1;
+    }
+    if(!s_attached) {
+        if(err && err_cap > 0) snprintf(err, (size_t)err_cap, "ui is not attached");
+        return -1;
+    }
+    if(!name || !name[0]) {
+        if(err && err_cap > 0) snprintf(err, (size_t)err_cap, "empty widget target name");
+        return -1;
+    }
+#if !LV_USE_OBJ_NAME
+    LV_UNUSED(dir);
+    LV_UNUSED(percent);
+    LV_UNUSED(is_drag_pct);
+    if(err && err_cap > 0) {
+        snprintf(err, (size_t)err_cap, "cannot resolve @%s: LV_USE_OBJ_NAME is disabled", name);
+    }
+    return -1;
+#else
+    lv_obj_t * scr = lv_screen_active();
+    if(scr) lv_obj_update_layout(scr);
+    lv_obj_t * top = lv_layer_top();
+    if(top) lv_obj_update_layout(top);
+
+    lv_obj_t * obj = scr ? lv_obj_find_by_name(scr, name) : NULL;
+    if(!obj && top) obj = lv_obj_find_by_name(top, name);
+    if(!obj) {
+        if(err && err_cap > 0) {
+            snprintf(err, (size_t)err_cap, "widget @%s not found on active screen or top layer", name);
+        }
+        return -1;
+    }
+
+    for(const lv_obj_t * p = obj; p != NULL; p = lv_obj_get_parent(p)) {
+        if(lv_obj_is_hidden(p)) {
+            if(err && err_cap > 0) {
+                snprintf(err, (size_t)err_cap,
+                         "widget @%s is hidden (self or ancestor has LV_OBJ_FLAG_HIDDEN)", name);
+            }
+            return -1;
+        }
+    }
+
+    lv_area_t obj_area;
+    lv_obj_get_coords(obj, &obj_area);
+    int raw_w = (int)(obj_area.x2 - obj_area.x1 + 1);
+    int raw_h = (int)(obj_area.y2 - obj_area.y1 + 1);
+    if(raw_w <= 0 || raw_h <= 0) {
+        if(err && err_cap > 0) {
+            snprintf(err, (size_t)err_cap,
+                     "widget @%s has empty bounds (%d,%d)-(%d,%d)",
+                     name, (int)obj_area.x1, (int)obj_area.y1,
+                     (int)obj_area.x2, (int)obj_area.y2);
+        }
+        return -1;
+    }
+
+    int vx1 = (int)obj_area.x1 < 0 ? 0 : (int)obj_area.x1;
+    int vy1 = (int)obj_area.y1 < 0 ? 0 : (int)obj_area.y1;
+    int vx2 = (int)obj_area.x2 >= s_width ? s_width - 1 : (int)obj_area.x2;
+    int vy2 = (int)obj_area.y2 >= s_height ? s_height - 1 : (int)obj_area.y2;
+    if(vx1 > vx2 || vy1 > vy2) {
+        if(err && err_cap > 0) {
+            snprintf(err, (size_t)err_cap,
+                     "widget @%s is outside screen %dx%d (coords %d,%d..%d,%d)",
+                     name, s_width, s_height,
+                     (int)obj_area.x1, (int)obj_area.y1,
+                     (int)obj_area.x2, (int)obj_area.y2);
+        }
+        return -1;
+    }
+
+    int cx = (vx1 + vx2) / 2;
+    int cy = (vy1 + vy2) / 2;
+
+    if(is_drag_pct) {
+        if(percent < 0 || percent > 100) {
+            if(err && err_cap > 0) {
+                snprintf(err, (size_t)err_cap, "percent %d out of range 0..100 for @%s", percent, name);
+            }
+            return -1;
+        }
+        bool is_hor = (raw_w >= raw_h);
+        int pad_l = 0, pad_r = 0, pad_t = 0, pad_b = 0;
+        bool is_slider = false;
+        int cur_pct = 50;
+#if LV_USE_SLIDER
+        if(lv_obj_check_type(obj, &lv_slider_class)) {
+            is_slider = true;
+            pad_l = (int)lv_obj_get_style_pad_left(obj, LV_PART_MAIN);
+            pad_r = (int)lv_obj_get_style_pad_right(obj, LV_PART_MAIN);
+            pad_t = (int)lv_obj_get_style_pad_top(obj, LV_PART_MAIN);
+            pad_b = (int)lv_obj_get_style_pad_bottom(obj, LV_PART_MAIN);
+            int32_t min_v = lv_slider_get_min_value(obj);
+            int32_t max_v = lv_slider_get_max_value(obj);
+            int32_t cur_v = lv_slider_get_value(obj);
+            if(max_v > min_v) {
+                int64_t num = (int64_t)(cur_v - min_v) * 100;
+                int64_t den = (int64_t)(max_v - min_v);
+                cur_pct = (int)((num + den / 2) / den);
+                if(cur_pct < 0) cur_pct = 0;
+                if(cur_pct > 100) cur_pct = 100;
+            }
+        }
+#endif
+        if(is_hor) {
+            int tx1 = (int)obj_area.x1 + pad_l;
+            int tx2 = (int)obj_area.x2 - pad_r;
+            if(tx1 < vx1) tx1 = vx1;
+            if(tx2 > vx2) tx2 = vx2;
+            if(tx1 > tx2) { tx1 = vx1; tx2 = vx2; }
+            int span = tx2 - tx1;
+            int start_x = is_slider ? (tx1 + (span * cur_pct + 50) / 100) : cx;
+            int end_x = tx1 + (span * percent + 50) / 100;
+            if(start_x < vx1) start_x = vx1;
+            if(start_x > vx2) start_x = vx2;
+            if(end_x < vx1) end_x = vx1;
+            if(end_x > vx2) end_x = vx2;
+            out->x1 = start_x;
+            out->y1 = cy;
+            out->x2 = end_x;
+            out->y2 = cy;
+        }
+        else {
+            int ty1 = (int)obj_area.y1 + pad_t;
+            int ty2 = (int)obj_area.y2 - pad_b;
+            if(ty1 < vy1) ty1 = vy1;
+            if(ty2 > vy2) ty2 = vy2;
+            if(ty1 > ty2) { ty1 = vy1; ty2 = vy2; }
+            int span = ty2 - ty1;
+            /* Vertical LVGL sliders increase from bottom (0%) to top (100%). */
+            int start_y = is_slider ? (ty2 - (span * cur_pct + 50) / 100) : cy;
+            int end_y = ty2 - (span * percent + 50) / 100;
+            if(start_y < vy1) start_y = vy1;
+            if(start_y > vy2) start_y = vy2;
+            if(end_y < vy1) end_y = vy1;
+            if(end_y > vy2) end_y = vy2;
+            out->x1 = cx;
+            out->y1 = start_y;
+            out->x2 = cx;
+            out->y2 = end_y;
+        }
+        return 0;
+    }
+
+    if(dir == UI_GESTURE_DIR_NONE) {
+        out->x1 = cx;
+        out->y1 = cy;
+        out->x2 = cx;
+        out->y2 = cy;
+        return 0;
+    }
+
+    int vw = vx2 - vx1 + 1;
+    int vh = vy2 - vy1 + 1;
+    int pad_x = vw / 5;
+    int pad_y = vh / 5;
+    if(pad_x < 1 && vw >= 3) pad_x = 1;
+    if(pad_y < 1 && vh >= 3) pad_y = 1;
+    int left_in = vx1 + pad_x;
+    int right_in = vx2 - pad_x;
+    int top_in = vy1 + pad_y;
+    int bottom_in = vy2 - pad_y;
+    if(left_in >= right_in) { left_in = vx1; right_in = vx2; }
+    if(top_in >= bottom_in) { top_in = vy1; bottom_in = vy2; }
+
+    switch(dir) {
+        case UI_GESTURE_DIR_UP:
+            out->x1 = cx;
+            out->y1 = bottom_in;
+            out->x2 = cx;
+            out->y2 = top_in;
+            break;
+        case UI_GESTURE_DIR_DOWN:
+            out->x1 = cx;
+            out->y1 = top_in;
+            out->x2 = cx;
+            out->y2 = bottom_in;
+            break;
+        case UI_GESTURE_DIR_LEFT:
+            out->x1 = right_in;
+            out->y1 = cy;
+            out->x2 = left_in;
+            out->y2 = cy;
+            break;
+        case UI_GESTURE_DIR_RIGHT:
+            out->x1 = left_in;
+            out->y1 = cy;
+            out->x2 = right_in;
+            out->y2 = cy;
+            break;
+        default:
+            if(err && err_cap > 0) snprintf(err, (size_t)err_cap, "invalid direction for @%s", name);
+            return -1;
+    }
+    if(out->x1 == out->x2 && out->y1 == out->y2) {
+        if(err && err_cap > 0) {
+            snprintf(err, (size_t)err_cap, "widget @%s is too small (%dx%d) to swipe/drag", name, vw, vh);
+        }
+        return -1;
+    }
+    return 0;
+#endif
 }
 
 /* 内存：预览与固件共用 LVGL 的 builtin 堆（lv_conf.h 的 LV_MEM_SIZE），

@@ -2,13 +2,19 @@
 //
 // A gesture step is a plain object with `type`:
 //   { type: 'tap', x, y, waitFrames?, waitMs }
+//   { type: 'tap', target: '@name', waitFrames?, waitMs }
 //   { type: 'longpress', x, y, holdFrames?, holdMs, waitFrames?, waitMs }
+//   { type: 'longpress', target: '@name', holdFrames?, holdMs, waitFrames?, waitMs }
 //   { type: 'swipe', x1, y1, x2, y2, durationFrames?, durationMs, waitFrames?, waitMs }
+//   { type: 'swipe', target: '@name', dir, durationFrames?, durationMs, waitFrames?, waitMs }
 //   { type: 'drag', x1, y1, x2, y2, durationFrames?, durationMs, settleMs, waitFrames?, waitMs }
+//   { type: 'drag', target: '@name', dir | percent, durationFrames?, durationMs, settleMs, waitFrames?, waitMs }
 //   { type: 'wait', waitFrames?, waitMs }
 //
 // The CLI accepts `--gesture <type>:<args>` where durations use `<N>f`
-// (N frames of 33 ms) or `<N>ms`. Coordinates are absolute screen pixels.
+// (N frames of 33 ms) or `<N>ms`. Coordinates are absolute screen pixels;
+// `@<name>` targets are resolved at runtime against the active screen (then
+// lv_layer_top()).
 
 import { FRAME_MS } from './taps.mjs';
 
@@ -23,6 +29,8 @@ export const DRAG_SETTLE_FRAMES = 4;
 export const DRAG_SETTLE_MS = DRAG_SETTLE_FRAMES * FRAME_MS;
 
 const GESTURE_TYPES = ['tap', 'longpress', 'swipe', 'drag', 'wait'];
+export const GESTURE_DIRS = ['up', 'down', 'left', 'right'];
+export const TARGET_NAME_RE = /^@([A-Za-z0-9_.-]{1,64})$/;
 
 // Steps returned by parseGesture() are already canonical (they carry both
 // `*Frames` and the derived `*Ms`). Marking them lets normalizeGestures accept
@@ -32,10 +40,10 @@ const PARSED_GESTURES = new WeakSet();
 
 const COMMON_KEYS = ['type', 'waitFrames', 'waitMs'];
 const ALLOWED_KEYS = {
-  tap: new Set([...COMMON_KEYS, 'x', 'y']),
-  longpress: new Set([...COMMON_KEYS, 'x', 'y', 'holdFrames', 'holdMs']),
-  swipe: new Set([...COMMON_KEYS, 'x1', 'y1', 'x2', 'y2', 'durationFrames', 'durationMs']),
-  drag: new Set([...COMMON_KEYS, 'x1', 'y1', 'x2', 'y2', 'durationFrames', 'durationMs', 'settleMs']),
+  tap: new Set([...COMMON_KEYS, 'x', 'y', 'target']),
+  longpress: new Set([...COMMON_KEYS, 'x', 'y', 'target', 'holdFrames', 'holdMs']),
+  swipe: new Set([...COMMON_KEYS, 'x1', 'y1', 'x2', 'y2', 'target', 'dir', 'durationFrames', 'durationMs']),
+  drag: new Set([...COMMON_KEYS, 'x1', 'y1', 'x2', 'y2', 'target', 'dir', 'percent', 'durationFrames', 'durationMs', 'settleMs']),
   wait: new Set(COMMON_KEYS),
 };
 
@@ -61,12 +69,19 @@ export function stepDurationMs(step) {
 export function shotGestureArg(step) {
   switch (step.type) {
     case 'tap':
+      if (step.target !== undefined) return `tap,${step.target},${step.waitMs}`;
       return `tap,${step.x},${step.y},${step.waitMs}`;
     case 'longpress':
+      if (step.target !== undefined) return `longpress,${step.target},${step.holdMs},${step.waitMs}`;
       return `longpress,${step.x},${step.y},${step.holdMs},${step.waitMs}`;
     case 'swipe':
+      if (step.target !== undefined) return `swipe,${step.target},${step.dir},${step.durationMs},${step.waitMs}`;
       return `swipe,${step.x1},${step.y1},${step.x2},${step.y2},${step.durationMs},${step.waitMs}`;
     case 'drag':
+      if (step.target !== undefined) {
+        const dest = step.percent !== undefined ? `${step.percent}%` : step.dir;
+        return `drag,${step.target},${dest},${step.durationMs},${step.waitMs}`;
+      }
       return `drag,${step.x1},${step.y1},${step.x2},${step.y2},${step.durationMs},${step.waitMs}`;
     case 'wait':
       return `wait,${step.waitMs}`;
@@ -101,6 +116,27 @@ function resolveDuration(step, framesKey, msKey, { positive, parsed = false }, i
     return { ms: count };
   }
   return null;
+}
+
+function resolveTarget(target, invalid) {
+  if (typeof target !== 'string' || !TARGET_NAME_RE.test(target)) {
+    throw invalid('target must be @<name> with 1..64 characters of [A-Za-z0-9_.-]');
+  }
+  return target;
+}
+
+function resolveDir(dir, invalid) {
+  if (typeof dir !== 'string' || !GESTURE_DIRS.includes(dir)) {
+    throw invalid(`dir must be one of ${GESTURE_DIRS.join('|')}`);
+  }
+  return dir;
+}
+
+function resolvePercent(percent, invalid) {
+  if (!Number.isSafeInteger(percent) || percent < 0 || percent > 100) {
+    throw invalid('percent must be an integer between 0 and 100');
+  }
+  return percent;
 }
 
 function resolvePoint(step, xKey, yKey, display, invalid) {
@@ -144,31 +180,52 @@ export function normalizeGestures(gestures, display) {
 
     let step;
     if (type === 'tap') {
-      const { x, y } = resolvePoint(gesture, 'x', 'y', display, invalid);
       const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: false, parsed }, invalid) ?? { ms: 0 };
-      step = {
-        type: 'tap', x, y,
-        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
-        waitMs: wait.ms,
-      };
+      if (gesture.target !== undefined) {
+        if (gesture.x !== undefined || gesture.y !== undefined) {
+          throw invalid('choose either target or x/y');
+        }
+        const target = resolveTarget(gesture.target, invalid);
+        step = {
+          type: 'tap', target,
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
+      } else {
+        const { x, y } = resolvePoint(gesture, 'x', 'y', display, invalid);
+        step = {
+          type: 'tap', x, y,
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
+      }
     } else if (type === 'longpress') {
-      const { x, y } = resolvePoint(gesture, 'x', 'y', display, invalid);
       const hold = resolveDuration(gesture, 'holdFrames', 'holdMs', { positive: true, parsed }, invalid)
         ?? { ms: DEFAULT_LONGPRESS_MS };
       const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: false, parsed }, invalid) ?? { ms: 0 };
-      step = {
-        type: 'longpress', x, y,
-        ...(hold.frames !== undefined && { holdFrames: hold.frames }),
-        holdMs: hold.ms,
-        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
-        waitMs: wait.ms,
-      };
-    } else if (type === 'swipe' || type === 'drag') {
-      const start = resolvePoint(gesture, 'x1', 'y1', display, invalid);
-      const end = resolvePoint(gesture, 'x2', 'y2', display, invalid);
-      if (start.x === end.x && start.y === end.y) {
-        throw invalid('start and end must not be the same point');
+      if (gesture.target !== undefined) {
+        if (gesture.x !== undefined || gesture.y !== undefined) {
+          throw invalid('choose either target or x/y');
+        }
+        const target = resolveTarget(gesture.target, invalid);
+        step = {
+          type: 'longpress', target,
+          ...(hold.frames !== undefined && { holdFrames: hold.frames }),
+          holdMs: hold.ms,
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
+      } else {
+        const { x, y } = resolvePoint(gesture, 'x', 'y', display, invalid);
+        step = {
+          type: 'longpress', x, y,
+          ...(hold.frames !== undefined && { holdFrames: hold.frames }),
+          holdMs: hold.ms,
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
       }
+    } else if (type === 'swipe' || type === 'drag') {
       const fallback = type === 'swipe' ? DEFAULT_SWIPE_MS : DEFAULT_DRAG_MS;
       const duration = resolveDuration(gesture, 'durationFrames', 'durationMs', { positive: true, parsed }, invalid)
         ?? { ms: fallback };
@@ -176,15 +233,58 @@ export function normalizeGestures(gestures, display) {
       if (type === 'drag' && gesture.settleMs !== undefined && gesture.settleMs !== DRAG_SETTLE_MS) {
         throw invalid(`settleMs must be ${DRAG_SETTLE_MS}`);
       }
-      step = {
-        type,
-        x1: start.x, y1: start.y, x2: end.x, y2: end.y,
-        ...(duration.frames !== undefined && { durationFrames: duration.frames }),
-        durationMs: duration.ms,
-        ...(type === 'drag' && { settleMs: DRAG_SETTLE_MS }),
-        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
-        waitMs: wait.ms,
-      };
+      if (gesture.target !== undefined) {
+        if (gesture.x1 !== undefined || gesture.y1 !== undefined
+          || gesture.x2 !== undefined || gesture.y2 !== undefined) {
+          throw invalid('choose either target or x1/y1/x2/y2');
+        }
+        const target = resolveTarget(gesture.target, invalid);
+        if (type === 'swipe') {
+          const dir = resolveDir(gesture.dir, invalid);
+          step = {
+            type, target, dir,
+            ...(duration.frames !== undefined && { durationFrames: duration.frames }),
+            durationMs: duration.ms,
+            ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+            waitMs: wait.ms,
+          };
+        } else {
+          const hasDir = gesture.dir !== undefined;
+          const hasPercent = gesture.percent !== undefined;
+          if (hasDir === hasPercent) {
+            throw invalid('choose either dir or percent');
+          }
+          const dest = hasPercent
+            ? { percent: resolvePercent(gesture.percent, invalid) }
+            : { dir: resolveDir(gesture.dir, invalid) };
+          step = {
+            type, target, ...dest,
+            ...(duration.frames !== undefined && { durationFrames: duration.frames }),
+            durationMs: duration.ms,
+            settleMs: DRAG_SETTLE_MS,
+            ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+            waitMs: wait.ms,
+          };
+        }
+      } else {
+        if (gesture.dir !== undefined || gesture.percent !== undefined) {
+          throw invalid('dir/percent require a @name target');
+        }
+        const start = resolvePoint(gesture, 'x1', 'y1', display, invalid);
+        const end = resolvePoint(gesture, 'x2', 'y2', display, invalid);
+        if (start.x === end.x && start.y === end.y) {
+          throw invalid('start and end must not be the same point');
+        }
+        step = {
+          type,
+          x1: start.x, y1: start.y, x2: end.x, y2: end.y,
+          ...(duration.frames !== undefined && { durationFrames: duration.frames }),
+          durationMs: duration.ms,
+          ...(type === 'drag' && { settleMs: DRAG_SETTLE_MS }),
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
+      }
     } else {
       const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: true, parsed }, invalid);
       if (!wait) throw invalid('wait needs a duration greater than 0');
@@ -253,9 +353,49 @@ export function parseGesture(spec) {
     return { ...(frames !== undefined && { frames }), ms };
   };
 
+  const targetName = (text) => {
+    if (!TARGET_NAME_RE.test(text)) {
+      fail(`${type} target must be @<name> with 1..64 characters of [A-Za-z0-9_.-]`);
+    }
+    return text;
+  };
+  const direction = (text) => {
+    if (!GESTURE_DIRS.includes(text)) {
+      fail(`${type} direction must be one of ${GESTURE_DIRS.join('|')}`);
+    }
+    return text;
+  };
+  const dragDest = (text) => {
+    if (text.endsWith('%')) {
+      const match = /^(\d+)%$/.exec(text);
+      if (!match) fail(`${type} percent must be an integer 0%..100%`);
+      const pct = Number(match[1]);
+      if (!Number.isSafeInteger(pct) || pct < 0 || pct > 100) {
+        fail(`${type} percent must be an integer 0%..100%`);
+      }
+      return { percent: pct };
+    }
+    if (!GESTURE_DIRS.includes(text)) {
+      fail(`${type} target destination must be 0%..100% or ${GESTURE_DIRS.join('|')}`);
+    }
+    return { dir: text };
+  };
+
   if (type === 'tap') {
+    if (parts[0].startsWith('@')) {
+      if (parts.length > 2) {
+        fail('tap @<name> takes @<name>[,wait], for example --gesture tap:@btn_ok,2f');
+      }
+      const target = targetName(parts[0]);
+      const wait = parts.length === 2 ? duration(parts[1], 'wait', { positive: false }) : { ms: 0 };
+      return finish({
+        type: 'tap', target,
+        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+        waitMs: wait.ms,
+      });
+    }
     if (parts.length < 2 || parts.length > 3) {
-      fail('tap needs x,y[,wait], for example --gesture tap:120,80,2f');
+      fail('tap needs x,y[,wait] or @<name>[,wait], for example --gesture tap:120,80,2f');
     }
     const x = coord(parts[0], 'x');
     const y = coord(parts[1], 'y');
@@ -268,8 +408,27 @@ export function parseGesture(spec) {
   }
 
   if (type === 'longpress') {
+    if (parts[0].startsWith('@')) {
+      if (parts.length > 3) {
+        fail('longpress @<name> takes @<name>[,hold][,wait], for example --gesture longpress:@btn_reset,600ms');
+      }
+      const target = targetName(parts[0]);
+      const hold = parts.length >= 2
+        ? duration(parts[1], 'hold', { positive: true })
+        : { ms: DEFAULT_LONGPRESS_MS };
+      const wait = parts.length === 3
+        ? duration(parts[2], 'wait', { positive: false })
+        : { ms: 0 };
+      return finish({
+        type: 'longpress', target,
+        ...(hold.frames !== undefined && { holdFrames: hold.frames }),
+        holdMs: hold.ms,
+        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+        waitMs: wait.ms,
+      });
+    }
     if (parts.length < 2 || parts.length > 4) {
-      fail('longpress needs x,y[,hold][,wait], for example --gesture longpress:120,80,600ms');
+      fail('longpress needs x,y[,hold][,wait] or @<name>[,hold][,wait], for example --gesture longpress:120,80,600ms');
     }
     const x = coord(parts[0], 'x');
     const y = coord(parts[1], 'y');
@@ -289,8 +448,33 @@ export function parseGesture(spec) {
   }
 
   if (type === 'swipe' || type === 'drag') {
+    if (parts[0].startsWith('@')) {
+      const example = type === 'swipe'
+        ? '--gesture swipe:@list,up,200ms'
+        : '--gesture drag:@slider,20%,330ms';
+      if (parts.length < 2 || parts.length > 4) {
+        fail(`${type} @<name> needs @<name>,<${type === 'swipe' ? 'dir' : 'dir|pct%'}>[,duration][,wait], for example ${example}`);
+      }
+      const target = targetName(parts[0]);
+      const dest = type === 'swipe' ? { dir: direction(parts[1]) } : dragDest(parts[1]);
+      const fallback = type === 'swipe' ? DEFAULT_SWIPE_MS : DEFAULT_DRAG_MS;
+      const dur = parts.length >= 3
+        ? duration(parts[2], 'duration', { positive: true })
+        : { ms: fallback };
+      const wait = parts.length === 4
+        ? duration(parts[3], 'wait', { positive: false })
+        : { ms: 0 };
+      return finish({
+        type, target, ...dest,
+        ...(dur.frames !== undefined && { durationFrames: dur.frames }),
+        durationMs: dur.ms,
+        ...(type === 'drag' && { settleMs: DRAG_SETTLE_MS }),
+        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+        waitMs: wait.ms,
+      });
+    }
     if (parts.length < 4 || parts.length > 6) {
-      fail(`${type} needs x1,y1,x2,y2[,duration][,wait], for example --gesture ${type}:10,200,10,60,200ms`);
+      fail(`${type} needs x1,y1,x2,y2[,duration][,wait] or @<name>,<${type === 'swipe' ? 'dir' : 'dir|pct%'}>[,duration][,wait], for example --gesture ${type}:10,200,10,60,200ms`);
     }
     const x1 = coord(parts[0], 'x1');
     const y1 = coord(parts[1], 'y1');

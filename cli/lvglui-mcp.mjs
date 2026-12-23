@@ -126,17 +126,19 @@ const HEIGHT_ARG = { type: 'number', description: '屏幕高；缺省用 lvglui.
 const GESTURE_DURATION_MAX_FRAMES = MAX_TOTAL_MS / FRAME_MS;
 
 // Flat gesture objects mirror core/gestures.mjs: the frame/ms pair for each
-// duration is mutually exclusive, and coordinates are absolute screen pixels.
+// duration is mutually exclusive, and targets are either absolute screen pixels
+// or runtime `@<name>` widget identifiers.
 const GESTURES_ARG = {
   type: 'array',
   minItems: 1,
   maxItems: MAX_STEPS,
   description:
-    '按顺序执行高层手势（绝对屏幕像素，左上角 0,0），每步保存 PNG 和树。支持 5 种 type：' +
-    'tap{x,y,wait?}；longpress{x,y,hold?=600ms,wait?}；' +
-    'swipe{x1,y1,x2,y2,duration?=200ms,wait?}（快速滑动，松手保留惯性/触发方向手势）；' +
-    'drag{x1,y1,x2,y2,duration?=330ms,wait?}（到达终点后静止 132ms 消惯性再松手）；' +
+    '按顺序执行高层手势（支持绝对像素或运行时控件名 @<name>，可跨页连招），每步保存 PNG 和树。支持 5 种 type：' +
+    'tap{x,y|target,wait?}；longpress{x,y|target,hold?=600ms,wait?}；' +
+    'swipe{x1,y1,x2,y2|target+dir,duration?=200ms,wait?}（快速滑动，松手保留惯性/触发方向手势）；' +
+    'drag{x1,y1,x2,y2|target+(dir|percent),duration?=330ms,wait?}（到达终点后静止 132ms 消惯性再松手；percent 为 0..100 整数专为滑块定位）；' +
     'wait{waitMs|waitFrames}（必填 >0，仅推进虚拟时间）。' +
+    'target 形如 "@btn_ok"（仅 [A-Za-z0-9_.-]{1,64}，需 LV_USE_OBJ_NAME=1）；dir 为 up|down|left|right。' +
     '时长可用 *Frames（每帧 33ms）或 *Ms，二者互斥；不能与 taps 或 allPages 同用',
   items: {
     type: 'object',
@@ -144,6 +146,9 @@ const GESTURES_ARG = {
     additionalProperties: false,
     properties: {
       type: { type: 'string', enum: ['tap', 'longpress', 'swipe', 'drag', 'wait'] },
+      target: { type: 'string', pattern: '^@[A-Za-z0-9_.-]{1,64}$' },
+      dir: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+      percent: { type: 'integer', minimum: 0, maximum: 100 },
       x: { type: 'integer', minimum: 0 },
       y: { type: 'integer', minimum: 0 },
       x1: { type: 'integer', minimum: 0 },
@@ -163,19 +168,25 @@ const GESTURES_ARG = {
       { not: { required: ['waitFrames', 'waitMs'] } },
       {
         if: { properties: { type: { const: 'tap' } }, required: ['type'] },
-        then: { required: ['x', 'y'] },
+        then: { oneOf: [{ required: ['target'] }, { required: ['x', 'y'] }] },
       },
       {
         if: { properties: { type: { const: 'longpress' } }, required: ['type'] },
-        then: { required: ['x', 'y'] },
+        then: { oneOf: [{ required: ['target'] }, { required: ['x', 'y'] }] },
       },
       {
         if: { properties: { type: { const: 'swipe' } }, required: ['type'] },
-        then: { required: ['x1', 'y1', 'x2', 'y2'] },
+        then: { oneOf: [{ required: ['target', 'dir'] }, { required: ['x1', 'y1', 'x2', 'y2'] }] },
       },
       {
         if: { properties: { type: { const: 'drag' } }, required: ['type'] },
-        then: { required: ['x1', 'y1', 'x2', 'y2'] },
+        then: {
+          oneOf: [
+            { required: ['target', 'dir'], not: { required: ['percent'] } },
+            { required: ['target', 'percent'], not: { required: ['dir'] } },
+            { required: ['x1', 'y1', 'x2', 'y2'], not: { required: ['target'] } },
+          ],
+        },
       },
       {
         if: { properties: { type: { const: 'wait' } }, required: ['type'] },

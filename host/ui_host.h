@@ -73,6 +73,23 @@ UI_EXPORT int         ui_scroll(const char *spec);
  * scrolls. */
 UI_EXPORT int         ui_wheel(int x, int y, int dx, int dy);
 
+/* Resolved screen coordinates for one gesture step. */
+typedef struct {
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+} ui_gesture_coords_t;
+
+/* Direction enum shared between ui_entry.c and shot_main.c. */
+enum {
+    UI_GESTURE_DIR_NONE = 0,
+    UI_GESTURE_DIR_UP,
+    UI_GESTURE_DIR_DOWN,
+    UI_GESTURE_DIR_LEFT,
+    UI_GESTURE_DIR_RIGHT,
+};
+
 /* Headless only (not exported by ui.dll): inject a pointer press/release in
  * absolute screen pixels. Returns -1 on invalid coordinates or setup failure. */
 int ui_tap(int x, int y);
@@ -85,6 +102,12 @@ int ui_tap(int x, int y);
 int ui_longpress(int x, int y, int hold_ms);
 int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms);
 void ui_wait(int wait_ms);
+/* Headless-only runtime target resolution for `@name` gestures. Updates
+ * layout on the active screen (fallback: lv_layer_top()), rejects missing,
+ * hidden (self or ancestor) or off-screen widgets, and writes a clear error
+ * message into `err` on failure. */
+int ui_resolve_target(const char * name, int dir, int percent, int is_drag_pct,
+                      ui_gesture_coords_t * out, char * err, int err_cap);
 
 /* ---- memory ------------------------------------------------------------
  * The preview and the firmware share LVGL's builtin heap (LV_MEM_SIZE from

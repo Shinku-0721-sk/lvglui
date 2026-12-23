@@ -127,9 +127,10 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
                     preview 用它作为启动页（数字页号从 1 开始，与标题栏和 1-9 键一致）
   --scroll <spec>   render 先滚动再截图：<y>、<name>=<y>、<name>=bottom（不能和 --all-pages 同用）
   --tap <x,y[,Nf|Nms]>  render 按绝对坐标点击后等待并截图；可按顺序重复，不能与 --all-pages 同用
-  --gesture <spec>  render 执行手势后等待并截图：tap:<x>,<y>[,<wait>]、
-                   longpress:<x>,<y>[,<hold>][,<wait>]、swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]、
-                   drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]、wait:<dur>；
+  --gesture <spec>  render 执行手势后等待并截图：tap:<x>,<y>|@<name>[,<wait>]、
+                   longpress:<x>,<y>|@<name>[,<hold>][,<wait>]、
+                   swipe:<x1>,<y1>,<x2>,<y2>|@<name>,<dir>[,<dur>][,<wait>]、
+                   drag:<x1>,<y1>,<x2>,<y2>|@<name>,<dir|pct%>[,<dur>][,<wait>]、wait:<dur>；
                    时长用 <N>f 或 <N>ms，可与 --tap 混排，不能与 --all-pages 同用
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
@@ -249,15 +250,22 @@ function renderResult(result) {
 
 function stepLogLine(step) {
   const files = `png=${step.png} tree=${step.tree}`;
+  const target = step.target ? `${step.target} ` : '';
   switch (step.type) {
     case 'tap':
-      return `step ${step.step} tap (${step.x},${step.y}) +${step.waitMs}ms ${files}`;
+      return `step ${step.step} tap ${target}(${step.x},${step.y}) +${step.waitMs}ms ${files}`;
     case 'longpress':
-      return `step ${step.step} longpress (${step.x},${step.y}) hold ${step.holdMs}ms +${step.waitMs}ms ${files}`;
-    case 'swipe':
-      return `step ${step.step} swipe (${step.x1},${step.y1})->(${step.x2},${step.y2}) ${step.durationMs}ms +${step.waitMs}ms ${files}`;
-    case 'drag':
-      return `step ${step.step} drag (${step.x1},${step.y1})->(${step.x2},${step.y2}) ${step.durationMs}ms settle ${step.settleMs}ms +${step.waitMs}ms ${files}`;
+      return `step ${step.step} longpress ${target}(${step.x},${step.y}) hold ${step.holdMs}ms +${step.waitMs}ms ${files}`;
+    case 'swipe': {
+      const head = step.target ? `${step.target},${step.dir} ` : '';
+      return `step ${step.step} swipe ${head}(${step.x1},${step.y1})->(${step.x2},${step.y2}) ${step.durationMs}ms +${step.waitMs}ms ${files}`;
+    }
+    case 'drag': {
+      const head = step.target
+        ? `${step.target},${step.percent !== undefined ? `${step.percent}%` : step.dir} `
+        : '';
+      return `step ${step.step} drag ${head}(${step.x1},${step.y1})->(${step.x2},${step.y2}) ${step.durationMs}ms settle ${step.settleMs}ms +${step.waitMs}ms ${files}`;
+    }
     case 'wait':
       return `step ${step.step} wait ${step.waitMs}ms ${files}`;
     default:

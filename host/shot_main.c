@@ -25,12 +25,13 @@
  * `--tap` and `--gesture` append to one ordered step list (at most 32 steps
  * and 330000 ms of virtual time in total). Gesture specs are machine formats
  * with no spaces:
- *   tap,x,y,waitMs
- *   longpress,x,y,holdMs,waitMs
- *   swipe,x1,y1,x2,y2,durationMs,waitMs
- *   drag,x1,y1,x2,y2,durationMs,waitMs
+ *   tap,x,y,waitMs                  | tap,@name,waitMs
+ *   longpress,x,y,holdMs,waitMs     | longpress,@name,holdMs,waitMs
+ *   swipe,x1,y1,x2,y2,durationMs,waitMs | swipe,@name,<dir>,durationMs,waitMs
+ *   drag,x1,y1,x2,y2,durationMs,waitMs  | drag,@name,<dir|pct%>,durationMs,waitMs
  *   wait,waitMs
- * Each step writes `<scratch>/<step>.bin` and `<scratch>/<step>.json`.
+ * Each step writes `<scratch>/<step>.bin` and `<scratch>/<step>.json` (plus
+ * `<scratch>/<step>.coord` for gesture steps carrying resolved coordinates).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,7 @@
 #define MAX_STEPS 32
 #define MAX_WAIT_MS (10000 * FRAME_MS)
 #define DRAG_SETTLE_MS (4 * FRAME_MS)
+#define MAX_TARGET_NAME 64
 
 enum {
     STEP_TAP = 0,
@@ -56,11 +58,84 @@ enum {
 
 typedef struct {
     int type;
+    int named;
+    char target[MAX_TARGET_NAME + 1];
+    int dir;
+    int is_drag_pct;
+    int percent;
     int x1, y1, x2, y2;
     int hold_ms;
     int duration_ms;
     int wait_ms;
 } step_t;
+
+static const char *step_type_name(int type)
+{
+    switch(type) {
+        case STEP_TAP:       return "tap";
+        case STEP_LONGPRESS: return "longpress";
+        case STEP_SWIPE:     return "swipe";
+        case STEP_DRAG:      return "drag";
+        case STEP_WAIT:      return "wait";
+        default:             return "unknown";
+    }
+}
+
+static int is_name_char(char c)
+{
+    return (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || c == '_' || c == '.' || c == '-';
+}
+
+static int read_target(const char **spec, char *out)
+{
+    const char *p = *spec;
+    if(*p != '@') return 0;
+    p++;
+    size_t len = 0;
+    while(p[len] && p[len] != ',') {
+        if(!is_name_char(p[len]) || len >= MAX_TARGET_NAME) return 0;
+        len++;
+    }
+    if(len == 0 || p[len] != ',') return 0;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    *spec = p + len + 1;
+    return 1;
+}
+
+static int read_dir(const char **spec, char delimiter, int *dir_out)
+{
+    const char *p = *spec;
+    const char *end = strchr(p, delimiter);
+    if(!end) return 0;
+    size_t len = (size_t)(end - p);
+    if(len == 2 && strncmp(p, "up", 2) == 0) *dir_out = UI_GESTURE_DIR_UP;
+    else if(len == 4 && strncmp(p, "down", 4) == 0) *dir_out = UI_GESTURE_DIR_DOWN;
+    else if(len == 4 && strncmp(p, "left", 4) == 0) *dir_out = UI_GESTURE_DIR_LEFT;
+    else if(len == 5 && strncmp(p, "right", 5) == 0) *dir_out = UI_GESTURE_DIR_RIGHT;
+    else return 0;
+    if(delimiter) *spec = end + 1;
+    return 1;
+}
+
+static int read_percent(const char **spec, char delimiter, int *pct_out)
+{
+    const char *p = *spec;
+    int n = 0;
+    if(*p < '0' || *p > '9') return 0;
+    do {
+        int digit = *p++ - '0';
+        if(n > 100 / 10 || (n == 100 / 10 && digit > 100 % 10)) return 0;
+        n = n * 10 + digit;
+    } while(*p >= '0' && *p <= '9');
+    if(*p != '%' || p[1] != delimiter) return 0;
+    *pct_out = n;
+    if(delimiter) *spec = p + 2;
+    return 1;
+}
 
 /* Only unsigned decimal fields; cap before multiplying to avoid overflow. */
 static int read_number(const char **spec, int limit, char delimiter, int *out)
@@ -110,17 +185,58 @@ static int read_gesture(const char *spec, step_t *step)
     if(!read_type(&spec, &step->type)) return 0;
     switch(step->type) {
         case STEP_TAP:
+            if(*spec == '@') {
+                step->named = 1;
+                return read_target(&spec, step->target)
+                    && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+            }
             return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
                 && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
                 && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
         case STEP_LONGPRESS:
+            if(*spec == '@') {
+                step->named = 1;
+                return read_target(&spec, step->target)
+                    && read_number(&spec, MAX_WAIT_MS, ',', &step->hold_ms)
+                    && step->hold_ms > 0
+                    && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+            }
             return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
                 && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
                 && read_number(&spec, MAX_WAIT_MS, ',', &step->hold_ms)
                 && step->hold_ms > 0
                 && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
         case STEP_SWIPE:
+            if(*spec == '@') {
+                step->named = 1;
+                return read_target(&spec, step->target)
+                    && read_dir(&spec, ',', &step->dir)
+                    && read_number(&spec, MAX_WAIT_MS, ',', &step->duration_ms)
+                    && step->duration_ms > 0
+                    && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+            }
+            return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
+                && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
+                && read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x2)
+                && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y2)
+                && read_number(&spec, MAX_WAIT_MS, ',', &step->duration_ms)
+                && step->duration_ms > 0
+                && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms)
+                && !(step->x1 == step->x2 && step->y1 == step->y2);
         case STEP_DRAG:
+            if(*spec == '@') {
+                step->named = 1;
+                if(!read_target(&spec, step->target)) return 0;
+                if(read_percent(&spec, ',', &step->percent)) {
+                    step->is_drag_pct = 1;
+                }
+                else if(!read_dir(&spec, ',', &step->dir)) {
+                    return 0;
+                }
+                return read_number(&spec, MAX_WAIT_MS, ',', &step->duration_ms)
+                    && step->duration_ms > 0
+                    && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+            }
             return read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x1)
                 && read_number(&spec, LVGLUI_HEIGHT - 1, ',', &step->y1)
                 && read_number(&spec, LVGLUI_WIDTH - 1, ',', &step->x2)
@@ -170,10 +286,10 @@ static int write_raw(const char *path, const void *pixels, int w, int h)
     return written == n && closed == 0 ? 0 : -1;
 }
 
-static int capture_tap(const char *dir, int step)
+static int capture_tap(const char *dir, int step, const step_t *spec, const ui_gesture_coords_t *coords)
 {
-    /* Space for "/32.bin" or "/32.json" plus NUL. */
-    size_t cap = strlen(dir) + 10;
+    /* Space for "/32.coord" plus NUL. */
+    size_t cap = strlen(dir) + 16;
     char *path = malloc(cap);
     if(!path) return -1;
     int w = 0, h = 0;
@@ -183,6 +299,22 @@ static int capture_tap(const char *dir, int step)
     if(status == 0) {
         snprintf(path, cap, "%s/%d.json", dir, step);
         ui_dump_tree(path); /* Node checks that the file was produced and is valid. */
+    }
+    if(status == 0 && spec && spec->named && coords) {
+        snprintf(path, cap, "%s/%d.coord", dir, step);
+        FILE *cf = lvglui_fopen_utf8(path, L"wb");
+        if(!cf) {
+            status = -1;
+        }
+        else {
+            if(spec->type == STEP_TAP || spec->type == STEP_LONGPRESS) {
+                fprintf(cf, "x=%d y=%d\n", coords->x1, coords->y1);
+            }
+            else if(spec->type == STEP_SWIPE || spec->type == STEP_DRAG) {
+                fprintf(cf, "x1=%d y1=%d x2=%d y2=%d\n", coords->x1, coords->y1, coords->x2, coords->y2);
+            }
+            if(fclose(cf) != 0) status = -1;
+        }
     }
     free(path);
     return status;
@@ -291,8 +423,11 @@ int main(int argc, char ** argv)
             }
             const char *spec = argv[++i];
             if(step_count >= MAX_STEPS || !read_gesture(spec, &steps[step_count])) {
-                fprintf(stderr, "invalid gesture %d: expected tap,x,y,waitMs | longpress,x,y,holdMs,waitMs | "
-                        "swipe|drag,x1,y1,x2,y2,durationMs,waitMs | wait,waitMs\n", step_count + 1);
+                fprintf(stderr, "invalid gesture %d: expected tap,x,y,waitMs | tap,@name,waitMs | "
+                        "longpress,x,y,holdMs,waitMs | longpress,@name,holdMs,waitMs | "
+                        "swipe,x1,y1,x2,y2,durationMs,waitMs | swipe,@name,dir,durationMs,waitMs | "
+                        "drag,x1,y1,x2,y2,durationMs,waitMs | drag,@name,dir|pct%%,durationMs,waitMs | "
+                        "wait,waitMs\n", step_count + 1);
                 return 2;
             }
             total_wait += step_advance_ms(&steps[step_count]);
@@ -341,23 +476,43 @@ int main(int argc, char ** argv)
     for(int i = 0; i < frames; ++i) ui_tick(FRAME_MS);
     for(int i = 0; i < step_count; ++i) {
         const step_t *step = &steps[i];
+        ui_gesture_coords_t coords = { step->x1, step->y1, step->x2, step->y2 };
+        if(step->named) {
+            char err[256];
+            err[0] = '\0';
+            if(ui_resolve_target(step->target, step->dir, step->percent, step->is_drag_pct,
+                                 &coords, err, (int)sizeof(err)) != 0) {
+                fprintf(stderr, "step %d (%s @%s): %s\n",
+                        i + 1, step_type_name(step->type), step->target,
+                        err[0] ? err : "target resolution failed");
+                ui_detach();
+                return 1;
+            }
+        }
         int ok = 0;
         switch(step->type) {
             case STEP_TAP:
-                ok = ui_tap(step->x1, step->y1) == 0;
+                ok = ui_tap(coords.x1, coords.y1) == 0;
                 if(ok) tick_advance(step->wait_ms);
                 break;
             case STEP_LONGPRESS:
-                ok = ui_longpress(step->x1, step->y1, step->hold_ms) == 0;
+                ok = ui_longpress(coords.x1, coords.y1, step->hold_ms) == 0;
                 if(ok) tick_advance(step->wait_ms);
                 break;
             case STEP_SWIPE:
-                ok = ui_swipe(step->x1, step->y1, step->x2, step->y2, step->duration_ms, 0) == 0;
+                ok = ui_swipe(coords.x1, coords.y1, coords.x2, coords.y2, step->duration_ms, 0) == 0;
                 if(ok) tick_advance(step->wait_ms);
                 break;
             case STEP_DRAG:
-                ok = ui_swipe(step->x1, step->y1, step->x2, step->y2,
-                              step->duration_ms, DRAG_SETTLE_MS) == 0;
+                if(step->is_drag_pct && coords.x1 == coords.x2 && coords.y1 == coords.y2) {
+                    /* Slider already at target percent: keep timing consistent without failing. */
+                    ui_wait(step->duration_ms + DRAG_SETTLE_MS);
+                    ok = 1;
+                }
+                else {
+                    ok = ui_swipe(coords.x1, coords.y1, coords.x2, coords.y2,
+                                  step->duration_ms, DRAG_SETTLE_MS) == 0;
+                }
                 if(ok) tick_advance(step->wait_ms);
                 break;
             case STEP_WAIT:
@@ -366,11 +521,17 @@ int main(int argc, char ** argv)
                 break;
         }
         if(!ok) {
-            fprintf(stderr, "cannot inject step %d\n", i + 1);
+            if(step->named) {
+                fprintf(stderr, "cannot inject step %d (%s @%s)\n",
+                        i + 1, step_type_name(step->type), step->target);
+            }
+            else {
+                fprintf(stderr, "cannot inject step %d\n", i + 1);
+            }
             ui_detach();
             return 1;
         }
-        if(capture_tap(step_out, i + 1) != 0) {
+        if(capture_tap(step_out, i + 1, step, &coords) != 0) {
             fprintf(stderr, "cannot write step %d framebuffer\n", i + 1);
             ui_detach();
             return 1;

@@ -255,6 +255,147 @@ test('gesture sequence limit is 32 steps and the total budget includes drag sett
   ], display), /total duration/);
 });
 
+test('parseGesture parses @name gestures with defaults and units', () => {
+  assert.deepEqual(parseGesture('tap:@btn_ok'), {
+    type: 'tap', target: '@btn_ok', waitMs: 0,
+  });
+  assert.deepEqual(parseGesture('tap:@panel.item-1,2f'), {
+    type: 'tap', target: '@panel.item-1', waitFrames: 2, waitMs: 66,
+  });
+  assert.deepEqual(parseGesture('longpress:@btn_reset'), {
+    type: 'longpress', target: '@btn_reset', holdMs: 600, waitMs: 0,
+  });
+  assert.deepEqual(parseGesture('longpress:@btn_reset,12f,50ms'), {
+    type: 'longpress', target: '@btn_reset', holdFrames: 12, holdMs: 396, waitMs: 50,
+  });
+  assert.deepEqual(parseGesture('swipe:@list_items,up'), {
+    type: 'swipe', target: '@list_items', dir: 'up', durationMs: 200, waitMs: 0,
+  });
+  assert.deepEqual(parseGesture('swipe:@list_items,left,6f,1f'), {
+    type: 'swipe', target: '@list_items', dir: 'left', durationFrames: 6, durationMs: 198, waitFrames: 1, waitMs: 33,
+  });
+  assert.deepEqual(parseGesture('drag:@slider_val,20%'), {
+    type: 'drag', target: '@slider_val', percent: 20, durationMs: 330, settleMs: 132, waitMs: 0,
+  });
+  assert.deepEqual(parseGesture('drag:@slider_val,0%,10f,30ms'), {
+    type: 'drag', target: '@slider_val', percent: 0, durationFrames: 10, durationMs: 330, settleMs: 132, waitMs: 30,
+  });
+  assert.deepEqual(parseGesture('drag:@slider_val,100%'), {
+    type: 'drag', target: '@slider_val', percent: 100, durationMs: 330, settleMs: 132, waitMs: 0,
+  });
+  assert.deepEqual(parseGesture('drag:@list_items,down'), {
+    type: 'drag', target: '@list_items', dir: 'down', durationMs: 330, settleMs: 132, waitMs: 0,
+  });
+  assert.deepEqual(parseGesture('drag:@list_items,right,5f,0ms'), {
+    type: 'drag', target: '@list_items', dir: 'right', durationFrames: 5, durationMs: 165, settleMs: 132, waitMs: 0,
+  });
+});
+
+test('parseGesture rejects invalid @name, direction, percent and malformed arg counts', () => {
+  const over64 = `@${'a'.repeat(65)}`;
+  for (const spec of [
+    'tap:@', 'tap:@bad name', 'tap:@a;b', 'tap:@a\nb', `tap:${over64}`,
+    'tap:@btn,10ms,20ms',
+    'longpress:@', 'longpress:@btn,0ms', 'longpress:@btn,10ms,20ms,30ms',
+    'swipe:@list', 'swipe:@list,diagonal', 'swipe:@list,UP', 'swipe:@list,up,0ms',
+    'swipe:@list,up,100ms,10ms,1ms',
+    'drag:@slider', 'drag:@slider,-1%', 'drag:@slider,101%', 'drag:@slider,abc%',
+    'drag:@slider,50.5%', 'drag:@slider,%', 'drag:@slider,sideways', 'drag:@slider,20%,0ms',
+    'drag:@slider,20%,100ms,10ms,1ms',
+  ]) {
+    assert.throws(() => parseGesture(spec), /--gesture/, `expected rejection for ${JSON.stringify(spec)}`);
+  }
+});
+
+test('CLI allows mixing @name and pixel gestures and keeps --tap pixel-only', () => {
+  const mixed = parseArgs([
+    'render',
+    '--gesture', 'tap:@btn_count',
+    '--gesture', 'swipe:10,200,10,60,200ms',
+    '--gesture', 'drag:@slider_val,20%',
+    '--tap', '40,200',
+  ]);
+  assert.equal(validationProblem(mixed.command, mixed.flags, mixed.positionals), null);
+  const steps = interactionSteps(mixed.flags);
+  assert.deepEqual(steps.map((s) => s.type), ['tap', 'swipe', 'drag', 'tap']);
+  assert.equal(steps[0].target, '@btn_count');
+  assert.equal(steps[2].target, '@slider_val');
+  assert.equal(steps[2].percent, 20);
+  assert.equal(steps[3].x, 40);
+
+  const badLegacyTap = parseArgs(['render', '--tap', '@btn_count']);
+  assert.match(
+    validationProblem(badLegacyTap.command, badLegacyTap.flags, badLegacyTap.positionals),
+    /--tap/,
+  );
+
+  // Total duration budget includes @name gestures and drag settle time.
+  const max64 = `@${'z'.repeat(64)}`;
+  assert.equal(normalizeGestures([{ type: 'tap', target: max64 }], display).length, 1);
+  assert.throws(() => normalizeGestures([
+    { type: 'drag', target: '@slider', percent: 20, durationMs: MAX_TOTAL_MS - DRAG_SETTLE_MS + 1 },
+  ], display), /total duration/);
+  assert.throws(() => normalizeGestures([
+    { type: 'wait', waitMs: MAX_TOTAL_MS },
+    { type: 'tap', target: '@btn', waitMs: 1 },
+  ], display), /total duration/);
+});
+
+test('normalizeGestures validates @name API objects and rejects mixed target/pixel fields', () => {
+  assert.deepEqual(normalizeGestures([
+    { type: 'tap', target: '@btn_ok' },
+    { type: 'longpress', target: '@btn_reset', holdFrames: 10 },
+    { type: 'swipe', target: '@list', dir: 'up' },
+    { type: 'drag', target: '@slider', percent: 20 },
+    { type: 'drag', target: '@list', dir: 'down' },
+  ], display), [
+    { type: 'tap', target: '@btn_ok', waitMs: 0 },
+    { type: 'longpress', target: '@btn_reset', holdFrames: 10, holdMs: 330, waitMs: 0 },
+    { type: 'swipe', target: '@list', dir: 'up', durationMs: 200, waitMs: 0 },
+    { type: 'drag', target: '@slider', percent: 20, durationMs: 330, settleMs: 132, waitMs: 0 },
+    { type: 'drag', target: '@list', dir: 'down', durationMs: 330, settleMs: 132, waitMs: 0 },
+  ]);
+
+  for (const gestures of [
+    [{ type: 'tap', target: 'btn_no_at' }],
+    [{ type: 'tap', target: '@btn', x: 1, y: 2 }],
+    [{ type: 'longpress', target: '@btn', x: 1, y: 2 }],
+    [{ type: 'swipe', target: '@list' }],
+    [{ type: 'swipe', target: '@list', dir: 'diag' }],
+    [{ type: 'swipe', target: '@list', dir: 'up', x1: 0, y1: 0, x2: 1, y2: 1 }],
+    [{ type: 'drag', target: '@slider' }],
+    [{ type: 'drag', target: '@slider', dir: 'up', percent: 20 }],
+    [{ type: 'drag', target: '@slider', percent: -1 }],
+    [{ type: 'drag', target: '@slider', percent: 101 }],
+    [{ type: 'drag', target: '@slider', percent: 50.5 }],
+    [{ type: 'drag', target: '@slider', percent: '20%' }],
+    [{ type: 'drag', x1: 0, y1: 0, x2: 10, y2: 10, dir: 'up' }],
+    [{ type: 'drag', x1: 0, y1: 0, x2: 10, y2: 10, percent: 20 }],
+  ]) {
+    assert.throws(() => normalizeGestures(gestures, display), /1:/, JSON.stringify(gestures));
+  }
+});
+
+test('shotGestureArg encodes @name gestures for shot.exe', () => {
+  assert.equal(shotGestureArg({ type: 'tap', target: '@btn_ok', waitMs: 66 }), 'tap,@btn_ok,66');
+  assert.equal(
+    shotGestureArg({ type: 'longpress', target: '@btn_reset', holdMs: 600, waitMs: 100 }),
+    'longpress,@btn_reset,600,100',
+  );
+  assert.equal(
+    shotGestureArg({ type: 'swipe', target: '@list', dir: 'up', durationMs: 200, waitMs: 0 }),
+    'swipe,@list,up,200,0',
+  );
+  assert.equal(
+    shotGestureArg({ type: 'drag', target: '@slider', percent: 20, durationMs: 330, settleMs: 132, waitMs: 50 }),
+    'drag,@slider,20%,330,50',
+  );
+  assert.equal(
+    shotGestureArg({ type: 'drag', target: '@list', dir: 'down', durationMs: 330, settleMs: 132, waitMs: 0 }),
+    'drag,@list,down,330,0',
+  );
+});
+
 test('shotGestureArg encodes the machine formats shot.exe expects', () => {
   assert.equal(shotGestureArg({ type: 'tap', x: 12, y: 34, waitMs: 66 }), 'tap,12,34,66');
   assert.equal(
@@ -410,6 +551,7 @@ test('MCP render_ui exposes the gestures schema and rejects taps+gestures togeth
     assert.equal(gestures.maxItems, MAX_STEPS);
     assert.deepEqual(gestures.items.properties.type.enum, ['tap', 'longpress', 'swipe', 'drag', 'wait']);
     for (const key of [
+      'target', 'dir', 'percent',
       'x', 'y', 'x1', 'y1', 'x2', 'y2',
       'holdFrames', 'holdMs', 'durationFrames', 'durationMs', 'waitFrames', 'waitMs',
     ]) {
