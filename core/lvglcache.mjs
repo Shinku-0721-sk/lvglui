@@ -1,0 +1,611 @@
+// Cross-project cache for precompiled LVGL static libraries (`lvgl.lib`).
+//
+// A cold build compiles ~483 LVGL C files (~13s on MSVC). When two projects
+// (or a fresh rebuild of the same project) share identical LVGL sources,
+// generated `lv_conf.h`, compiler binary, FreeType configuration and LVGL
+// CMake flags, this module reuses the cached `lvgl.lib` through
+// `LVGLUI_PREBUILT_LVGL` in CMakeLists.txt.
+//
+// Safety rules:
+//   - Strong SHA-256 cache key across every ABI/macro/code dimension.
+//   - Concurrent writes and LRU eviction are serialized with `.build-lock`.
+//   - Atomic publish: copy `lvgl.lib.tmp.<pid>` -> hash -> rename `lvgl.lib`
+//     -> write `manifest.json.tmp.<pid>` -> rename `manifest.json` last.
+//   - Hits verify manifest schema, key, file size and recomputed SHA-256; any
+//     mismatch or corruption deletes the entry and returns null (cache miss).
+//   - `LVGLUI_NO_CACHE=1` disables all reads and writes.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+
+import { acquireBuildLock } from './buildlock.mjs';
+import { hashFileList, hashLvglSources, walkFiles } from './buildstamp.mjs';
+import { cacheDirectory, cacheDisabled } from './envcache.mjs';
+
+export const LVGL_CACHE_SCHEMA = 'lvgl-lib-cache-v1';
+export const LVGL_CACHE_RECIPE = 1;
+export const LVGL_CACHE_SUBDIR = 'lvgl-lib';
+export const DEFAULT_MAX_ENTRIES = 4;
+export const DEFAULT_MAX_BYTES = 160 * 1024 * 1024;
+
+const KEY_RE = /^[0-9a-f]{64}$/;
+const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
+const LVGL_SECTION_START = '# ---- LVGL 静态库';
+const LVGL_SECTION_END = '# ---- 界面';
+const FREETYPE_START = 'if(LVGLUI_FREETYPE)';
+const HEADER_EXTS = new Set(['.h', '.hpp']);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function text(value) {
+  return typeof value === 'string' ? value : '';
+}
+
+function formatLvglVersion(value) {
+  if (typeof value === 'string') return value.trim();
+  if (isPlainObject(value)
+    && Number.isInteger(value.major)
+    && Number.isInteger(value.minor)
+    && Number.isInteger(value.patch)) {
+    return `${value.major}.${value.minor}.${value.patch}`;
+  }
+  return '';
+}
+
+function sha256Text(value) {
+  return createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+function sha256File(filePath) {
+  const hash = createHash('sha256');
+  const buf = Buffer.allocUnsafe(1024 * 1024);
+  const fd = fs.openSync(filePath, 'r');
+  let size = 0;
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+      size += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { sha256: hash.digest('hex'), size };
+}
+
+function normalizePath(value) {
+  const resolved = path.resolve(String(value));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function normalizeOptionalPath(value) {
+  return typeof value === 'string' && value.trim() !== '' ? normalizePath(value) : '';
+}
+
+function statFileOrNull(filePath, statSync = fs.statSync) {
+  if (typeof filePath !== 'string' || filePath.trim() === '') return null;
+  try {
+    const st = statSync(filePath);
+    if (!st || !st.isFile()) return null;
+    if (!Number.isFinite(st.size) || !Number.isFinite(st.mtimeMs)) return null;
+    return { size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+/** Subdirectory under the user-level cache root holding precompiled `lvgl.lib` entries. */
+export function lvglCacheDirectory(env = process.env, options = {}) {
+  if (typeof options?.cacheDir === 'string' && options.cacheDir.trim() !== '') {
+    return path.resolve(options.cacheDir);
+  }
+  return path.join(cacheDirectory(env), LVGL_CACHE_SUBDIR);
+}
+
+/** Maximum number of cached `lvgl.lib` entries (`LVGLUI_LVGL_CACHE_MAX_ENTRIES` override). */
+export function maxCacheEntries(env = process.env, options = {}) {
+  if (Number.isInteger(options?.maxEntries) && options.maxEntries > 0) {
+    return options.maxEntries;
+  }
+  const raw = env?.LVGLUI_LVGL_CACHE_MAX_ENTRIES;
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_MAX_ENTRIES;
+}
+
+/** Maximum total bytes retained by the cache. */
+export function maxCacheBytes(env = process.env, options = {}) {
+  if (Number.isFinite(options?.maxBytes) && options.maxBytes > 0) {
+    return options.maxBytes;
+  }
+  const raw = env?.LVGLUI_LVGL_CACHE_MAX_BYTES;
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_MAX_BYTES;
+}
+
+function getEnvValue(envObj, key) {
+  if (!isPlainObject(envObj)) return '';
+  if (typeof envObj[key] === 'string') return envObj[key];
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(envObj)) {
+    if (k.toLowerCase() === lower && typeof v === 'string') return v;
+  }
+  return '';
+}
+
+/**
+ * Resolve `cl.exe` from an explicit path or from `PATH` in `compilerEnv` / `env`.
+ * Returns null when `cl.exe` cannot be found on disk.
+ */
+export function resolveClPath(options = {}) {
+  const existsSync = typeof options.existsSync === 'function' ? options.existsSync : fs.existsSync;
+  if (typeof options.clPath === 'string' && options.clPath.trim() !== '') {
+    const candidate = path.resolve(options.clPath);
+    try {
+      return existsSync(candidate) ? candidate : null;
+    } catch {
+      return null;
+    }
+  }
+  const pathValue = getEnvValue(options.compilerEnv, 'PATH') || getEnvValue(options.env, 'PATH');
+  if (!pathValue) return null;
+  const sep = process.platform === 'win32' ? ';' : path.delimiter;
+  const exe = process.platform === 'win32' ? 'cl.exe' : 'cl';
+  for (const rawEntry of pathValue.split(sep)) {
+    const dir = rawEntry.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    const candidate = path.join(dir, exe);
+    try {
+      if (existsSync(candidate)) return path.resolve(candidate);
+    } catch {
+      // Unreadable PATH entry: keep scanning.
+    }
+  }
+  return null;
+}
+
+/**
+ * Digest the CMake instructions that affect the compiled `lvgl` static library
+ * (FreeType discovery block + `lvgl` target flags/definitions). Falls back to
+ * hashing the full `CMakeLists.txt` when the section markers are absent.
+ */
+export function lvglCmakeDigest(toolDir) {
+  const cmakePath = path.join(path.resolve(String(toolDir)), 'CMakeLists.txt');
+  const content = fs.readFileSync(cmakePath, 'utf8').replace(/\r\n/g, '\n');
+
+  const parts = [];
+  const ftStart = content.indexOf(FREETYPE_START);
+  if (ftStart >= 0) {
+    const ftEnd = content.indexOf('\nendif()', ftStart);
+    if (ftEnd >= 0) parts.push(content.slice(ftStart, ftEnd + '\nendif()'.length));
+  }
+  const lvglStart = content.indexOf(LVGL_SECTION_START);
+  const lvglEnd = content.indexOf(LVGL_SECTION_END);
+  if (lvglStart >= 0 && lvglEnd > lvglStart) {
+    parts.push(content.slice(lvglStart, lvglEnd));
+  }
+
+  const cStdMatch = content.match(/^set\(CMAKE_C_STANDARD\s+[^\n)]+\)/m);
+  if (cStdMatch) parts.push(cStdMatch[0]);
+
+  return sha256Text(parts.length > 0 ? parts.join('\n---\n') : content);
+}
+
+function freetypeFingerprint(freetype, freetypeDir) {
+  if (!freetype) return { enabled: false, dir: '', fingerprint: '' };
+  const dir = typeof freetypeDir === 'string' && freetypeDir.trim() !== ''
+    ? path.resolve(freetypeDir)
+    : '';
+  if (!dir) return { enabled: true, dir: '', fingerprint: 'system' };
+
+  const includeDir = path.join(dir, 'include');
+  try {
+    const st = fs.statSync(includeDir);
+    if (st.isDirectory()) {
+      const entries = [];
+      walkFiles(includeDir, 'include', HEADER_EXTS, entries);
+      const hashed = hashFileList(entries);
+      return {
+        enabled: true,
+        dir: normalizePath(dir),
+        fingerprint: sha256Text(`include:${hashed.count}:${hashed.hash}`),
+      };
+    }
+  } catch {
+    // Fall through to directory-level stat.
+  }
+
+  try {
+    const st = fs.statSync(dir);
+    return {
+      enabled: true,
+      dir: normalizePath(dir),
+      fingerprint: sha256Text(`dir:${st.size}:${st.mtimeMs}`),
+    };
+  } catch {
+    return { enabled: true, dir: normalizePath(dir), fingerprint: 'missing' };
+  }
+}
+
+/**
+ * Compute the strong SHA-256 cache key for a precompiled `lvgl.lib`.
+ *
+ * Returns `null` when any required input (LVGL sources, `lv_conf.h`, `cl.exe`,
+ * or `CMakeLists.txt`) cannot be read or verified, so callers never alias two
+ * different builds under an incomplete key.
+ *
+ * @param {object} inputs
+ * @param {string} inputs.lvglDir
+ * @param {string} inputs.lvConfPath
+ * @param {string} inputs.toolDir
+ * @param {string} [inputs.vcvars]
+ * @param {string} [inputs.buildType='Release']
+ * @param {string} [inputs.arch='x64']
+ * @param {boolean} [inputs.freetype=false]
+ * @param {string} [inputs.freetypeDir='']
+ * @param {object} [options]
+ * @param {object} [options.env]
+ * @param {object} [options.compilerEnv]
+ * @param {string} [options.clPath]
+ * @param {Function} [options.statSync]
+ * @param {Function} [options.existsSync]
+ * @returns {{key: string, payload: object} | null}
+ */
+export function computeLvglCacheKey(inputs, options = {}) {
+  if (!isPlainObject(inputs)) return null;
+  const lvglDir = typeof inputs.lvglDir === 'string' && inputs.lvglDir.trim() !== ''
+    ? path.resolve(inputs.lvglDir)
+    : '';
+  const lvConfPath = typeof inputs.lvConfPath === 'string' && inputs.lvConfPath.trim() !== ''
+    ? path.resolve(inputs.lvConfPath)
+    : '';
+  const toolDir = typeof inputs.toolDir === 'string' && inputs.toolDir.trim() !== ''
+    ? path.resolve(inputs.toolDir)
+    : '';
+  if (!lvglDir || !lvConfPath || !toolDir) return null;
+
+  const statSync = typeof options.statSync === 'function' ? options.statSync : fs.statSync;
+  const env = isPlainObject(options.env) ? options.env : process.env;
+  const compilerEnv = isPlainObject(options.compilerEnv) ? options.compilerEnv : env;
+
+  const clPath = resolveClPath({ ...options, env, compilerEnv });
+  if (!clPath) return null;
+  const clStat = statFileOrNull(clPath, statSync);
+  if (!clStat) return null;
+
+  const vcvarsPath = typeof inputs.vcvars === 'string' && inputs.vcvars.trim() !== ''
+    ? path.resolve(inputs.vcvars)
+    : '';
+  const vcvarsStat = vcvarsPath ? statFileOrNull(vcvarsPath, statSync) : null;
+
+  let lvglInfo;
+  let lvConfSha256;
+  let cmakeDigest;
+  let ftInfo;
+  try {
+    lvglInfo = hashLvglSources(lvglDir);
+    lvConfSha256 = createHash('sha256').update(fs.readFileSync(lvConfPath)).digest('hex');
+    cmakeDigest = lvglCmakeDigest(toolDir);
+    ftInfo = freetypeFingerprint(Boolean(inputs.freetype), inputs.freetypeDir);
+  } catch {
+    return null;
+  }
+
+  const buildType = text(inputs.buildType) || 'Release';
+  const arch = text(inputs.arch) || 'x64';
+  const cflags = getEnvValue(compilerEnv, 'CFLAGS');
+
+  const payload = {
+    schema: LVGL_CACHE_SCHEMA,
+    recipe: LVGL_CACHE_RECIPE,
+    lvglSourcesHash: lvglInfo.hash,
+    lvglSourcesCount: lvglInfo.count,
+    lvConfSha256,
+    compiler: {
+      clPath: normalizePath(clPath),
+      clSize: clStat.size,
+      clMtimeMs: clStat.mtimeMs,
+      vcvarsPath: vcvarsStat ? normalizeOptionalPath(vcvarsPath) : '',
+      vcvarsSize: vcvarsStat?.size ?? 0,
+      vcvarsMtimeMs: vcvarsStat?.mtimeMs ?? 0,
+      arch,
+      buildType,
+      platform: process.platform,
+      cflags,
+    },
+    features: ftInfo,
+    cmakeLvglDigest: cmakeDigest,
+  };
+
+  const key = sha256Text(JSON.stringify(payload));
+  return { key, payload };
+}
+
+function entryPaths(cacheRoot, key) {
+  const entryDir = path.join(cacheRoot, key);
+  return {
+    entryDir,
+    libPath: path.join(entryDir, 'lvgl.lib'),
+    manifestPath: path.join(entryDir, 'manifest.json'),
+  };
+}
+
+function isValidManifest(manifest, key) {
+  if (!isPlainObject(manifest)) return false;
+  if (manifest.schema !== LVGL_CACHE_SCHEMA) return false;
+  if (manifest.key !== key) return false;
+  if (typeof manifest.sha256 !== 'string' || !KEY_RE.test(manifest.sha256)) return false;
+  if (!Number.isInteger(manifest.size) || manifest.size <= 0) return false;
+  if (!Number.isFinite(manifest.createdAt) || manifest.createdAt <= 0) return false;
+  if (!Number.isFinite(manifest.lastUsedAt) || manifest.lastUsedAt <= 0) return false;
+  return true;
+}
+
+function removeEntrySafe(entryDir) {
+  try {
+    fs.rmSync(entryDir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+function writeManifestAtomic(manifestPath, manifest) {
+  const tmp = `${manifestPath}.tmp.${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, manifestPath);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/**
+ * Look up and strictly verify a cached `lvgl.lib` entry.
+ *
+ * Returns null on miss, disabled cache, or corrupt entry (after removing the
+ * corrupt entry directory). On hit, refreshes `lastUsedAt` best-effort.
+ */
+export function lookupLvglCache(key, options = {}) {
+  const env = isPlainObject(options.env) ? options.env : process.env;
+  if (options.noCache === true || cacheDisabled(env)) return null;
+  if (typeof key !== 'string' || !KEY_RE.test(key)) return null;
+
+  const cacheRoot = lvglCacheDirectory(env, options);
+  const { entryDir, libPath, manifestPath } = entryPaths(cacheRoot, key);
+  if (!fs.existsSync(entryDir)) return null;
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch {
+    removeEntrySafe(entryDir);
+    return null;
+  }
+  if (!isValidManifest(manifest, key)) {
+    removeEntrySafe(entryDir);
+    return null;
+  }
+
+  let st;
+  try {
+    st = fs.statSync(libPath);
+  } catch {
+    removeEntrySafe(entryDir);
+    return null;
+  }
+  if (!st.isFile() || st.size !== manifest.size) {
+    removeEntrySafe(entryDir);
+    return null;
+  }
+
+  let actual;
+  try {
+    actual = sha256File(libPath);
+  } catch {
+    removeEntrySafe(entryDir);
+    return null;
+  }
+  if (actual.size !== manifest.size || actual.sha256 !== manifest.sha256) {
+    removeEntrySafe(entryDir);
+    return null;
+  }
+
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const updated = { ...manifest, lastUsedAt: now };
+  try {
+    writeManifestAtomic(manifestPath, updated);
+  } catch {
+    // Concurrent access on lastUsedAt update must not turn a valid hit into a miss.
+  }
+
+  return {
+    key,
+    entryDir,
+    libPath,
+    manifestPath,
+    manifest: updated,
+  };
+}
+
+/**
+ * Remove a cached `lvgl.lib` entry (used when a hit fails to build/link).
+ */
+export function invalidateLvglCache(key, options = {}) {
+  const env = isPlainObject(options.env) ? options.env : process.env;
+  if (typeof key !== 'string' || !KEY_RE.test(key)) return false;
+  const cacheRoot = lvglCacheDirectory(env, options);
+  const { entryDir } = entryPaths(cacheRoot, key);
+  try {
+    if (!fs.existsSync(entryDir)) return false;
+    fs.rmSync(entryDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Evict oldest entries (by `lastUsedAt`) until entry count and total byte
+ * size stay within limits. Caller should hold the cache directory lock.
+ */
+export function pruneLvglCache(cacheRoot, options = {}) {
+  const env = isPlainObject(options.env) ? options.env : process.env;
+  const maxEntries = maxCacheEntries(env, options);
+  const maxBytes = maxCacheBytes(env, options);
+  const keepKey = typeof options.keepKey === 'string' && KEY_RE.test(options.keepKey)
+    ? options.keepKey
+    : null;
+  const evicted = [];
+
+  let dirents;
+  try {
+    dirents = fs.readdirSync(cacheRoot, { withFileTypes: true });
+  } catch {
+    return evicted;
+  }
+
+  const valid = [];
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory() || !KEY_RE.test(dirent.name)) continue;
+    const { entryDir, libPath, manifestPath } = entryPaths(cacheRoot, dirent.name);
+    let manifest;
+    let st;
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      st = fs.statSync(libPath);
+    } catch {
+      if (dirent.name !== keepKey) {
+        removeEntrySafe(entryDir);
+        evicted.push(dirent.name);
+      }
+      continue;
+    }
+    if (!isValidManifest(manifest, dirent.name) || !st.isFile() || st.size !== manifest.size) {
+      if (dirent.name !== keepKey) {
+        removeEntrySafe(entryDir);
+        evicted.push(dirent.name);
+      }
+      continue;
+    }
+    valid.push({
+      key: dirent.name,
+      dir: entryDir,
+      size: st.size,
+      lastUsedAt: manifest.lastUsedAt,
+      createdAt: manifest.createdAt,
+    });
+  }
+
+  valid.sort((a, b) => {
+    if (a.lastUsedAt !== b.lastUsedAt) return a.lastUsedAt - b.lastUsedAt;
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  });
+
+  let totalBytes = valid.reduce((sum, entry) => sum + entry.size, 0);
+  let remaining = valid.length;
+
+  for (const entry of valid) {
+    if (remaining <= maxEntries && totalBytes <= maxBytes) break;
+    if (entry.key === keepKey) continue;
+    removeEntrySafe(entry.dir);
+    evicted.push(entry.key);
+    remaining -= 1;
+    totalBytes -= entry.size;
+  }
+
+  return evicted;
+}
+
+/**
+ * Atomically publish a compiled `lvgl.lib` into the shared cache under lock
+ * and run LRU eviction. Manifest is renamed last so readers never observe a
+ * partially written entry.
+ */
+export function storeLvglCache(key, sourceLibPath, meta = {}, options = {}) {
+  const env = isPlainObject(options.env) ? options.env : process.env;
+  if (options.noCache === true || cacheDisabled(env)) {
+    return { ok: false, reason: 'disabled' };
+  }
+  if (typeof key !== 'string' || !KEY_RE.test(key)) {
+    return { ok: false, reason: 'invalid-key' };
+  }
+  if (typeof sourceLibPath !== 'string' || sourceLibPath.trim() === '') {
+    return { ok: false, reason: 'missing-source' };
+  }
+  const sourceStat = statFileOrNull(sourceLibPath);
+  if (!sourceStat || sourceStat.size <= 0) {
+    return { ok: false, reason: 'invalid-source' };
+  }
+
+  const cacheRoot = lvglCacheDirectory(env, options);
+  let lock;
+  try {
+    lock = acquireBuildLock(cacheRoot, {
+      timeoutMs: Number.isFinite(options.lockTimeoutMs) ? options.lockTimeoutMs : DEFAULT_LOCK_TIMEOUT_MS,
+      purpose: 'lvgl-cache',
+    });
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  }
+  if (!lock.ok) {
+    return { ok: false, reason: 'busy' };
+  }
+
+  const { entryDir, libPath, manifestPath } = entryPaths(cacheRoot, key);
+  const libTmp = path.join(entryDir, `lvgl.lib.tmp.${process.pid}`);
+  const manifestTmp = path.join(entryDir, `manifest.json.tmp.${process.pid}`);
+
+  try {
+    fs.mkdirSync(entryDir, { recursive: true });
+    fs.copyFileSync(sourceLibPath, libTmp);
+    const { sha256, size } = sha256File(libTmp);
+    if (size <= 0) {
+      throw new Error('copied lvgl.lib is empty');
+    }
+
+    fs.renameSync(libTmp, libPath);
+
+    const now = Number.isFinite(options.now) ? options.now : Date.now();
+    const manifest = {
+      schema: LVGL_CACHE_SCHEMA,
+      key,
+      sha256,
+      size,
+      createdAt: now,
+      lastUsedAt: now,
+      lvglVersion: formatLvglVersion(meta?.lvglVersion),
+    };
+    fs.writeFileSync(manifestTmp, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    fs.renameSync(manifestTmp, manifestPath);
+
+    const evicted = pruneLvglCache(cacheRoot, { ...options, env, keepKey: key });
+    return {
+      ok: true,
+      key,
+      entryDir,
+      libPath,
+      manifestPath,
+      size,
+      sha256,
+      manifest,
+      evicted,
+    };
+  } catch (e) {
+    try { fs.unlinkSync(libTmp); } catch { /* ignore */ }
+    try { fs.unlinkSync(manifestTmp); } catch { /* ignore */ }
+    return { ok: false, reason: e.message };
+  } finally {
+    lock.release();
+  }
+}

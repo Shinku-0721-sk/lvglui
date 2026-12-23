@@ -30,6 +30,12 @@ import {
   resolveVcvarsEnv,
   saveCachedVcvarsEnv,
 } from './envcache.mjs';
+import {
+  computeLvglCacheKey,
+  invalidateLvglCache,
+  lookupLvglCache,
+  storeLvglCache,
+} from './lvglcache.mjs';
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const DEFAULT_TARGETS = ['ui', 'shot', 'preview'];
@@ -49,6 +55,7 @@ const CMakeEntries = [
   ['LVGLUI_FONT_PATH', 'fontPath', 'FILEPATH'],
   ['LVGLUI_HAS_PAGES', 'hasPages', 'BOOL'],
   ['LVGLUI_PORT_INCLUDE', 'portInclude', 'PATH'],
+  ['LVGLUI_PREBUILT_LVGL', 'prebuiltLvgl', 'FILEPATH'],
   // Release keeps /debug and /INCREMENTAL out of the link, avoiding the PDB /
   // ILK cost on the first run of every freshly linked shot.exe. Recorded in
   // the CMake cache so a pre-1.1.1 Debug cache is treated as stale and rebuilt
@@ -90,7 +97,7 @@ function requiredDimension(ctx, field, value) {
 }
 
 // Parse the public `ctx` shape once; every failure here is a programmer error.
-function readCtx(ctx) {
+function readCtx(ctx, options = {}) {
   if (!isPlainObject(ctx)) throw new Error('writeBuildScript: ctx must be an object');
 
   const toolDir = requiredText(ctx, 'toolDir', ctx.toolDir);
@@ -134,6 +141,13 @@ function readCtx(ctx) {
   if (portInclude !== '' && (portInclude.includes('"') || portInclude.includes('\r') || portInclude.includes('\n'))) {
     throw new Error('writeBuildScript: ctx.portInclude must not contain quotes or newlines');
   }
+  const rawPrebuilt = typeof options.prebuiltLvgl === 'string'
+    ? options.prebuiltLvgl
+    : (typeof ctx.prebuiltLvgl === 'string' ? ctx.prebuiltLvgl : '');
+  const prebuiltLvgl = rawPrebuilt.trim() !== '' ? path.resolve(rawPrebuilt) : '';
+  if (prebuiltLvgl !== '' && (prebuiltLvgl.includes('"') || prebuiltLvgl.includes('\r') || prebuiltLvgl.includes('\n') || prebuiltLvgl.includes('%'))) {
+    throw new Error('writeBuildScript: prebuiltLvgl must not contain quotes, "%" or newlines');
+  }
 
   return {
     toolDir,
@@ -150,6 +164,7 @@ function readCtx(ctx) {
     fontPath,
     hasPages,
     portInclude,
+    prebuiltLvgl,
     buildType: CMAKE_BUILD_TYPE,
     vcvars,
     cmake,
@@ -213,6 +228,7 @@ function cacheValues(values, buildDir) {
     fontPath: values.fontPath,
     hasPages: values.hasPages ? 'ON' : 'OFF',
     portInclude: values.portInclude,
+    prebuiltLvgl: values.prebuiltLvgl ?? '',
     buildType: values.buildType ?? CMAKE_BUILD_TYPE,
   };
 }
@@ -229,8 +245,8 @@ function renderCache(values, buildDir) {
  * The exact lvglui.cmake text the current context will write. Used by the
  * Fast Skip fingerprint without touching disk.
  */
-export function expectedCacheScript(ctx) {
-  const values = readCtx(ctx);
+export function expectedCacheScript(ctx, options = {}) {
+  const values = readCtx(ctx, options);
   return renderCache(values, values.buildDir);
 }
 
@@ -294,8 +310,82 @@ function text(value) {
  *   absolute generated paths plus whether the stale-cache check cleared the
  *   CMake cache and whether lvglui.cmake content changed
  */
-export function writeBuildScript(ctx) {
-  const values = readCtx(ctx);
+function readCacheEntry(buildDir, key) {
+  const cacheFile = path.join(buildDir, 'CMakeCache.txt');
+  let content;
+  try {
+    content = fs.readFileSync(cacheFile, 'utf8');
+  } catch {
+    return null;
+  }
+  const match = content.match(new RegExp(`^${key}:[^=]+=(.*)$`, 'm'));
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * Read the `LVGLUI_PREBUILT_LVGL` path configured for `buildDir` (checking
+ * `lvglui.cmake` first, then `CMakeCache.txt`). Returns `''` when absent.
+ */
+export function readConfiguredPrebuiltLvgl(buildDir) {
+  if (typeof buildDir !== 'string' || buildDir === '') return '';
+  const resolved = path.resolve(buildDir);
+  try {
+    const script = fs.readFileSync(path.join(resolved, 'lvglui.cmake'), 'utf8');
+    const match = script.match(/^set\(LVGLUI_PREBUILT_LVGL "(.*)" CACHE FILEPATH ""\)$/m);
+    if (match) return match[1].trim();
+  } catch {
+    // Fall back to CMakeCache.txt when lvglui.cmake is absent.
+  }
+  const cached = readCacheEntry(resolved, 'LVGLUI_PREBUILT_LVGL');
+  return cached ?? '';
+}
+
+function isCmakeCacheStale(buildDir, values, options = {}) {
+  const cacheFile = path.join(buildDir, 'CMakeCache.txt');
+  if (!fs.existsSync(cacheFile)) return false;
+  const content = fs.readFileSync(cacheFile, 'utf8');
+
+  const value = (key) => {
+    const match = content.match(new RegExp(`^${key}:[^=]+=(.*)$`, 'm'));
+    return match ? match[1].trim() : null;
+  };
+  const samePath = (actual, expected) => {
+    if (actual === null) return true;
+    if (actual === '' || expected === '') return actual === expected;
+    return path.resolve(actual).toLowerCase() === path.resolve(expected).toLowerCase();
+  };
+  const sameValue = (actual, expected) => actual === null || actual === expected;
+  const PATH_TYPES = new Set(['PATH', 'FILEPATH']);
+  const ignore = options.ignoreKeys instanceof Set
+    ? options.ignoreKeys
+    : new Set(Array.isArray(options.ignoreKeys) ? options.ignoreKeys : []);
+
+  const mapped = cacheValues(values, values.buildDir);
+  if (!samePath(value('CMAKE_HOME_DIRECTORY'), values.toolDir)) return true;
+  for (const [name, key, type] of CMakeEntries) {
+    if (ignore.has(name)) continue;
+    const actual = value(name);
+    const same = PATH_TYPES.has(type) ? samePath : sameValue;
+    // A missing entry means the cache predates this variable; -C cannot set
+    // it once the cache exists, so treat it as stale and reconfigure.
+    if (actual === null || !same(actual, mapped[key])) return true;
+  }
+  return false;
+}
+
+export function writeBuildScript(ctx, options = {}) {
+  let effectiveOptions = options;
+  const hasExplicitPrebuilt = typeof options?.prebuiltLvgl === 'string' || typeof ctx?.prebuiltLvgl === 'string';
+  if (!hasExplicitPrebuilt && typeof ctx?.buildDir === 'string' && ctx.buildDir !== '') {
+    // Legacy callers (CLI `build`, MCP `build_ui`) call writeBuildScript()
+    // before buildHost() resolves the LVGL cache; keep an existing valid
+    // prebuilt path intact instead of wiping a warm CMake cache prematurely.
+    const existing = readCacheEntry(path.resolve(ctx.buildDir), 'LVGLUI_PREBUILT_LVGL');
+    if (existing && existing !== '' && fs.existsSync(existing)) {
+      effectiveOptions = { ...options, prebuiltLvgl: existing };
+    }
+  }
+  const values = readCtx(ctx, effectiveOptions);
   const cacheScript = path.join(values.buildDir, 'lvglui.cmake');
   const script = path.join(values.buildDir, 'build.cmd');
 
@@ -308,40 +398,12 @@ export function writeBuildScript(ctx) {
 
 // A checkout moved or cloned keeps the same relative .lvglui/build path, but
 // CMakeCache.txt records the old tool source directory. Changing lvglui.json
-// (uiDir/entry/font/lvgl) or CMAKE_BUILD_TYPE (an old Debug cache) also leaves
-// values that -C cannot override after the first configure. Clear only
-// generated CMake/Ninja state when any of those inputs differs; keep lv_conf.h
-// (written before buildHost) and the build log.
+// (uiDir/entry/font/lvgl), LVGLUI_PREBUILT_LVGL or CMAKE_BUILD_TYPE (an old
+// Debug cache) also leaves values that -C cannot override after the first
+// configure. Clear only generated CMake/Ninja state when any of those inputs
+// differs; keep lv_conf.h (written before buildHost) and the build log.
 function clearStaleCmakeCache(buildDir, values) {
-  const cacheFile = path.join(buildDir, 'CMakeCache.txt');
-  if (!fs.existsSync(cacheFile)) return false;
-  const text = fs.readFileSync(cacheFile, 'utf8');
-
-  const value = (key) => {
-    const match = text.match(new RegExp(`^${key}:[^=]+=(.*)$`, 'm'));
-    return match ? match[1].trim() : null;
-  };
-  const samePath = (actual, expected) =>
-    actual === null || path.resolve(actual).toLowerCase() === path.resolve(expected).toLowerCase();
-  const sameValue = (actual, expected) => actual === null || actual === expected;
-  const PATH_TYPES = new Set(['PATH', 'FILEPATH']);
-
-  const mapped = cacheValues(values, values.buildDir);
-  let stale = !samePath(value('CMAKE_HOME_DIRECTORY'), values.toolDir);
-  if (!stale) {
-    for (const [name, key, type] of CMakeEntries) {
-      const actual = value(name);
-      const same = PATH_TYPES.has(type) ? samePath : sameValue;
-      // A missing entry means the cache predates this variable; -C cannot set
-      // it once the cache exists, so treat it as stale and reconfigure.
-      if (actual === null || !same(actual, mapped[key])) {
-        stale = true;
-        break;
-      }
-    }
-  }
-
-  if (!stale) return false;
+  if (!isCmakeCacheStale(buildDir, values)) return false;
 
   for (const name of [
     'CMakeCache.txt',
@@ -471,9 +533,10 @@ export function buildHost(ctx, options = {}) {
   // build; the Fast Skip mtime guard requires inputs to be strictly older.
   const buildStartedAt = Date.now();
 
-  let prepared;
+  // Validate ctx before touching lv_conf.h or build state.
+  let baseValues;
   try {
-    prepared = writeBuildScript(ctx);
+    baseValues = readCtx(ctx, { prebuiltLvgl: '' });
   } catch (e) {
     return {
       ok: false,
@@ -488,7 +551,9 @@ export function buildHost(ctx, options = {}) {
   // CMake refuses to configure without lv_conf.h. Preparing it at this seam
   // keeps every caller (CLI `build`, MCP `build_ui`, render, preview) working
   // on a cold start; ensureLvConf writes through writeIfChanged, so a warm
-  // project keeps the same mtime and does not trigger a mass rebuild.
+  // project keeps the same mtime and does not trigger a mass rebuild. Preparing
+  // it before cache lookup guarantees the prebuilt lvgl.lib key hashes the
+  // exact lv_conf.h that this build will consume.
   if (typeof ctx?.lvConfPath === 'string' && ctx.lvConfPath !== '') {
     try {
       ensureLvConf(ctx);
@@ -504,15 +569,10 @@ export function buildHost(ctx, options = {}) {
     }
   }
 
-  const buildDir = path.dirname(prepared.script);
+  const buildDir = baseValues.buildDir;
   const logPath = path.join(buildDir, 'build.log');
   const tmpDir = path.join(buildDir, 'tmp');
-  let values = null;
-  try {
-    values = readCtx(ctx);
-  } catch {
-    // writeBuildScript already validated ctx; keep values null defensively.
-  }
+  const noCache = cacheDisabled(env);
 
   const runOptionsBase = {
     cwd: buildDir,
@@ -534,42 +594,111 @@ export function buildHost(ctx, options = {}) {
       return { stdout: '', stderr: e.message, exitCode: null, spawnError: true };
     }
   };
-  const scriptCommandDisplay = `cmd.exe /c "${prepared.script}"`;
-  const runScript = () => {
-    const result = runChild('cmd.exe', ['/c', prepared.script], runOptionsBase);
-    result.display = scriptCommandDisplay;
-    return result;
-  };
 
-  let stdout = '';
-  let stderr = '';
-  let exitCode = null;
-  let ok = false;
-  let logText = '';
-  let handledDirect = false;
-  let configureStamp = null;
-  let configureStampPresent = false;
-  if (values) {
-    try {
-      const cacheText = renderCache(values, values.buildDir);
-      configureStamp = computeConfigureStamp(values, ctx, cacheText);
-    } catch {
-      configureStamp = null;
-    }
-  }
-
-  if (values && process.platform === 'win32') {
-    const snapshot = resolveVcvarsEnv(values.vcvars, {
+  let snapshot = null;
+  if (process.platform === 'win32') {
+    snapshot = resolveVcvarsEnv(baseValues.vcvars, {
       env,
       run: injectedRun ?? undefined,
       tmpDir,
     });
-    if (snapshot.ok) {
-      handledDirect = true;
-      const cacheText = renderCache(values, values.buildDir);
-      const configureNeeded = forceConfigure
-        || prepared.cacheCleared
-        || prepared.cacheChanged
+  }
+
+  // Decide whether to use a shared precompiled `lvgl.lib`.
+  // - Disabled (`LVGLUI_NO_CACHE=1`): skip cache reads and writes.
+  // - Warm local build (existing `lvgl.lib` + `build.ninja` + matching cache):
+  //   keep building locally without touching the cache or reconfiguring.
+  // - Cold build, stale cache, or existing prebuilt build: compute the strong
+  //   cache key (which hashes the current `lv_conf.h`, LVGL sources, compiler
+  //   binary and FreeType config) and look it up.
+  const localLvglLib = path.join(buildDir, 'lvgl.lib');
+  const lvConfPath = typeof ctx?.lvConfPath === 'string' && ctx.lvConfPath !== ''
+    ? path.resolve(ctx.lvConfPath)
+    : path.join(buildDir, 'lv_conf.h');
+  let prebuiltLvgl = '';
+  let cacheKey = null;
+  let cacheStatus = 'skip';
+
+  if (noCache) {
+    cacheStatus = 'disabled';
+  } else if (snapshot && snapshot.ok) {
+    const hasBuildNinja = fs.existsSync(path.join(buildDir, 'build.ninja'));
+    const existingPrebuilt = readCacheEntry(buildDir, 'LVGLUI_PREBUILT_LVGL');
+    const otherStale = isCmakeCacheStale(buildDir, baseValues, {
+      ignoreKeys: ['LVGLUI_PREBUILT_LVGL'],
+    });
+    const isWarmLocal = !forceConfigure
+      && hasBuildNinja
+      && !otherStale
+      && existingPrebuilt === ''
+      && fs.existsSync(localLvglLib);
+
+    if (isWarmLocal) {
+      cacheStatus = 'warm-local';
+    } else {
+      const keyResult = computeLvglCacheKey({
+        lvglDir: baseValues.lvglDir,
+        lvConfPath,
+        toolDir: baseValues.toolDir,
+        vcvars: baseValues.vcvars,
+        buildType: baseValues.buildType,
+        arch: 'x64',
+        freetype: baseValues.freetype,
+        freetypeDir: baseValues.freetypeDir,
+      }, {
+        env,
+        compilerEnv: snapshot.env,
+      });
+      if (keyResult) {
+        cacheKey = keyResult.key;
+        const hit = lookupLvglCache(cacheKey, { env });
+        if (hit) {
+          prebuiltLvgl = hit.libPath;
+          cacheStatus = 'hit';
+        } else {
+          cacheStatus = 'miss';
+        }
+      }
+    }
+  }
+
+  let prepared;
+  try {
+    prepared = writeBuildScript(ctx, { prebuiltLvgl });
+  } catch (e) {
+    return {
+      ok: false,
+      exitCode: null,
+      durationMs: elapsed(),
+      stdout: '',
+      stderr: e.message,
+      logPath: null,
+    };
+  }
+
+  let values = readCtx(ctx, { prebuiltLvgl });
+
+  const runBuildAttempt = (attemptPrepared, attemptValues, attemptForceConfigure) => {
+    const scriptCommandDisplay = `cmd.exe /c "${attemptPrepared.script}"`;
+    const runScript = () => {
+      const result = runChild('cmd.exe', ['/c', attemptPrepared.script], runOptionsBase);
+      result.display = scriptCommandDisplay;
+      return result;
+    };
+
+    let configureStamp = null;
+    let configureStampPresent = false;
+    try {
+      const cacheText = renderCache(attemptValues, attemptValues.buildDir);
+      configureStamp = computeConfigureStamp(attemptValues, ctx, cacheText);
+    } catch {
+      configureStamp = null;
+    }
+
+    if (snapshot && snapshot.ok) {
+      const configureNeeded = attemptForceConfigure
+        || attemptPrepared.cacheCleared
+        || attemptPrepared.cacheChanged
         || !fs.existsSync(path.join(buildDir, 'build.ninja'))
         || !fs.existsSync(path.join(buildDir, 'CMakeCache.txt'))
         || !configureStampMatches(buildDir, configureStamp);
@@ -593,14 +722,14 @@ export function buildHost(ctx, options = {}) {
 
       if (configureNeeded) {
         const args = [
-          '-S', values.toolDir,
+          '-S', attemptValues.toolDir,
           '-B', buildDir,
           '-G', 'Ninja',
-          `-DCMAKE_MAKE_PROGRAM=${values.ninja}`,
-          '-C', prepared.cacheScript,
+          `-DCMAKE_MAKE_PROGRAM=${attemptValues.ninja}`,
+          '-C', attemptPrepared.cacheScript,
         ];
-        const display = formatCommand(values.cmake, args);
-        const result = runChild(values.cmake, args, directRunOptions);
+        const display = formatCommand(attemptValues.cmake, args);
+        const result = runChild(attemptValues.cmake, args, directRunOptions);
         record(display, result);
         if (result.spawnError || result.exitCode !== 0) {
           failure = { ...result, stage: 'configure' };
@@ -616,8 +745,8 @@ export function buildHost(ctx, options = {}) {
 
       if (!failure) {
         const args = ['-C', buildDir, ...targets];
-        const display = formatCommand(values.ninja, args);
-        const result = runChild(values.ninja, args, directRunOptions);
+        const display = formatCommand(attemptValues.ninja, args);
+        const result = runChild(attemptValues.ninja, args, directRunOptions);
         record(display, result);
         if (result.spawnError || result.exitCode !== 0) {
           failure = { ...result, stage: 'build' };
@@ -625,78 +754,132 @@ export function buildHost(ctx, options = {}) {
       }
 
       if (!failure) {
-        ok = true;
-        exitCode = 0;
-        stdout = directStdout;
-        stderr = directStderr;
-        logText = ensureTrailingNewline(sections.join('\n'));
-      } else {
-        const failureText = `${failure.stdout}\n${failure.stderr}`;
-        const staleEnv = failure.spawnError
-          || failure.exitCode === null
-          || looksLikeStaleEnv(failureText);
-        if (staleEnv) {
-          try {
-            invalidateVcvarsEnv(values.vcvars, { env });
-          } catch {
-            // Cache invalidation is best effort.
-          }
-          const fallback = runScript();
-          const fallbackSection = sectionText(fallback.display, fallback);
-          logText = ensureTrailingNewline([...sections, fallbackSection].join('\n'));
-          stdout = joinChunk(directStdout, fallback.stdout);
-          stderr = joinChunk(directStderr, fallback.stderr);
-          exitCode = fallback.exitCode;
-          ok = exitCode === 0;
-          if (ok) {
-            // build.cmd always runs cmake configure, so the configure stamp is
-            // valid again; refresh the invalidated environment snapshot too.
-            if (configureStamp) {
-              try {
-                writeConfigureStamp(buildDir, configureStamp);
-                configureStampPresent = true;
-              } catch {
-                // best effort
-              }
-            }
-            if (!cacheDisabled(env) && values) {
-              try {
-                const recaptured = captureVcvarsEnv(values.vcvars, {
-                  env,
-                  run: injectedRun ?? undefined,
-                  tmpDir,
-                });
-                if (recaptured.ok) saveCachedVcvarsEnv(values.vcvars, recaptured.env, { env });
-              } catch {
-                // A failed refresh just means the next build captures again.
-              }
-            }
-          }
-        } else {
-          stdout = directStdout;
-          stderr = directStderr;
-          exitCode = failure.exitCode;
-          ok = false;
-          logText = ensureTrailingNewline(sections.join('\n'));
-        }
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: directStdout,
+          stderr: directStderr,
+          logText: ensureTrailingNewline(sections.join('\n')),
+        };
       }
-    }
-  }
 
-  if (!handledDirect) {
+      const failureText = `${failure.stdout}\n${failure.stderr}`;
+      const staleEnv = failure.spawnError
+        || failure.exitCode === null
+        || looksLikeStaleEnv(failureText);
+      if (staleEnv) {
+        try {
+          invalidateVcvarsEnv(attemptValues.vcvars, { env });
+        } catch {
+          // Cache invalidation is best effort.
+        }
+        const fallback = runScript();
+        const fallbackSection = sectionText(fallback.display, fallback);
+        const fallbackOk = fallback.exitCode === 0;
+        if (fallbackOk) {
+          // build.cmd always runs cmake configure, so the configure stamp is
+          // valid again; refresh the invalidated environment snapshot too.
+          if (configureStamp) {
+            try {
+              writeConfigureStamp(buildDir, configureStamp);
+              configureStampPresent = true;
+            } catch {
+              // best effort
+            }
+          }
+          if (!noCache) {
+            try {
+              const recaptured = captureVcvarsEnv(attemptValues.vcvars, {
+                env,
+                run: injectedRun ?? undefined,
+                tmpDir,
+              });
+              if (recaptured.ok) {
+                saveCachedVcvarsEnv(attemptValues.vcvars, recaptured.env, { env });
+                snapshot = recaptured;
+              }
+            } catch {
+              // A failed refresh just means the next build captures again.
+            }
+          }
+        }
+        return {
+          ok: fallbackOk,
+          exitCode: fallback.exitCode,
+          stdout: joinChunk(directStdout, fallback.stdout),
+          stderr: joinChunk(directStderr, fallback.stderr),
+          logText: ensureTrailingNewline([...sections, fallbackSection].join('\n')),
+        };
+      }
+
+      return {
+        ok: false,
+        exitCode: failure.exitCode,
+        stdout: directStdout,
+        stderr: directStderr,
+        logText: ensureTrailingNewline(sections.join('\n')),
+      };
+    }
+
     const result = runScript();
-    stdout = result.stdout;
-    stderr = result.stderr;
-    exitCode = result.exitCode;
-    ok = exitCode === 0;
-    logText = ensureTrailingNewline(`$ ${scriptCommandDisplay}\n\n${combineOutput(stdout, stderr)}`);
-    if (ok && configureStamp && !configureStampPresent) {
+    const scriptOk = result.exitCode === 0;
+    if (scriptOk && configureStamp && !configureStampPresent) {
       try {
         writeConfigureStamp(buildDir, configureStamp);
-        configureStampPresent = true;
       } catch {
         // best effort
       }
+    }
+    return {
+      ok: scriptOk,
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      logText: ensureTrailingNewline(`$ ${scriptCommandDisplay}\n\n${combineOutput(result.stdout, result.stderr)}`),
+    };
+  };
+
+  let attempt = runBuildAttempt(prepared, values, forceConfigure);
+  let stdout = attempt.stdout;
+  let stderr = attempt.stderr;
+  let exitCode = attempt.exitCode;
+  let ok = attempt.ok;
+  let logText = attempt.logText;
+
+  // Never let a corrupt or incompatible cached `lvgl.lib` break a build:
+  // remove the entry, clear the stale CMake cache, and retry once from source.
+  if (!ok && prebuiltLvgl !== '') {
+    if (cacheKey) invalidateLvglCache(cacheKey, { env });
+    prebuiltLvgl = '';
+    cacheStatus = 'fallback';
+    try {
+      prepared = writeBuildScript(ctx, { prebuiltLvgl: '' });
+      values = readCtx(ctx, { prebuiltLvgl: '' });
+      const retry = runBuildAttempt(prepared, values, true);
+      const note = '\n[lvglui] prebuilt lvgl.lib build failed; invalidated cache and retried from source\n\n';
+      logText = ensureTrailingNewline(`${logText}${note}${retry.logText}`);
+      stdout = joinChunk(stdout, retry.stdout);
+      stderr = joinChunk(stderr, retry.stderr);
+      exitCode = retry.exitCode;
+      ok = retry.ok;
+    } catch (e) {
+      stderr = joinChunk(stderr, `lvgl cache fallback failed: ${e.message}`);
+    }
+  }
+
+  // Publish the freshly compiled `lvgl.lib` on a cache miss (or after a
+  // fallback source rebuild). Errors are ignored so cache I/O never breaks a
+  // successful build.
+  if (ok && !noCache && prebuiltLvgl === '' && cacheKey && fs.existsSync(localLvglLib)) {
+    try {
+      storeLvglCache(
+        cacheKey,
+        localLvglLib,
+        { lvglVersion: ctx?.lvgl?.version },
+        { env },
+      );
+    } catch {
+      // Best effort: never turn a successful build into a failure.
     }
   }
 
@@ -722,6 +905,7 @@ export function buildHost(ctx, options = {}) {
       writeBuildStamp(stampCtx, stampCtx, buildStartedAt, {
         cacheText,
         cacheScriptPath: prepared.cacheScript,
+        prebuiltLvgl,
       });
     } else {
       fs.rmSync(buildStampPath(buildDir), { force: true });
@@ -742,6 +926,11 @@ export function buildHost(ctx, options = {}) {
     stdout,
     stderr,
     logPath: writtenLogPath,
+    lvglCache: {
+      status: cacheStatus,
+      key: cacheKey,
+      path: prebuiltLvgl || null,
+    },
   };
   } finally {
     lock.release();

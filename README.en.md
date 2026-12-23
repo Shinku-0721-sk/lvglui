@@ -88,6 +88,12 @@ Artifacts are written only to `<project>/.lvglui/build/` and `<project>/.lvglui/
 - `build/`: `lv_conf.h`, `lvglui.cmake`, `build.cmd`, `build.log`, `shot.exe`, `preview.exe`, `ui.dll`
 - `out/`: `shot.png`, `tree.json`, `meta.json`; with `--page`, also `shot-<page>.png` and `tree-<page>.json`
 
+Shared build caches live under `%LOCALAPPDATA%/lvglui/cache/` by default (MSVC `vcvars` env snapshot, toolchain discovery cache, and cross-project precompiled `lvgl-lib/` static libraries, capped at 4 entries / 160 MB LRU; hits verify SHA-256 and any prebuilt build failure automatically evicts the entry and retries from source):
+
+- `LVGLUI_CACHE_DIR`: override the user-level cache root directory
+- `LVGLUI_NO_CACHE=1`: disable all cache reads and writes
+- `LVGLUI_LVGL_CACHE_MAX_ENTRIES`: override the max cached `lvgl-lib/` entries (default `4`)
+
 ## lvglui.json
 
 ```json

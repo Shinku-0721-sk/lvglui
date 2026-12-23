@@ -48,6 +48,7 @@ set(LVGLUI_FREETYPE_DIR "" CACHE PATH "FreeType 安装前缀（含 include/freet
 set(LVGLUI_FONT_PATH "" CACHE FILEPATH "预览端 TTF/OTF 绝对路径（font.mode=freetype）")
 set(LVGLUI_HAS_PAGES OFF CACHE BOOL "界面是否定义了 ui_page_count/ui_page_name/ui_page_show")
 set(LVGLUI_PORT_INCLUDE "" CACHE PATH "ui_port.h 所在目录（host 预览需要，固件走 CMake REQUIRES）")
+set(LVGLUI_PREBUILT_LVGL "" CACHE FILEPATH "预编译 lvgl.lib 路径（可选；空则从源码编译）")
 # ---- 兜底：不带参数时，假定工程就是工具所在仓库 ---------------------------
 if(NOT LVGLUI_PROJECT_DIR)
   get_filename_component(LVGLUI_PROJECT_DIR "${LVGLUI_TOOL_DIR}/../.." ABSOLUTE)
@@ -96,26 +97,47 @@ if(LVGLUI_FREETYPE)
 endif()
 
 # ---- LVGL 静态库 ----------------------------------------------------------
-file(GLOB_RECURSE LVGL_SOURCES CONFIGURE_DEPENDS "${LVGLUI_LVGL_DIR}/src/*.c")
-list(LENGTH LVGL_SOURCES LVGL_SOURCE_COUNT)
-message(STATUS "LVGL 源文件: ${LVGL_SOURCE_COUNT}")
+if(LVGLUI_PREBUILT_LVGL AND EXISTS "${LVGLUI_PREBUILT_LVGL}")
+  message(STATUS "LVGL 预编译库: ${LVGLUI_PREBUILT_LVGL}")
+  add_library(lvgl STATIC IMPORTED)
+  set_target_properties(lvgl PROPERTIES
+    IMPORTED_LOCATION "${LVGLUI_PREBUILT_LVGL}"
+  )
+  target_include_directories(lvgl INTERFACE
+    "${LVGLUI_LVGL_DIR}/include"
+    "${LVGLUI_LVGL_DIR}/include/lvgl"
+    "${LVGLUI_LVGL_DIR}/src"
+    "${LVGLUI_CONF_DIR}"
+  )
+  target_compile_definitions(lvgl INTERFACE
+    LV_CONF_INCLUDE_SIMPLE
+    $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
+  )
+  if(LVGLUI_FREETYPE)
+    target_link_libraries(lvgl INTERFACE Freetype::Freetype)
+  endif()
+else()
+  file(GLOB_RECURSE LVGL_SOURCES CONFIGURE_DEPENDS "${LVGLUI_LVGL_DIR}/src/*.c")
+  list(LENGTH LVGL_SOURCES LVGL_SOURCE_COUNT)
+  message(STATUS "LVGL 源文件: ${LVGL_SOURCE_COUNT}")
 
-add_library(lvgl STATIC ${LVGL_SOURCES})
-target_include_directories(lvgl PUBLIC
-  "${LVGLUI_LVGL_DIR}/include"
-  "${LVGLUI_LVGL_DIR}/include/lvgl"
-  "${LVGLUI_LVGL_DIR}/src"
-  "${LVGLUI_CONF_DIR}"
-)
-target_compile_definitions(lvgl PUBLIC
-  LV_CONF_INCLUDE_SIMPLE
-  $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
-)
-if(LVGLUI_FREETYPE)
-  target_link_libraries(lvgl PUBLIC Freetype::Freetype)
-endif()
-if(MSVC)
-  target_compile_options(lvgl PRIVATE /utf-8 /W1 $<$<CONFIG:Release>:/O2>)
+  add_library(lvgl STATIC ${LVGL_SOURCES})
+  target_include_directories(lvgl PUBLIC
+    "${LVGLUI_LVGL_DIR}/include"
+    "${LVGLUI_LVGL_DIR}/include/lvgl"
+    "${LVGLUI_LVGL_DIR}/src"
+    "${LVGLUI_CONF_DIR}"
+  )
+  target_compile_definitions(lvgl PUBLIC
+    LV_CONF_INCLUDE_SIMPLE
+    $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
+  )
+  if(LVGLUI_FREETYPE)
+    target_link_libraries(lvgl PUBLIC Freetype::Freetype)
+  endif()
+  if(MSVC)
+    target_compile_options(lvgl PRIVATE /utf-8 /W1 $<$<CONFIG:Release>:/O2>)
+  endif()
 endif()
 
 # ---- 界面（和固件同一批 .c）----------------------------------------------

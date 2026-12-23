@@ -54,7 +54,7 @@ function writeFileAtomic(file, text) {
   }
 }
 
-function walkFiles(dir, prefix, exts, out) {
+export function walkFiles(dir, prefix, exts, out) {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const entry of entries) {
@@ -77,7 +77,7 @@ function walkFiles(dir, prefix, exts, out) {
   }
 }
 
-function hashFileList(entries) {
+export function hashFileList(entries) {
   const sorted = [...entries].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   const hash = createHash('sha256');
   for (const entry of sorted) {
@@ -195,6 +195,55 @@ export function writeConfigureStamp(buildDir, stamp) {
 }
 
 /**
+ * Deterministic fingerprint of an LVGL source tree: `src/`, optional
+ * `include/`, and root `lv_version.h`/`lvgl.h` (relative path + size +
+ * mtimeMs). Shared by Fast Skip (`buildstamp.mjs`) and the precompiled
+ * `lvgl.lib` cache (`lvglcache.mjs`).
+ */
+export function hashLvglSources(lvglDir, options = {}) {
+  const root = path.resolve(String(lvglDir));
+  const guardFiles = Array.isArray(options.guardFiles) ? options.guardFiles : null;
+  const srcEntries = [];
+  walkFiles(path.join(root, 'src'), 'src', null, srcEntries);
+  let includeState = 'missing';
+  const includeEntries = [];
+  try {
+    const st = fs.statSync(path.join(root, 'include'));
+    if (st.isDirectory()) {
+      includeState = 'dir';
+      walkFiles(path.join(root, 'include'), 'include', null, includeEntries);
+    } else {
+      includeState = 'other';
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  const lvglEntries = [...srcEntries, ...includeEntries];
+  for (const extra of ['lv_version.h', 'lvgl.h']) {
+    const full = path.join(root, extra);
+    let st;
+    try {
+      st = fs.statSync(full);
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw e;
+    }
+    if (st.isFile()) {
+      lvglEntries.push({ rel: extra, full, size: st.size, mtimeMs: st.mtimeMs });
+    }
+  }
+  if (guardFiles) {
+    for (const entry of lvglEntries) guardFiles.push({ file: entry.full, mtimeMs: entry.mtimeMs });
+  }
+  const lvgl = hashFileList(lvglEntries);
+  return {
+    hash: sha256Text(`${includeState}\n${lvgl.hash}`),
+    count: lvglEntries.length,
+    includeState,
+  };
+}
+
+/**
  * Collect every input of the Fast Skip fingerprint plus the source files whose
  * mtime must stay strictly older than the previous build's start timestamp.
  * Throws on any missing/unreadable input; callers treat that as "not fresh".
@@ -266,40 +315,19 @@ export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
   const host = hashFileList(hostEntries);
 
   // 7. LVGL tree: path + version headers + every file under src/ and include/.
-  const srcEntries = [];
-  walkFiles(path.join(lvglDir, 'src'), 'src', null, srcEntries);
-  let includeState = 'missing';
-  const includeEntries = [];
-  try {
-    const st = fs.statSync(path.join(lvglDir, 'include'));
-    if (st.isDirectory()) {
-      includeState = 'dir';
-      walkFiles(path.join(lvglDir, 'include'), 'include', null, includeEntries);
-    } else {
-      includeState = 'other';
-    }
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
-  }
-  const lvglEntries = [...srcEntries, ...includeEntries];
-  for (const extra of ['lv_version.h', 'lvgl.h']) {
-    const full = path.join(lvglDir, extra);
-    let st;
-    try {
-      st = fs.statSync(full);
-    } catch (e) {
-      if (e.code === 'ENOENT') continue;
-      throw e;
-    }
-    if (st.isFile()) {
-      lvglEntries.push({ rel: extra, full, size: st.size, mtimeMs: st.mtimeMs });
-    }
-  }
-  for (const entry of lvglEntries) guardFiles.push({ file: entry.full, mtimeMs: entry.mtimeMs });
-  const lvgl = hashFileList(lvglEntries);
-  const lvglSourcesHash = sha256Text(`${includeState}\n${lvgl.hash}`);
+  const lvgl = hashLvglSources(lvglDir, { guardFiles });
+  const lvglSourcesHash = lvgl.hash;
 
-  // 8. Resolved toolchain paths + CMAKE_BUILD_TYPE.
+  // 8. Optional precompiled lvgl.lib referenced by lvglui.cmake.
+  let prebuiltLvgl = null;
+  if (typeof options.prebuiltLvgl === 'string' && options.prebuiltLvgl.trim() !== '') {
+    const resolvedPrebuilt = path.resolve(options.prebuiltLvgl);
+    const st = statFileStrict(resolvedPrebuilt);
+    prebuiltLvgl = { path: normalizePath(resolvedPrebuilt), size: st.size, mtimeMs: st.mtimeMs };
+    guardFiles.push({ file: resolvedPrebuilt, mtimeMs: st.mtimeMs });
+  }
+
+  // 9. Resolved toolchain paths + CMAKE_BUILD_TYPE.
   const toolchain = {
     vcvars: normalizeOptionalPath(buildCtx?.toolchain?.vcvars),
     cmake: normalizeOptionalPath(buildCtx?.toolchain?.cmake),
@@ -318,7 +346,8 @@ export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
     hostSourcesHash: host.hash,
     lvglDir: normalizePath(lvglDir),
     lvglSourcesHash,
-    lvglSourcesCount: lvglEntries.length,
+    lvglSourcesCount: lvgl.count,
+    prebuiltLvgl,
     toolchain,
   };
   return { fingerprint, files: guardFiles };

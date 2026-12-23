@@ -11,7 +11,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-import { buildHost, expectedCacheScript } from './build.mjs';
+import { buildHost, expectedCacheScript, readConfiguredPrebuiltLvgl } from './build.mjs';
 import { isBuildFresh } from './buildstamp.mjs';
 import { ensureLvConf } from './lvconf.mjs';
 import { findToolchain } from './toolchain.mjs';
@@ -619,9 +619,11 @@ export function renderProject(ctx, options = {}) {
       const buildCtx = { ...ctx, toolchain: resolved.toolchain };
       let fresh = false;
       try {
+        const prebuiltLvgl = readConfiguredPrebuiltLvgl(ctx.buildDir);
         fresh = isBuildFresh(ctx, buildCtx, {
-          cacheText: expectedCacheScript(buildCtx),
+          cacheText: expectedCacheScript(buildCtx, { prebuiltLvgl }),
           cacheScriptPath: path.join(ctx.buildDir, 'lvglui.cmake'),
+          prebuiltLvgl,
         });
       } catch {
         fresh = false;

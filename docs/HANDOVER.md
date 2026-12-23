@@ -78,9 +78,10 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | **配置与构建** | `kconfig.mjs` | `sdkconfig` → `lv_conf.h` 翻译器。以 `lv_conf_template.h` 为白名单过滤，过滤 `BUILD_ONLY`、`DEPRECATED`（`LV_COLOR_DEPTH`）与空字符串宏；通过 `writeIfChanged` 避免无变化写盘触发全量重编。 |
 | | `toolchain.mjs` | 发现 `vcvars64.bat`、`cmake.exe`、`ninja.exe`。单项顺序：显式配置 → 环境变量（`LVGLUI_VCVARS`/`CMAKE`/`NINJA`）→ 自动发现（`VCINSTALLDIR`/`vswhere.exe`/`where.exe`/ESP-IDF tools 目录）。显式路径失效时不静默回退。探测结果缓存到进程内 Map 与用户级磁盘缓存（`LVGLUI_CACHE_DIR` 覆盖、`LVGLUI_NO_CACHE=1` 禁用），命中前用 `fs.existsSync` 复验三个路径；`IDF_TOOLS_PATH` 已设置时先查 IDF tools 目录再考虑 `where.exe`。 |
 | | `envcache.mjs` | 用户级缓存目录与 `vcvars64.bat` 环境快照缓存（键含 vcvars 路径/size/mtime、平台架构与 `VSLANG`；命中前校验 `PATH`/`INCLUDE`/`LIB` 非空且 PATH 上能找到 `cl.exe`）；`LVGLUI_CACHE_DIR` / `LVGLUI_NO_CACHE=1` 控制隔离与禁用。 |
-| | `buildstamp.mjs` | `.configure-stamp.json`（跳过冗余 `cmake configure`）与 `.build-stamp.json`（保守 Fast Skip 指纹：UI `.c/.h`、`ui_port.h`、`lv_conf.h` 内容、`lvglui.cmake` 内容、`lvglui.json`/`sdkconfig`、工具源码、LVGL 路径与 `src`/`include`、工具链与 `CMAKE_BUILD_TYPE`；任何缺失/变更/mtime ≥ 上次构建开始时间一律回退完整构建）。 |
+| | `buildstamp.mjs` | `.configure-stamp.json`（跳过冗余 `cmake configure`）与 `.build-stamp.json`（保守 Fast Skip 指纹：UI `.c/.h`、`ui_port.h`、`lv_conf.h` 内容、`lvglui.cmake` 内容、`lvglui.json`/`sdkconfig`、工具源码、LVGL 路径与 `src`/`include`、可选 `LVGLUI_PREBUILT_LVGL` 路径/stat、工具链与 `CMAKE_BUILD_TYPE`；任何缺失/变更/mtime ≥ 上次构建开始时间一律回退完整构建）。导出 `walkFiles` / `hashFileList` / `hashLvglSources` 供 `lvglcache.mjs` 复用。 |
+| | `lvglcache.mjs` | 跨工程共享预编译 `lvgl.lib` 静态库缓存（零三方依赖，位于 `<cacheDir>/lvgl-lib/`）。键为强 `sha256`（协议版本 + 配方版本 + LVGL 源码清单哈希 + `lv_conf.h` 内容哈希 + `cl.exe`/`vcvars` 路径与 size/mtime + `x64`/`Release`/`CFLAGS` + FreeType 开关与头文件指纹 + `CMakeLists.txt` LVGL 目标摘要）。写入与 LRU 淘汰复用 `.build-lock`，原子发布（`lvgl.lib.tmp.<pid>` → hash → rename `lvgl.lib` → 写 `manifest.json.tmp.<pid>` → 最后 rename `manifest.json`），命中严格重算 `sha256(lvgl.lib)`，损坏自动删条并返回 miss。默认上限 4 份 / 160 MB（`LVGLUI_LVGL_CACHE_MAX_ENTRIES` 可覆盖，`LVGLUI_NO_CACHE=1` 禁用读写）。 |
 | | `hostsources.mjs` | 工具侧 host 源码清单（`LAUNCHER_SOURCES`），供 `preview.mjs` 启动器过期检测与 `buildstamp.mjs` 指纹共用，避免循环依赖。 |
-| | `build.mjs` | 生成 `lvglui.cmake` 与 `build.cmd`，检测并清理过期 CMakeCache（`clearStaleCmakeCache`，含 `CMAKE_BUILD_TYPE`）；获取构建锁后优先用缓存的 vcvars 环境快照直调 `cmake`/`ninja`（失败疑似环境过期则失效缓存并回退 `build.cmd` 重试一次并刷新快照），并在 `.configure-stamp.json` 匹配时跳过 `cmake configure`；写 UTF-8 `build.log` 与 `.build-stamp.json`。编译前调用 `lvconf.mjs` 确保 `lv_conf.h` 存在（冷启动自动生成），`build.cmd` 把 vcvars 的探测输出重定向到 `tmp/vcvars.log`，成功构建的 stderr 保持干净。 |
+| | `build.mjs` | 生成 `lvglui.cmake` 与 `build.cmd`，检测并清理过期 CMakeCache（`clearStaleCmakeCache`，含 `LVGLUI_PREBUILT_LVGL` 与 `CMAKE_BUILD_TYPE`）；获取构建锁并确保 `lv_conf.h` 后优先用缓存的 vcvars 环境快照直调 `cmake`/`ninja`（冷构建或缓存失效时查 `lvglcache`：命中走 `LVGLUI_PREBUILT_LVGL` 极速链接，失败自动淘汰条目并置空回退源码重编一次，未命中编成功后发布 `lvgl.lib`；已就绪热工程保留本地 `lvgl.lib` 增量构建不重配）；并在 `.configure-stamp.json` 匹配时跳过 `cmake configure`；写 UTF-8 `build.log` 与 `.build-stamp.json`。 |
 | | `lvconf.mjs` | 冷启动 `lv_conf.h` 准备与复用辅助模块（由 `build.mjs` / `render.mjs` 共用），确保无缓存首次构建也能生成与固件一致的预览配置。 |
 | | `cscan.mjs` | 零依赖轻量 C/CMake 词法扫描模块：基于状态机剥离注释与可选字符串（保留 `\r`/`\n` 与 1:1 字符偏移对齐），提供 `#include` 扫描、排除控制流关键字的 C 函数定义/声明扫描、`findFunctionBody` 与 `findCMakeKeyword`，供 `doctor`/`pages`/`discover`/`font` 共用。 |
 | | `buildlock.mjs` | 基于原子 `mkdir` 的跨进程目录锁 `<buildDir>/.build-lock` + `owner.json`（记录 pid/purpose/startedAt），死进程或超 10 分钟可回收。 |
@@ -101,7 +102,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 
 ### 3.3 宿主 C 层 (`CMakeLists.txt` & `host/`)
 
-- `CMakeLists.txt`：强制 C11；CMake 4 + Ninja 单配置生成器默认强制 `Release`（避免 Debug 的 `/RTC1` 与 `/O2` 冲突导致 MSVC D8016）；MSVC 启用 `/utf-8`。通过 `LVGLUI_*` 缓存变量接收被测工程路径、入口、尺寸、字体、多页、端口头目录。
+- `CMakeLists.txt`：强制 C11；CMake 4 + Ninja 单配置生成器默认强制 `Release`（避免 Debug 的 `/RTC1` 与 `/O2` 冲突导致 MSVC D8016）；MSVC 启用 `/utf-8`。通过 `LVGLUI_*` 缓存变量接收被测工程路径、入口、尺寸、字体、多页、端口头目录；当 `LVGLUI_PREBUILT_LVGL` 指向存在的预编译 `lvgl.lib` 时切换为 `STATIC IMPORTED` 目标并挂上等价的 `INTERFACE_*` 头路径、宏与 FreeType 依赖。
 - `host/ui_host.h` & `host/ui.def`：定义 `preview.exe` 与 `ui.dll` 的 C ABI（`ui_attach`/`ui_tick`/`ui_pixels`/`ui_detach`/`ui_page_*`/`ui_scroll`/`ui_wheel`/`ui_mem_info`）。注意 **`ui_tap`/`ui_longpress`/`ui_swipe`/`ui_wait` 仅链接进 `shot.exe`，不导出到 `ui.def`**。
 - `host/ui_entry.c`：
   - `ui_flush_cb` 必须立即调用 `lv_display_flush_ready(disp)`，否则 LVGL 单缓冲路径会在第二次刷新时卡死在 `wait_for_flushing()`。
