@@ -6,7 +6,7 @@
 
 ## 1. 项目概览与当前状态
 
-- **项目名称 / 版本**：`lvglui` v1.2.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
+- **项目名称 / 版本**：`lvglui` v1.3.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
 - **运行平台与前提**：Windows 10/11、Linux、macOS；Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、C 编译器（Windows 自动按 `MinGW-w64 GCC → Clang → zig cc → MSVC` 探测，提供 `lvglui setup` 一键下载校验安装绿色 WinLibs MinGW-w64 GCC；Linux/macOS 自动探测宿主 `gcc`/`clang`/`cc`/`zig`）+ CMake + Ninja。原生 Win32 预览窗（`preview.exe` + `ui.dll`）仅限 Windows，Linux/macOS 支持完整无头渲染/手势断言/MCP 与 `lvglui serve` 浏览器热预览。
 - **CI 矩阵**：`.github/workflows/ci.yml` 覆盖三端（`windows-latest` / `ubuntu-latest` / `macos-latest`）单测与 `npm pack --dry-run`，以及三端无头真编译集成测试（POSIX 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例）。
 - **目标对象**：已有的 **ESP-IDF 5.x / 6.x + LVGL 9.x（16-bit RGB565）** 工程
@@ -14,9 +14,10 @@
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
   - 对外接口：CLI（`cli/lvglui.mjs`）、通用标准 MCP stdio Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）、通用 AI Skill（`skills/lvglui/SKILL.md`）以及可选的 DeepSeek Harness 薄适配层（`dsh/`）。
-- **当前仓库状态**（已合入 M9.5 / M9a / M11a / M11b）：
-  - 主分支已支持 **ESP-IDF 5.x（≥ 5.0）与 6.x**、以及 **GCC / Clang / `zig cc` / MSVC** 四种编译器后端（默认 `auto` 自动探测，环境变量优先于 `lvglui.json` 配置）；公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
-  - M11a 已完成 `preview` 实时鼠标/切屏、`ui.dll` 过期检测、工具链优先级与缓存/构建锁加固；M11b 完成 MCP 契约严格校验、`doctor` 对齐 CLI、链接诊断补齐及词法/字体/复杂工程边界清雷。
+- **当前仓库状态**（已合入至 M16，版本 v1.3.0）：
+  - 主分支已支持 **ESP-IDF 5.x（≥ 5.0）与 6.x**、**GCC / Clang / `zig cc` / MSVC** 四种编译器后端（默认 `auto` 自动探测，环境变量优先于 `lvglui.json` 配置）以及 **Windows / Linux / macOS** 跨平台无头编译、渲染、手势断言与 MCP；公共 CI 在 `windows-latest` / `ubuntu-latest` / `macos-latest` 三端跑通全量单测与 `npm pack --dry-run`，并在三端运行真实无头编译集成测试（POSIX 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例）。
+  - **M16（v1.3.0）摘要**：ESP-IDF 5.x/6.x 双代兼容；多工具链解耦（MinGW-w64 GCC / Clang / `zig cc` / MSVC 兜底，GCC 与 MSVC 像素零差）；Windows 一键 `lvglui setup`（固定版本 + SHA-256 校验 + Zip Slip 防护与静默解压，自动命中内置 `cmake`/`ninja`）；Linux/macOS 跨平台无头支持与三端 GitHub Actions CI；Win32 预览窗鼠标左键点击/长按/拖拽、高 DPI 与多屏适配、非 MSVC 轻量 `build-ui.cmd` 热重载与滚轮/横滚修复；AI 视觉与布局静态诊断（`low-contrast` / `overlap` / `tiny-target` / `duplicate-name`）；圆屏表圈遮罩与 `round-clip` 越界诊断、物理按键/旋钮编码器模拟；`ui_port` 零重编运行时场景假数据注入；中英 README 重写与发版前盲审安全/契约加固。
+  - 较早里程碑：M11a 完成 `preview` 实时鼠标/切屏、`ui.dll` 过期检测、工具链优先级与缓存/构建锁加固；M11b 完成 MCP 契约严格校验、`doctor` 对齐 CLI、链接诊断补齐及词法/字体/复杂工程边界清雷。
   - 本地可能存在历史 `.claude/worktrees/` 及未跟踪的 `.dsh/`，改动前先确认所在 worktree 与 `git status`。
 
 ---
@@ -158,7 +159,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 npm test
 ```
 
-执行 `test/unit/*.test.mjs`（共 37 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY` 与 `clickable`）、通用 MCP 启动参数/白名单校验/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
+执行 `test/unit/*.test.mjs`（共 40 个测试文件、458 个用例；最新基线 458/458 通过、0 fail 0 skip），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY` 与 `clickable`）、静态诊断（`low-contrast`/`overlap`/`tiny-target`/`duplicate-name`/`round-clip`）、`setup` 下载校验与 Zip Slip 防护、`mock` 假数据解析、跨平台辅助、通用 MCP 启动参数/白名单校验/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
 
 ### 5.2 集成测试（真实编译与渲染，需 GCC/Clang/Zig/MSVC + CMake + Ninja + LVGL 9.6）
 
@@ -176,6 +177,7 @@ npm run test:integration
 npm run test:fixture:clean
 ```
 
+- **集成基线与后端覆盖**：Windows 双后端（MinGW-w64 GCC + MSVC）共 33 个集成用例全绿（当前基线 33/33），且两后端渲染输出逐像素一致（同一 SHA-256）；Linux/macOS 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例。
 - 集成测试使用的提交夹具位于 `test/fixtures/basic`、`test/fixtures/gestures`（可滚动容器/滑块/长按按钮/方向手势区/延时定时器）与 `test/fixtures/lifecycle`。
 - `test/integration/helpers/fixture.mjs` 的 `ensureFixture(name = 'basic')` 支持加载指定夹具，并把夹具和伪造的 ESP-IDF 6.1.0 复制到系统临时目录（默认 `basic` 为 `os.tmpdir()/lvglui-fixture-<hash>`，其他夹具带夹具名前缀）执行——这是因为 `core/discover.mjs` 会主动跳过工具仓库目录本身。
 
@@ -191,13 +193,13 @@ npm pack --dry-run
 
 ## 6. 后续开发与 2.0 演进参考
 
-根据 `CHANGELOG.md` 与当前 1.2.0 架构，后续迭代可重点关注以下方向：
+根据 `CHANGELOG.md` 与当前 1.3.0 架构，后续迭代可重点关注以下方向：
 
 - **交互能力增强（2.0 方向）**：
-  - （已完成：`ui_port` 运行时假数据注入 `--mock`/`--mock-file` 零重编切换场景；实时 `preview.exe` 鼠标左键点击/长按/拖拽滑块与列表交互，以及基于控件名 `@name` 的无头点击/手势定位。）
+  - （已完成：`ui_port` 运行时假数据注入 `--mock`/`--mock-file` 与预览窗 0ms 热切换；实时 `preview.exe` 鼠标左键点击/长按/拖拽滑块与列表交互；基于控件名 `@name` 的无头点击/手势定位；圆屏 `display.shape: "round"` 表圈遮罩与 `round-clip` 诊断；物理按键/旋钮编码器 `key:`/`enc:` 无头模拟与预览窗快捷交互。）
 - **平台与渲染扩展**：
   - 支持除 16-bit RGB565 之外的色深配置。
-  - Linux / macOS 宿主工具链与窗口壳支持（当前 CMake/toolchain/preview 仍面向 Windows 平台，编译后端已解耦为 GCC/Clang/Zig/MSVC）。
+  - Linux / macOS 原生桌面预览窗口壳（当前 Linux/macOS 已支持完整无头编译、渲染、手势断言、MCP 与 `lvglui serve` 浏览器热预览，Win32 `preview.exe` 仍仅限 Windows）。
 - **日常维护建议**：
   - 新增 `core/` 能力时，尽量保持纯函数或可注入 `fs`/`run` 依赖（参考 `display.mjs`、`toolchain.mjs`、`publish.mjs`），方便在 `test/unit/` 里做确定性单测。
   - 修改 `host/shot_main.c` 或 `host/ui_entry.c` 的 stdout 机器可读协议（如 `mem ...`、`scroll ...`、尾部 `<w> <h> <repaints> <path>`）时，必须同步更新 `core/render.mjs` 中的解析正则与单测。

@@ -1,6 +1,6 @@
 {
   "name": "lvglui",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Headless native rendering and live preview for LVGL 9.x UIs on ESP-IDF 5.x/6.x projects with MinGW-w64 GCC, Clang, zig cc, or MSVC, plus a CLI, standard stdio MCP server and reusable AI skill.",
   "license": "AGPL-3.0-or-later",

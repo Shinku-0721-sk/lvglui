@@ -2,7 +2,35 @@
 
 All notable changes to lvglui are documented here.
 
-## Unreleased
+## [Unreleased]
+
+## [1.3.0] - 2026-12-24
+
+Cross-platform, multi-toolchain and static-diagnostics release. Extends lvglui
+from a Windows-only MSVC tool into a cross-platform headless + live preview
+suite covering ESP-IDF 5.x/6.x, four compiler backends, one-click GCC setup,
+round displays, hardware key/encoder simulation, runtime mock data injection
+and visual/layout diagnostics.
+
+### Added
+
+- **ESP-IDF 5.x / 6.x 双代兼容**：`core/idf.mjs` 同时支持 ESP-IDF 5.x（≥ 5.0）与 6.x（直接目录与 `<dir>/esp-idf` 布局均可，按 `esp_idf_version.h` → `tools/cmake/version.cmake` → `version.txt` 解析版本），`doctor` 校验主版本为 5 或 6 并对低于 5.0 的版本给出明确提示。
+- **多工具链解耦**：`core/toolchain.mjs` 与 `CMakeLists.txt` 解耦为 **MinGW-w64 GCC / Windows Clang / `zig cc` / MSVC** 四种编译器后端（`auto` 依次探测，支持绿色 `w64devkit`/WinLibs、MSYS2、LLVM-MinGW、Zig 与 `vcvars64.bat`，环境变量优先于配置，显式路径失效不静默回退）；相同界面与 LVGL 配置下 GCC 与 MSVC 渲染结果**逐像素零差**（同一 SHA-256）。
+- **Windows 一键 `lvglui setup`**：新增 `core/setup.mjs` 与 CLI `setup` 命令，下载固定版本 WinLibs MinGW-w64 GCC（内置 `cmake` 与 `ninja`），经 SHA-256 强校验、Zip Slip 路径穿越防护与大小上限检查后由 Windows 原生 `tar -xf` 静默解压并原子落盘；工具链探测自动命中其内置 `cmake`/`ninja`；支持 `--dry-run`/`--yes`/`--force`/`--url`/`--sha256`/`--dir` 与镜像环境变量；Linux/macOS 检测现有工具链并输出包管理器安装指引。
+- **Linux / macOS 跨平台无头支持与三端 CI**：新增 `core/platform.mjs`（跨平台可执行名/静态库名/用户缓存目录），Linux/macOS 支持完整无头编译、渲染、手势断言、MCP 与 `lvglui serve` 浏览器热预览；`.github/workflows/ci.yml` 新增 `ubuntu-latest` / `macos-latest` 单测与 `npm pack --dry-run`，并在三端（Windows / Ubuntu / macOS）运行真实无头编译集成测试。
+- **AI 智能视觉与布局静态诊断**：`core/tree.mjs` 的 `treeWarnings` 新增 `low-contrast`（从 RGB565 帧缓冲众数采样背景色并按 WCAG 2.x 计算对比度，捕获隐形文字）、`overlap`（同级控件重叠）、`tiny-target`（过小可点击热区）与 `duplicate-name`（重复 `@name`）诊断。
+- **圆屏与物理按键/旋钮编码器模拟**：`lvglui.json` 新增 `display.shape: "round"`，`shot.exe` 与 `preview.exe` 绘制圆形表圈遮罩，控件树新增 `round-clip` 越界诊断；无头手势新增 `key:<name>` 与 `enc:±N` / `enc:press|longpress`，预览窗新增 `Enter`/`Tab`/`Shift+Tab`/`Backspace`/`Delete`/`Alt+方向键` 键盘与 `Shift+滚轮`/`Shift+左键` 旋钮编码器交互。
+- **`ui_port` 零重编运行时假数据注入**：新增 `core/mock.mjs` 与 `host/ui_mock.{c,h}`（最多 128 项，仅允许 `string`/`number`/`boolean`），CLI `--mock`/`--mock-file`、MCP `mock` 与预览窗 0ms 热切换场景数据，`ui_port` 桩函数通过 `lvglui_mock_has`/`lvglui_mock_num`/`lvglui_mock_bool`/`lvglui_mock_str` 读取，真机固件零污染。
+- **中英 README 重写**：`README.md` 与 `README.en.md` 全面重写，同步 ESP-IDF 5.x/6.x、多工具链、跨平台能力、`setup`、圆屏、按键/编码器与 `--mock` 说明。
+
+### Changed
+
+- **Win32 实时预览窗增强**：`host/preview_main.c` 支持鼠标左键点击/长按/拖拽滑块与列表、悬停与滚轮穿透、高 DPI 与多屏适配、窗口位置/置顶记忆、多页键盘导航；非 MSVC 工具链改用轻量 `build-ui.cmd` 热重载并修复滚轮/横滚事件，首次启动后台捕获 vcvars 环境生成 `build-fast.cmd` 加速后续重编；热重载前自动释放按键捕获防卡死。
+- **发版前盲审安全与契约加固**：修复审计发现的 P0/P1/P2 问题，涵盖 `setup` 下载校验与无弹窗解压、MCP 参数白名单与契约校验、`ui.dll` 过期检测与切屏/热重载安全、工具链优先级与缓存/构建锁加固、链接诊断提示及词法/字体/扫描边界修复。
+
+### Verified
+
+- Windows 本地验证：458 个单元测试、33 个真实双后端（MinGW-w64 GCC + MSVC）集成测试与 `npm pack --dry-run`（洁净 `lvglui-1.3.0.tgz`）全绿；GCC 与 MSVC 渲染输出逐像素一致（同一 SHA-256）。
 
 ## [1.2.0] - 2026-12-23
 
