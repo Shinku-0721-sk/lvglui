@@ -37,16 +37,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <math.h>
 #include <wchar.h>
 #include "ui_host.h"
 #include "png_write.h"
 #include "path_utf8.h"
 
 #define FRAME_MS 33
+#define ENC_TURN_TICK_MS 16
+#define MAX_ENC_STEPS 100
 #define MAX_STEPS 32
 #define MAX_WAIT_MS (10000 * FRAME_MS)
 #define DRAG_SETTLE_MS (4 * FRAME_MS)
 #define MAX_TARGET_NAME 64
+/* #3a3f47 rounded to RGB565: R=round(58*31/255)=7, G=round(63*63/255)=16, B=round(71*31/255)=9 */
+#define ROUND_BEZEL_RGB565 0x3A09u
 
 enum {
     STEP_TAP = 0,
@@ -54,6 +59,9 @@ enum {
     STEP_SWIPE,
     STEP_DRAG,
     STEP_WAIT,
+    STEP_KEY,
+    STEP_ENC_TURN,
+    STEP_ENC_PRESS,
 };
 
 typedef struct {
@@ -64,6 +72,8 @@ typedef struct {
     int is_drag_pct;
     int percent;
     int x1, y1, x2, y2;
+    uint32_t key_code;
+    int enc_steps;
     int hold_ms;
     int duration_ms;
     int wait_ms;
@@ -77,8 +87,62 @@ static const char *step_type_name(int type)
         case STEP_SWIPE:     return "swipe";
         case STEP_DRAG:      return "drag";
         case STEP_WAIT:      return "wait";
+        case STEP_KEY:       return "key";
+        case STEP_ENC_TURN:
+        case STEP_ENC_PRESS: return "enc";
         default:             return "unknown";
     }
+}
+
+static int parse_key_name(const char **spec, char delimiter, uint32_t *out)
+{
+    const char *p = *spec;
+    const char *end = strchr(p, delimiter);
+    if(!end) return 0;
+    size_t len = (size_t)(end - p);
+    if(len == 0 || len > 16) return 0;
+    char lower[17];
+    for(size_t i = 0; i < len; i++) {
+        char c = p[i];
+        lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    lower[len] = '\0';
+    if(strcmp(lower, "up") == 0) *out = UI_KEY_UP;
+    else if(strcmp(lower, "down") == 0) *out = UI_KEY_DOWN;
+    else if(strcmp(lower, "left") == 0) *out = UI_KEY_LEFT;
+    else if(strcmp(lower, "right") == 0) *out = UI_KEY_RIGHT;
+    else if(strcmp(lower, "enter") == 0) *out = UI_KEY_ENTER;
+    else if(strcmp(lower, "esc") == 0) *out = UI_KEY_ESC;
+    else if(strcmp(lower, "next") == 0) *out = UI_KEY_NEXT;
+    else if(strcmp(lower, "prev") == 0) *out = UI_KEY_PREV;
+    else if(strcmp(lower, "home") == 0) *out = UI_KEY_HOME;
+    else if(strcmp(lower, "end") == 0) *out = UI_KEY_END;
+    else if(strcmp(lower, "backspace") == 0) *out = UI_KEY_BACKSPACE;
+    else if(strcmp(lower, "del") == 0) *out = UI_KEY_DEL;
+    else return 0;
+    if(delimiter) *spec = end + 1;
+    return 1;
+}
+
+static int read_signed_enc_steps(const char **spec, char delimiter, int *out)
+{
+    const char *p = *spec;
+    int sign = 0;
+    if(*p == '+') sign = 1;
+    else if(*p == '-') sign = -1;
+    else return 0;
+    p++;
+    if(*p < '0' || *p > '9') return 0;
+    int n = 0;
+    do {
+        int digit = *p++ - '0';
+        if(n > MAX_ENC_STEPS / 10 || (n == MAX_ENC_STEPS / 10 && digit > MAX_ENC_STEPS % 10)) return 0;
+        n = n * 10 + digit;
+    } while(*p >= '0' && *p <= '9');
+    if(n < 1 || *p != delimiter) return 0;
+    *out = sign * n;
+    if(delimiter) *spec = p + 1;
+    return 1;
 }
 
 static int is_name_char(char c)
@@ -174,6 +238,8 @@ static int read_type(const char **spec, int *type)
     else if(len == 5 && strncmp(p, "swipe", 5) == 0) *type = STEP_SWIPE;
     else if(len == 4 && strncmp(p, "drag", 4) == 0) *type = STEP_DRAG;
     else if(len == 4 && strncmp(p, "wait", 4) == 0) *type = STEP_WAIT;
+    else if(len == 3 && strncmp(p, "key", 3) == 0) *type = STEP_KEY;
+    else if(len == 3 && strncmp(p, "enc", 3) == 0) *type = STEP_ENC_TURN;
     else return 0;
     *spec = comma + 1;
     return 1;
@@ -248,6 +314,26 @@ static int read_gesture(const char *spec, step_t *step)
         case STEP_WAIT:
             return read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms)
                 && step->wait_ms > 0;
+        case STEP_KEY:
+            return parse_key_name(&spec, ',', &step->key_code)
+                && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+        case STEP_ENC_TURN:
+            if(strncmp(spec, "press,", 6) == 0) {
+                spec += 6;
+                step->type = STEP_ENC_PRESS;
+                return read_number(&spec, MAX_WAIT_MS, ',', &step->hold_ms)
+                    && step->hold_ms > 0
+                    && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+            }
+            if(strncmp(spec, "longpress,", 10) == 0) {
+                spec += 10;
+                step->type = STEP_ENC_PRESS;
+                return read_number(&spec, MAX_WAIT_MS, ',', &step->hold_ms)
+                    && step->hold_ms > 0
+                    && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
+            }
+            return read_signed_enc_steps(&spec, ',', &step->enc_steps)
+                && read_number(&spec, MAX_WAIT_MS, '\0', &step->wait_ms);
     }
     return 0;
 }
@@ -262,10 +348,56 @@ static int step_advance_ms(const step_t *step)
             return step->duration_ms + step->wait_ms;
         case STEP_DRAG:
             return step->duration_ms + DRAG_SETTLE_MS + step->wait_ms;
+        case STEP_KEY:
+            return FRAME_MS + step->wait_ms;
+        case STEP_ENC_TURN:
+            return abs(step->enc_steps) * ENC_TURN_TICK_MS + step->wait_ms;
+        case STEP_ENC_PRESS:
+            return step->hold_ms + step->wait_ms;
         default:
             return step->wait_ms;
     }
 }
+
+/* Apply circular bezel mask on a copy buffer; never mutate s_fb so
+ * ui_dump_tree() framebuffer contrast sampling stays unpolluted. */
+static uint16_t *alloc_round_masked_rgb565(const void *pixels, int w, int h)
+{
+    if(!pixels || w <= 0 || h <= 0) return NULL;
+    size_t count = (size_t)w * (size_t)h;
+    uint16_t *copy = (uint16_t *)malloc(count * 2u);
+    if(!copy) return NULL;
+    memcpy(copy, pixels, count * 2u);
+
+    double cx = (double)w * 0.5;
+    double cy = (double)h * 0.5;
+    double rx = (double)w * 0.5;
+    double ry = (double)h * 0.5;
+    for(int y = 0; y < h; y++) {
+        double ny = ((double)y + 0.5 - cy) / ry;
+        double ny2 = ny * ny;
+        double gy = ny / ry;
+        uint16_t *row = copy + (size_t)y * (size_t)w;
+        for(int x = 0; x < w; x++) {
+            double nx = ((double)x + 0.5 - cx) / rx;
+            double d2 = nx * nx + ny2;
+            if(d2 > 1.0) {
+                row[x] = 0x0000u;
+            }
+            else if(d2 > 0.25) {
+                double d = sqrt(d2);
+                double gx = nx / rx;
+                double g = sqrt(gx * gx + gy * gy);
+                if(1.0 - d <= g * 1.1) {
+                    row[x] = ROUND_BEZEL_RGB565;
+                }
+            }
+        }
+    }
+    return copy;
+}
+
+static int g_round_mask = 0;
 
 static void tick_advance(int ms)
 {
@@ -278,11 +410,18 @@ static void tick_advance(int ms)
 
 static int write_raw(const char *path, const void *pixels, int w, int h)
 {
+    uint16_t *masked = g_round_mask ? alloc_round_masked_rgb565(pixels, w, h) : NULL;
+    if(g_round_mask && !masked) return -1;
+    const void *src = masked ? (const void *)masked : pixels;
     FILE *f = lvglui_fopen_utf8(path, L"wb");
-    if(!f) return -1;
+    if(!f) {
+        free(masked);
+        return -1;
+    }
     size_t n = (size_t)w * (size_t)h * 2u;
-    size_t written = fwrite(pixels, 1, n, f);
+    size_t written = fwrite(src, 1, n, f);
     int closed = fclose(f);
+    free(masked);
     return written == n && closed == 0 ? 0 : -1;
 }
 
@@ -399,6 +538,7 @@ int main(int argc, char ** argv)
         else if(strcmp(argv[i], "--page") == 0 && i + 1 < argc) page = atoi(argv[++i]);
         else if(strcmp(argv[i], "--list-pages") == 0 && i + 1 < argc) pages_path = argv[++i];
         else if(strcmp(argv[i], "--scroll") == 0 && i + 1 < argc) scroll_spec = argv[++i];
+        else if(strcmp(argv[i], "--round") == 0) g_round_mask = 1;
         else if(strcmp(argv[i], "--tap") == 0) {
             if(i + 1 >= argc) {
                 fprintf(stderr, "invalid tap %d: expected in-bounds x,y,waitMs\n", step_count + 1);
@@ -427,7 +567,7 @@ int main(int argc, char ** argv)
                         "longpress,x,y,holdMs,waitMs | longpress,@name,holdMs,waitMs | "
                         "swipe,x1,y1,x2,y2,durationMs,waitMs | swipe,@name,dir,durationMs,waitMs | "
                         "drag,x1,y1,x2,y2,durationMs,waitMs | drag,@name,dir|pct%%,durationMs,waitMs | "
-                        "wait,waitMs\n", step_count + 1);
+                        "wait,waitMs | key,name,waitMs | enc,+N|-N,waitMs | enc,press|longpress,holdMs,waitMs\n", step_count + 1);
                 return 2;
             }
             total_wait += step_advance_ms(&steps[step_count]);
@@ -529,6 +669,15 @@ int main(int argc, char ** argv)
                 ui_wait(step->wait_ms);
                 ok = 1;
                 break;
+            case STEP_KEY:
+                ok = ui_key(step->key_code, step->wait_ms) == 0;
+                break;
+            case STEP_ENC_TURN:
+                ok = ui_encoder_turn(step->enc_steps, step->wait_ms) == 0;
+                break;
+            case STEP_ENC_PRESS:
+                ok = ui_encoder_press(step->hold_ms, step->wait_ms) == 0;
+                break;
         }
         if(!ok) {
             if(step->named) {
@@ -574,7 +723,15 @@ int main(int argc, char ** argv)
         return 0;
     }
 
-    if(png_write_rgb565(out, (const unsigned char *)px, w, h) != 0) {
+    uint16_t *masked = g_round_mask ? alloc_round_masked_rgb565(px, w, h) : NULL;
+    if(g_round_mask && !masked) {
+        fprintf(stderr, "out of memory applying round mask\n");
+        ui_detach();
+        return 1;
+    }
+    int write_rc = png_write_rgb565(out, (const unsigned char *)(masked ? (const void *)masked : px), w, h);
+    free(masked);
+    if(write_rc != 0) {
         fprintf(stderr, "cannot write %s\n", out);
         return 1;
     }

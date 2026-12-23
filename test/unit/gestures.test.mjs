@@ -549,9 +549,9 @@ test('MCP render_ui exposes the gestures schema and rejects taps+gestures togeth
     assert.equal(gestures.type, 'array');
     assert.equal(gestures.minItems, 1);
     assert.equal(gestures.maxItems, MAX_STEPS);
-    assert.deepEqual(gestures.items.properties.type.enum, ['tap', 'longpress', 'swipe', 'drag', 'wait']);
+    assert.deepEqual(gestures.items.properties.type.enum, ['tap', 'longpress', 'swipe', 'drag', 'wait', 'key', 'enc']);
     for (const key of [
-      'target', 'dir', 'percent',
+      'target', 'dir', 'percent', 'key', 'action', 'steps',
       'x', 'y', 'x1', 'y1', 'x2', 'y2',
       'holdFrames', 'holdMs', 'durationFrames', 'durationMs', 'waitFrames', 'waitMs',
     ]) {
@@ -579,4 +579,51 @@ test('MCP render_ui exposes the gestures schema and rejects taps+gestures togeth
     await srv.close();
   }
   assert.equal(srv.stderr, '');
+});
+
+test('parseGesture and normalizeGestures support key and enc with strict validation and mixing', () => {
+  assert.deepEqual(parseGesture('key:NEXT'), { type: 'key', key: 'next', waitMs: 100 });
+  assert.deepEqual(parseGesture('key:Enter,2f'), { type: 'key', key: 'enter', waitFrames: 2, waitMs: 66 });
+  assert.deepEqual(parseGesture('enc:+1'), { type: 'enc', action: 'turn', steps: 1, waitMs: 100 });
+  assert.deepEqual(parseGesture('enc:-3,50ms'), { type: 'enc', action: 'turn', steps: -3, waitMs: 50 });
+  assert.deepEqual(parseGesture('enc:press'), { type: 'enc', action: 'press', holdMs: 60, waitMs: 150 });
+  assert.deepEqual(parseGesture('enc:press,200ms'), { type: 'enc', action: 'press', holdMs: 60, waitMs: 200 });
+  assert.deepEqual(parseGesture('enc:longpress'), { type: 'enc', action: 'longpress', holdMs: 600, waitMs: 150 });
+  assert.deepEqual(parseGesture('enc:longpress,800ms,50ms'), {
+    type: 'enc', action: 'longpress', holdMs: 800, waitMs: 50,
+  });
+
+  // Invalid key names and out-of-range encoder steps must be rejected.
+  for (const bad of [
+    'key:', 'key:space', 'key:enter,10ms,20ms', 'key:enter,-1ms',
+    'enc:', 'enc:0', 'enc:+0', 'enc:-0', 'enc:5', 'enc:+101', 'enc:-101',
+    'enc:press,10ms,20ms', 'enc:longpress,0ms', 'enc:+1,10ms,20ms', 'enc:spin',
+  ]) {
+    assert.throws(() => parseGesture(bad), /--gesture/, `expected rejection for ${bad}`);
+  }
+
+  // Encoding for shot.exe + duration budget calculation.
+  assert.equal(shotGestureArg({ type: 'key', key: 'next', waitMs: 100 }), 'key,next,100');
+  assert.equal(shotGestureArg({ type: 'enc', action: 'turn', steps: 2, waitMs: 80 }), 'enc,+2,80');
+  assert.equal(shotGestureArg({ type: 'enc', action: 'turn', steps: -1, waitMs: 100 }), 'enc,-1,100');
+  assert.equal(shotGestureArg({ type: 'enc', action: 'press', holdMs: 60, waitMs: 150 }), 'enc,press,60,150');
+  assert.equal(shotGestureArg({ type: 'enc', action: 'longpress', holdMs: 700, waitMs: 150 }), 'enc,longpress,700,150');
+  assert.equal(stepDurationMs({ type: 'key', key: 'next', waitMs: 100 }), 133);
+  assert.equal(stepDurationMs({ type: 'enc', action: 'turn', steps: -3, waitMs: 100 }), 148);
+  assert.equal(stepDurationMs({ type: 'enc', action: 'press', holdMs: 60, waitMs: 150 }), 210);
+
+  // Interleaving key/enc with touch gestures in CLI argv order.
+  const parsed = parseArgs([
+    'render',
+    '--shape', 'round',
+    '--gesture', 'enc:+1',
+    '--gesture', 'enc:press',
+    '--gesture', 'key:next',
+    '--gesture', 'key:enter',
+    '--tap', '120,120',
+  ]);
+  assert.equal(validationProblem(parsed.command, parsed.flags, parsed.positionals), null);
+  const steps = interactionSteps(parsed.flags);
+  assert.deepEqual(steps.map((s) => s.type), ['enc', 'enc', 'key', 'key', 'tap']);
+  assert.equal(normalizeGestures(steps, { width: 240, height: 240 }).length, 5);
 });

@@ -79,6 +79,29 @@ UI_EXPORT int         ui_wheel(int x, int y, int dx, int dy);
  * not attached or pointer creation fails. */
 UI_EXPORT int         ui_pointer_event(int x, int y, int pressed);
 
+/* LVGL 9 key codes shared between ui_entry.c, shot_main.c and preview_main.c
+ * (preview_main.c does not include lvgl.h). */
+enum {
+    UI_KEY_HOME      = 2,
+    UI_KEY_END       = 3,
+    UI_KEY_BACKSPACE = 8,
+    UI_KEY_NEXT      = 9,
+    UI_KEY_ENTER     = 10,
+    UI_KEY_PREV      = 11,
+    UI_KEY_UP        = 17,
+    UI_KEY_DOWN      = 18,
+    UI_KEY_RIGHT     = 19,
+    UI_KEY_LEFT      = 20,
+    UI_KEY_ESC       = 27,
+    UI_KEY_DEL       = 127,
+};
+
+/* Live preview keypad and encoder events (lazily created on first use, bound
+ * to lv_group_get_default() before dispatch). Edge transitions read immediately
+ * so fast taps/turns are never dropped. Return 0 on success, -1 on failure. */
+UI_EXPORT int         ui_key_event(uint32_t key, int pressed);
+UI_EXPORT int         ui_encoder_event(int diff, int pressed);
+
 /* Resolved screen coordinates for one gesture step. */
 typedef struct {
     int x1;
@@ -108,6 +131,10 @@ int ui_tap(int x, int y);
 int ui_longpress(int x, int y, int hold_ms);
 int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms);
 void ui_wait(int wait_ms);
+/* Headless-only keypad and encoder helpers (not exported by ui.dll). */
+int ui_key(uint32_t key, int wait_ms);
+int ui_encoder_turn(int steps, int wait_ms);
+int ui_encoder_press(int hold_ms, int wait_ms);
 /* Headless-only runtime target resolution for `@name` gestures. Updates
  * layout on the active screen (fallback: lv_layer_top()), rejects missing,
  * hidden (self or ancestor) or off-screen widgets, and writes a clear error

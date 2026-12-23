@@ -32,6 +32,8 @@ const EXPECTED_EXPORTS = [
   'ui_scroll',
   'ui_wheel',
   'ui_pointer_event',
+  'ui_key_event',
+  'ui_encoder_event',
   'ui_mem_info',
 ];
 
@@ -305,7 +307,8 @@ int wmain(int argc, wchar_t **argv)
     static const char *const k_exports[] = {
         "ui_attach", "ui_tick", "ui_pixels", "ui_detach",
         "ui_page_total", "ui_page_name_at", "ui_set_page", "ui_page_index",
-        "ui_goto_page", "ui_scroll", "ui_wheel", "ui_pointer_event", "ui_mem_info"
+        "ui_goto_page", "ui_scroll", "ui_wheel", "ui_pointer_event",
+        "ui_key_event", "ui_encoder_event", "ui_mem_info"
     };
     for(size_t i = 0; i < sizeof(k_exports) / sizeof(k_exports[0]); i++) {
         if(!GetProcAddress(dll, k_exports[i])) {
@@ -442,7 +445,7 @@ int wmain(int argc, wchar_t **argv)
 
     detach();
     FreeLibrary(dll);
-    printf("OK exports=13 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d scr2Wheel=%d scr2Scroll=%d\\n",
+    printf("OK exports=15 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d scr2Wheel=%d scr2Scroll=%d\\n",
            clicks1, sw1, longs1, slider75, slider100, scroll_rel, scroll_after, clicks_post_reload, scr2_wheel, scr2_scroll);
     return 0;
 }
@@ -620,7 +623,7 @@ test('ui.dll exports ui_pointer_event and handles click, longpress, drag, scroll
   const lastLine = String(run.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
   assert.match(
     lastLine,
-    /^OK exports=13 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1 scr2Wheel=[1-9]\d* scr2Scroll=\d+$/,
+    /^OK exports=15 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1 scr2Wheel=[1-9]\d* scr2Scroll=\d+$/,
     `unexpected probe output: ${JSON.stringify(run.stdout)}`,
   );
   const scrollMatch = lastLine.match(/scrollRel=(\d+)\s+scrollAfter=(\d+)/);

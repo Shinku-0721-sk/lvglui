@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { DISPLAY_MAX, DISPLAY_MIN } from './config.mjs';
+import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from './config.mjs';
 
 const CONFIG_FILE = 'lvglui.json';
 const TEMPLATE_DIR = 'ui-template';
@@ -181,7 +181,7 @@ function configPath(rootAbs, value) {
   return toPosix(insideRoot(rel) ? rel : abs);
 }
 
-function buildConfig({ rootAbs, uiDir, width, height, idfPath, lvglDir }) {
+function buildConfig({ rootAbs, uiDir, width, height, shape, idfPath, lvglDir }) {
   const config = { schema: 1 };
   const idf = configPath(rootAbs, idfPath);
   if (idf !== null) config.idfPath = idf;
@@ -190,6 +190,7 @@ function buildConfig({ rootAbs, uiDir, width, height, idfPath, lvglDir }) {
   config.uiDir = uiDir;
   config.entry = 'ui_start';
   config.display = { width, height, colorDepth: 16 };
+  if (shape === 'round') config.display.shape = 'round';
   config.build = { dir: '.lvglui/build' };
   config.font = { mode: 'off', dynamic: 'labels', file: '', size: 16, name: '', cjk: false, fsPath: '', freetypeDir: '' };
   return config;
@@ -252,7 +253,7 @@ function checkTarget({ problems, rootAbs, abs, rel, files, label }) {
   }
 }
 
-export function initProject(ctx, { width, height, force = false } = {}) {
+export function initProject(ctx, { width, height, shape, force = false } = {}) {
   void force;
 
   const created = [];
@@ -295,6 +296,11 @@ export function initProject(ctx, { width, height, force = false } = {}) {
         `width/height 必须是 ${DISPLAY_MIN}..${DISPLAY_MAX} 的整数，来自 --width/--height 或 ctx.display；` +
           `收到 width=${show(resolvedWidth)}, height=${show(resolvedHeight)}；init 不会默认 240x320`,
       );
+    }
+
+    const resolvedShape = shape ?? display.shape ?? 'rect';
+    if (!DISPLAY_SHAPES.includes(resolvedShape)) {
+      problems.push(`shape 必须是 "rect" 或 "round"，收到 ${show(resolvedShape)}`);
     }
 
     // ---- Target directories: the UI component (config.uiDir, then ctx.uiDir,
@@ -396,6 +402,7 @@ export function initProject(ctx, { width, height, force = false } = {}) {
       uiDir: toPosix(relTarget),
       width: resolvedWidth,
       height: resolvedHeight,
+      shape: resolvedShape,
       idfPath: ctx.idf?.path,
       lvglDir,
     });

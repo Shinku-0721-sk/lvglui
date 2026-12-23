@@ -119,3 +119,22 @@ test('null uiDir/build/font are problems but display:null is a default', () => {
   assert.deepEqual(r.config.font, { mode: 'off', dynamic: 'labels', file: '', size: 16, name: '', cjk: false, fsPath: '', freetypeDir: '' });
   assert.equal(normalizeConfig({ display: null }, 'D:/proj').ok, true);
 });
+
+test('validates optional display.shape while staying backward compatible', () => {
+  const omitted = normalizeConfig({ display: { width: 240, height: 240, colorDepth: 16 } }, 'D:/proj');
+  assert.equal(omitted.ok, true);
+  assert.equal(Object.hasOwn(omitted.config.display, 'shape'), false);
+
+  const rect = normalizeConfig({ display: { width: 240, height: 240, colorDepth: 16, shape: 'rect' } }, 'D:/proj');
+  assert.equal(rect.ok, true);
+  assert.equal(rect.config.display.shape, 'rect');
+
+  const round = normalizeConfig({ display: { width: 240, height: 240, colorDepth: 16, shape: 'round' } }, 'D:/proj');
+  assert.equal(round.ok, true);
+  assert.equal(round.config.display.shape, 'round');
+
+  const bad = normalizeConfig({ display: { width: 240, height: 240, colorDepth: 16, shape: 'hexagon' } }, 'D:/proj');
+  assert.equal(bad.ok, false);
+  assert.match(bad.problems.join(' '), /display\.shape/);
+  assert.match(bad.problems.join(' '), /hexagon/);
+});

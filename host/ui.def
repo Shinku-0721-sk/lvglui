@@ -12,4 +12,6 @@ EXPORTS
     ui_scroll
     ui_wheel
     ui_pointer_event
+    ui_key_event
+    ui_encoder_event
     ui_mem_info

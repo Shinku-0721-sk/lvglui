@@ -139,7 +139,7 @@ node cli/lvglui.mjs preview --project D:/my_project
 | --- | --- |
 | `init` | 给工程注入 UI 骨架和 `lvglui.json`（保留已有 `components/ui_port/`） |
 | `render` | 编译 + 跑帧 + 输出 PNG / `tree.json` / `meta.json`（默认命令） |
-| `preview` | 打开实时预览窗口（保存即刷新；左键点击/长按/拖拽滑块与列表、滚轮滚动；标题栏/右键/中键/`Alt+左键`移窗；多页 `PgUp/PgDn`、`←/→`、`1-9`；`--topmost` 置顶；`--stop` 关闭） |
+| `preview` | 打开实时预览窗口（保存即刷新；左键点击/长按/拖拽滑块与列表、滚轮滚动；`Enter`/`Tab`/`Shift+Tab`/`Backspace`/`Delete`/`Alt+方向键` 按键交互，`Shift+滚轮`/`Shift+左键` 旋钮编码器；标题栏/右键/中键/`Alt+左键`移窗；多页 `PgUp/PgDn`、`←/→`、`1-9`；`--shape round` 圆屏遮罩；`--topmost` 置顶；`--stop` 关闭） |
 | `serve` | 启动 HTTP + SSE 网页预览（`127.0.0.1:8765`，端口占用自动 +1） |
 | `watch` | 监听 UI `.c/.h` 变化并防抖 300ms 自动重渲 |
 | `build` | 只编译 host 渲染器 |
@@ -154,6 +154,7 @@ node cli/lvglui.mjs preview --project D:/my_project
 
 - `--project <dir>`：工程根目录（默认 `LVGLUI_PROJECT` 或当前目录）
 - `--width <n> / --height <n>`：分辨率（`sdkconfig` / `lvglui.json` 无法唯一确定时必填）
+- `--shape <rect|round>`：屏幕形状（默认 `rect`；`init` 仅在 `round` 时写入 `display.shape`，`render`/`preview` 临时覆盖本次圆屏表圈遮罩与 `[round-clip]` 诊断）
 - `--frames <n>`：预热帧数，默认 `12`（每帧 33 ms 虚拟时钟）
 - `--out <dir>`：输出**目录**（默认 `<project>/.lvglui/out`）
 - `--no-build` / `--rebuild`（`--force-build`）：跳过编译复用现有 `shot.exe`，或强制走构建流程（默认智能增量，零改动跳过）
@@ -199,7 +200,9 @@ node cli/lvglui.mjs preview --project D:/my_project
   - `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `swipe:@<name>,<dir>[,<dur>][,<wait>]`（`dir`: `up|down|left|right`，`dur` 默认 200ms，保留惯性）
   - `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `drag:@<name>,<dir|pct%>[,<dur>][,<wait>]`（`dur` 默认 330ms，到达后按住 132ms 消惯性）
   - `wait:<dur>`（仅推进虚拟时钟，不碰虚拟指针）
-- **无图静态视觉/布局诊断**：`render` 与 MCP `render_ui` 会在完整 `tree.json` 上自动检查五类问题并写入 `meta.json.warnings`（即便 `includeImage: false`、`treeMode: "none"` 也照常返回）：越界裁剪（`[clip]`）、低对比度隐形文字（`[low-contrast]`，基于真实 RGB565 帧缓冲众数背景采样，WCAG < 2.5）、同级语义/交互控件重叠（`[overlap]`）、过小点击热区（`[tiny-target]`，< 20×20px）与同屏重复 `@name`（`[duplicate-name]`）。
+  - `key:<name>[,<wait>]`（物理按键：`up|down|left|right|enter|esc|next|prev|home|end|backspace|del`，默认 `wait` 100ms）
+  - `enc:<+N|-N|press|longpress>[,<hold>][,<wait>]`（旋钮编码器：`+N/-N` 格数 `1..100` 默认 `wait` 100ms；`press` 60ms / `longpress` 默认 600ms，默认 `wait` 150ms）
+- **无图静态视觉/布局诊断**：`render` 与 MCP `render_ui` 会在完整 `tree.json` 上自动检查六类问题并写入 `meta.json.warnings`（即便 `includeImage: false`、`treeMode: "none"` 也照常返回）：越界裁剪（`[clip]`）、低对比度隐形文字（`[low-contrast]`，基于真实 RGB565 帧缓冲众数背景采样，WCAG < 2.5）、同级语义/交互控件重叠（`[overlap]`）、过小点击热区（`[tiny-target]`，< 20×20px）、同屏重复 `@name`（`[duplicate-name]`）与圆屏内切圆越界（`[round-clip]`，`display.shape: "round"` 或 `--shape round` 时启用）。
 - **LVGL 堆监控**：`render` 与 `preview` 直接报告固件同一套 LVGL builtin 堆（`memory.lvgl` 的 `total`/`free`/`maxUsed`/`usedPct`/`fragPct`），不拿误导性的进程 RSS 充数；`allPages` 时取最坏页并附带 `perPage`。
 - **产物与一致性**：只写入 `<project>/.lvglui/build/` 和 `<project>/.lvglui/out/`；手势/点击产物通过私有 `.stage-*` 原子发布（`meta.json` 最后落盘），失败时保留上一版成功产物。更多内部架构细节见 [`docs/HANDOVER.md`](docs/HANDOVER.md)。
 

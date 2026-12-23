@@ -209,10 +209,11 @@ function resolveColorDepth(config, sdkconfig, warnings) {
  * @param {string} [options.root] project root, diagnostics only
  * @param {object} [options.config] normalized lvglui.json data
  * @param {object|Map} [options.sdkconfig] parseSdkconfig result (keys without CONFIG_)
- * @param {{width?: number, height?: number}} [options.cli]
+ * @param {{width?: number, height?: number, shape?: 'rect'|'round'}} [options.cli]
  * @param {string} [options.sourceText] already-concatenated C source text
  * @returns {{ok:boolean, width:number|null, height:number|null,
- *   colorDepth:number|null, source:'cli'|'config'|'sdkconfig'|'source'|null,
+ *   colorDepth:number|null, shape:'rect'|'round',
+ *   source:'cli'|'config'|'sdkconfig'|'source'|null,
  *   problem:string|null, warnings:string[]}}
  */
 export function detectDisplay({ root, config, sdkconfig, cli = {}, sourceText = '' } = {}) {
@@ -222,6 +223,7 @@ export function detectDisplay({ root, config, sdkconfig, cli = {}, sourceText = 
     width: null,
     height: null,
     colorDepth: null,
+    shape: 'rect',
     source: null,
     problem: null,
     warnings,
@@ -233,18 +235,35 @@ export function detectDisplay({ root, config, sdkconfig, cli = {}, sourceText = 
   let resolution = null;
   let problem = null;
 
-  // ---- 1. CLI ----------------------------------------------------------
-  const cliHasWidth = isGiven(cliArgs.width);
-  const cliHasHeight = isGiven(cliArgs.height);
-  if (cliHasWidth || cliHasHeight) {
-    if (cliHasWidth !== cliHasHeight) {
-      problem = `--width and --height must be given together (missing ${cliHasWidth ? '--height' : '--width'})${where}`;
+  // ---- 0. Shape (cli > config.display.shape > 'rect') ------------------
+  if (isGiven(cliArgs.shape)) {
+    if (cliArgs.shape !== 'rect' && cliArgs.shape !== 'round') {
+      problem = `--shape must be "rect" or "round", got ${show(cliArgs.shape)}`;
     } else {
-      const width = positiveInteger(cliArgs.width);
-      const height = positiveInteger(cliArgs.height);
-      if (width === null) problem = `--width must be a positive integer, got ${show(cliArgs.width)}`;
-      else if (height === null) problem = `--height must be a positive integer, got ${show(cliArgs.height)}`;
-      else resolution = { width, height, source: 'cli' };
+      result.shape = cliArgs.shape;
+    }
+  } else if (isPlainObject(config?.display) && isGiven(config.display.shape)) {
+    if (config.display.shape !== 'rect' && config.display.shape !== 'round') {
+      problem = `config.display.shape must be "rect" or "round", got ${show(config.display.shape)}`;
+    } else {
+      result.shape = config.display.shape;
+    }
+  }
+
+  // ---- 1. CLI ----------------------------------------------------------
+  if (!problem) {
+    const cliHasWidth = isGiven(cliArgs.width);
+    const cliHasHeight = isGiven(cliArgs.height);
+    if (cliHasWidth || cliHasHeight) {
+      if (cliHasWidth !== cliHasHeight) {
+        problem = `--width and --height must be given together (missing ${cliHasWidth ? '--height' : '--width'})${where}`;
+      } else {
+        const width = positiveInteger(cliArgs.width);
+        const height = positiveInteger(cliArgs.height);
+        if (width === null) problem = `--width must be a positive integer, got ${show(cliArgs.width)}`;
+        else if (height === null) problem = `--height must be a positive integer, got ${show(cliArgs.height)}`;
+        else resolution = { width, height, source: 'cli' };
+      }
     }
   }
 

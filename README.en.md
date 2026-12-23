@@ -139,7 +139,7 @@ Once every assertion passes, call `render_ui({ allPages: true })` once to inspec
 | --- | --- |
 | `init` | Inject UI skeleton and `lvglui.json` (keeps existing `components/ui_port/` untouched) |
 | `render` | Build + advance frames + write PNG / `tree.json` / `meta.json` (default command) |
-| `preview` | Open live window (rebuild on save; left-click/long-press/drag sliders & lists, wheel scroll; drag title bar/RMB/MMB/`Alt+Left` to move; `PgUp/PgDn`, `←/→`, `1-9` for pages; `--topmost`; `--stop`) |
+| `preview` | Open live window (rebuild on save; left-click/long-press/drag sliders & lists, wheel scroll; `Enter`/`Tab`/`Shift+Tab`/`Backspace`/`Delete`/`Alt+Arrows` keypad, `Shift+Wheel`/`Shift+Left` encoder; drag title bar/RMB/MMB/`Alt+Left` to move; `PgUp/PgDn`, `←/→`, `1-9` for pages; `--shape round` bezel mask; `--topmost`; `--stop`) |
 | `serve` | HTTP + SSE browser preview (`127.0.0.1:8765`, auto-increments if busy) |
 | `watch` | Watch UI `.c/.h` files and re-render after a 300ms debounce |
 | `build` | Compile the host renderer only |
@@ -154,6 +154,7 @@ Once every assertion passes, call `render_ui({ allPages: true })` once to inspec
 
 - `--project <dir>`: project root (defaults to `LVGLUI_PROJECT` or cwd)
 - `--width <n> / --height <n>`: display size (required when `sdkconfig` / `lvglui.json` cannot uniquely determine it)
+- `--shape <rect|round>`: display shape (`rect` by default; `init` writes `display.shape` only when `round`, while `render`/`preview` override the circular bezel mask and `[round-clip]` checks for that run)
 - `--frames <n>`: warm-up frames, default `12` (33 ms virtual time per frame)
 - `--out <dir>`: output **directory** (default `<project>/.lvglui/out`)
 - `--no-build` / `--rebuild` (`--force-build`): reuse an existing `shot.exe`, or force a rebuild (default is smart incremental with zero-change skip)
@@ -199,7 +200,9 @@ You can also configure `toolchain`, `cc`, `vcvars`, `cmake`, and `ninja` under `
   - `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `swipe:@<name>,<dir>[,<dur>][,<wait>]` (`dir`: `up|down|left|right`, `dur` defaults to 200 ms, preserves scroll velocity)
   - `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `drag:@<name>,<dir|pct%>[,<dur>][,<wait>]` (`dur` defaults to 330 ms, holds 132 ms at endpoint to kill scroll inertia)
   - `wait:<dur>` (advances virtual clock without creating or touching a virtual pointer)
-- **Image-free static visual & layout diagnostics:** `render` and MCP `render_ui` inspect the full raw `tree.json` and emit warnings into `meta.json.warnings` and CLI/MCP output (even with `includeImage: false` and `treeMode: "none"`): clipping/overflow (`[clip]`), low-contrast invisible labels (`[low-contrast]`, WCAG < 2.5 sampled from the real RGB565 framebuffer mode background), overlapping semantic/interactive siblings (`[overlap]`), tiny clickable targets (`[tiny-target]`, < 20×20px), and duplicate visible `@name` identifiers (`[duplicate-name]`).
+  - `key:<name>[,<wait>]` (keypad key: `up|down|left|right|enter|esc|next|prev|home|end|backspace|del`, default `wait` 100 ms)
+  - `enc:<+N|-N|press|longpress>[,<hold>][,<wait>]` (rotary encoder: `+N/-N` in `1..100`, default `wait` 100 ms; `press` 60 ms / `longpress` default 600 ms, default `wait` 150 ms)
+- **Image-free static visual & layout diagnostics:** `render` and MCP `render_ui` inspect the full raw `tree.json` and emit warnings into `meta.json.warnings` and CLI/MCP output (even with `includeImage: false` and `treeMode: "none"`): clipping/overflow (`[clip]`), low-contrast invisible labels (`[low-contrast]`, WCAG < 2.5 sampled from the real RGB565 framebuffer mode background), overlapping semantic/interactive siblings (`[overlap]`), tiny clickable targets (`[tiny-target]`, < 20×20px), duplicate visible `@name` identifiers (`[duplicate-name]`), and round-screen inscribed-circle clipping (`[round-clip]` when `display.shape: "round"` or `--shape round`).
 - **LVGL heap stats:** `render` and `preview` report the exact same LVGL builtin heap used on device (`memory.lvgl`: `total`/`free`/`maxUsed`/`usedPct`/`fragPct`) instead of misleading process RSS. With `allPages`, `memory.lvgl` reports the worst page plus `perPage`.
 - **Artifacts &amp; safety:** outputs stay inside `<project>/.lvglui/build/` and `<project>/.lvglui/out/`. Tap/gesture bundles publish atomically from a private `.stage-*` directory (`meta.json` last), leaving the previous good output intact on failure. Deep internals live in [`docs/HANDOVER.md`](docs/HANDOVER.md).
 

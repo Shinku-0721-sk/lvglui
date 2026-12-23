@@ -17,12 +17,12 @@ import { initProject } from '../core/init.mjs';
 import { previewProject, stopPreview } from '../core/preview.mjs';
 import { renderProject } from '../core/render.mjs';
 import { FRAME_MS, MAX_TAPS, MAX_WAIT_MS } from '../core/taps.mjs';
-import { MAX_STEPS, MAX_TOTAL_MS } from '../core/gestures.mjs';
+import { ENC_ACTIONS, KEY_NAMES, MAX_ENC_STEPS, MAX_STEPS, MAX_TOTAL_MS } from '../core/gestures.mjs';
 import { buildInteractiveTree, readTree } from '../core/tree.mjs';
 import { MAX_EXPECTATIONS, evaluateExpectations, validateExpectations } from '../core/stepdiff.mjs';
 import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
-import { DISPLAY_MAX, DISPLAY_MIN } from '../core/config.mjs';
+import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const FALLBACK_PROTOCOL = PROTOCOL_VERSIONS[0];
@@ -135,6 +135,11 @@ const HEIGHT_ARG = {
   maximum: DISPLAY_MAX,
   description: `屏幕高（${DISPLAY_MIN}..${DISPLAY_MAX}）；缺省用 lvglui.json/sdkconfig`,
 };
+const SHAPE_ARG = {
+  type: 'string',
+  enum: DISPLAY_SHAPES,
+  description: '屏幕形状：rect（矩形，默认）或 round（圆屏遮罩与内切圆越界诊断）',
+};
 
 const GESTURE_DURATION_MAX_FRAMES = MAX_TOTAL_MS / FRAME_MS;
 const TREE_MODES = ['compact', 'interactive', 'none'];
@@ -179,11 +184,13 @@ const GESTURES_ARG = {
   minItems: 1,
   maxItems: MAX_STEPS,
   description:
-    '按顺序执行高层手势（支持绝对像素或运行时控件名 @<name>，可跨页连招），每步保存 PNG 和树。支持 5 种 type：' +
+    '按顺序执行高层手势（支持绝对像素、运行时控件名 @<name>、物理按键与旋钮编码器，可跨页连招），每步保存 PNG 和树。支持 7 种 type：' +
     'tap{x,y|target,wait?}；longpress{x,y|target,hold?=600ms,wait?}；' +
     'swipe{x1,y1,x2,y2|target+dir,duration?=200ms,wait?}（快速滑动，松手保留惯性/触发方向手势）；' +
     'drag{x1,y1,x2,y2|target+(dir|percent),duration?=330ms,wait?}（到达终点后静止 132ms 消惯性再松手；percent 为 0..100 整数专为滑块定位）；' +
-    'wait{waitMs|waitFrames}（必填 >0，仅推进虚拟时间）。' +
+    'wait{waitMs|waitFrames}（必填 >0，仅推进虚拟时间）；' +
+    'key{key,wait?=100ms}（物理按键：up/down/left/right/enter/esc/next/prev/home/end/backspace/del，按下 33ms 后松开）；' +
+    'enc{action:"turn",steps,wait?=100ms} | enc{action:"press",wait?=150ms} | enc{action:"longpress",hold?=600ms,wait?=150ms}（旋钮编码器，steps 为 -100..100 非零整数）。' +
     'target 形如 "@btn_ok"（仅 [A-Za-z0-9_.-]{1,64}，需 LV_USE_OBJ_NAME=1）；dir 为 up|down|left|right。' +
     '时长可用 *Frames（每帧 33ms）或 *Ms，二者互斥；不能与 taps 或 allPages 同用',
   items: {
@@ -191,10 +198,13 @@ const GESTURES_ARG = {
     required: ['type'],
     additionalProperties: false,
     properties: {
-      type: { type: 'string', enum: ['tap', 'longpress', 'swipe', 'drag', 'wait'] },
+      type: { type: 'string', enum: ['tap', 'longpress', 'swipe', 'drag', 'wait', 'key', 'enc'] },
       target: { type: 'string', pattern: '^@[A-Za-z0-9_.-]{1,64}$' },
       dir: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
       percent: { type: 'integer', minimum: 0, maximum: 100 },
+      key: { type: 'string', enum: KEY_NAMES },
+      action: { type: 'string', enum: ENC_ACTIONS },
+      steps: { type: 'integer', minimum: -MAX_ENC_STEPS, maximum: MAX_ENC_STEPS },
       x: { type: 'integer', minimum: 0 },
       y: { type: 'integer', minimum: 0 },
       x1: { type: 'integer', minimum: 0 },
@@ -238,6 +248,14 @@ const GESTURES_ARG = {
         if: { properties: { type: { const: 'wait' } }, required: ['type'] },
         then: { anyOf: [{ required: ['waitMs'] }, { required: ['waitFrames'] }] },
       },
+      {
+        if: { properties: { type: { const: 'key' } }, required: ['type'] },
+        then: { required: ['key'] },
+      },
+      {
+        if: { properties: { type: { const: 'enc' } }, required: ['type'] },
+        then: { required: ['action'] },
+      },
     ],
   },
 };
@@ -266,6 +284,7 @@ const TOOLS = [
         project: PROJECT_ARG,
         width: WIDTH_ARG,
         height: HEIGHT_ARG,
+        shape: SHAPE_ARG,
         force: { type: 'boolean', description: 'v1 保留参数，当前不覆盖已有文件' },
       },
       additionalProperties: false,
@@ -284,6 +303,7 @@ const TOOLS = [
         project: PROJECT_ARG,
         width: WIDTH_ARG,
         height: HEIGHT_ARG,
+        shape: SHAPE_ARG,
         frames: { type: 'number', description: '截图前跑几帧（默认 12 × 33ms）' },
         rebuild: {
           type: 'boolean',
@@ -391,6 +411,7 @@ const TOOLS = [
         project: PROJECT_ARG,
         width: WIDTH_ARG,
         height: HEIGHT_ARG,
+        shape: SHAPE_ARG,
         topmost: { type: 'boolean', description: '让窗口保持在其它窗口之上（Ctrl+Alt+T 也可以随时切换）' },
         page: { type: 'string', description: '启动页：页名或从 1 开始的页号（需要 ui_page_* 契约）' },
         stop: { type: 'boolean', description: '关闭本工具启动的预览窗口，不再打开新窗口' },
@@ -425,6 +446,7 @@ function load(project, requireUi, args = {}) {
     projectDir: project,
     cliWidth: args.width,
     cliHeight: args.height,
+    cliShape: args.shape,
     requireUi,
   });
 }
@@ -483,6 +505,7 @@ export function renderToolOptions(args = {}) {
     taps: args.taps,
     gestures: args.gestures,
     maxHeapPct: args.maxHeapPct,
+    shape: args.shape,
   };
 }
 
@@ -506,6 +529,11 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       }
     }
   }
+  if (Object.prototype.hasOwnProperty.call(props, 'shape') && args.shape !== undefined) {
+    if (!DISPLAY_SHAPES.includes(args.shape)) {
+      return errorResult(`shape 必须是 rect 或 round，收到 ${JSON.stringify(args.shape)}`);
+    }
+  }
 
   let project;
   try {
@@ -526,10 +554,11 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       projectDir: project,
       cliWidth: args.width,
       cliHeight: args.height,
+      cliShape: args.shape,
       requireUi: false,
     });
     if (!ctx.ok) return errorResult('工程探测失败，未写入任何文件', { problems: ctx.problems });
-    const r = initProject(ctx, { width: args.width, height: args.height, force: args.force === true });
+    const r = initProject(ctx, { width: args.width, height: args.height, shape: args.shape, force: args.force === true });
     return toolResult(r, !r.ok);
   }
 
@@ -744,7 +773,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     }
     // ui_port.h lives outside uiDir; the preview window must watch it too.
     const extraWatch = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? [ctx.portInclude] : [];
-    const p = previewProject(ctx, { topmost: args.topmost === true, page: args.page, extraWatch });
+    const p = previewProject(ctx, { topmost: args.topmost === true, page: args.page, extraWatch, shape: args.shape });
     return toolResult(p, !p.ok);
   }
 

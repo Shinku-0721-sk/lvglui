@@ -9,6 +9,7 @@ const CONFIG_FILE = 'lvglui.json';
 // would immediately reject.
 export const DISPLAY_MIN = 16;
 export const DISPLAY_MAX = 2048;
+export const DISPLAY_SHAPES = ['rect', 'round'];
 
 const DEFAULTS = {
   schema: 1,
@@ -120,7 +121,7 @@ export function normalizeConfig(data, root) {
       problems.push(`display must be an object with width, height and colorDepth, got ${JSON.stringify(data.display)}`);
     } else {
       const before = problems.length;
-      const { width, height, colorDepth } = data.display;
+      const { width, height, colorDepth, shape } = data.display;
       if (!Number.isInteger(width) || width < DISPLAY_MIN || width > DISPLAY_MAX) {
         problems.push(`display.width must be an integer between ${DISPLAY_MIN} and ${DISPLAY_MAX}, got ${JSON.stringify(width)}`);
       }
@@ -130,8 +131,12 @@ export function normalizeConfig(data, root) {
       if (colorDepth !== 16) {
         problems.push(`display.colorDepth must be 16, got ${JSON.stringify(colorDepth)}`);
       }
+      if (shape !== undefined && !DISPLAY_SHAPES.includes(shape)) {
+        problems.push(`display.shape must be "rect" or "round", got ${JSON.stringify(shape)}`);
+      }
       if (problems.length === before) {
         config.display = { ...data.display, width, height, colorDepth };
+        if (shape !== undefined) config.display.shape = shape;
       }
     }
   }

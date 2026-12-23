@@ -55,13 +55,18 @@ static int                    (*p_set_page)(int);
 static int                    (*p_goto_page)(int);
 static int                    (*p_scroll)(int, int, int, int);
 static int                    (*p_pointer)(int, int, int);
+static int                    (*p_key)(uint32_t, int);
+static int                    (*p_encoder)(int, int);
 static int                    (*p_mem)(char *, int);
 
-static int   g_ptr_down;
-static int   g_ptr_dirty;
-static int   g_ptr_last_x;
-static int   g_ptr_last_y;
-static int   g_win_dragging;
+static int      g_ptr_down;
+static int      g_ptr_dirty;
+static int      g_ptr_last_x;
+static int      g_ptr_last_y;
+static int      g_enc_down;
+static uint32_t g_key_down;
+static int      g_round_mask;
+static int      g_win_dragging;
 static POINT g_win_drag_start;
 static POINT g_win_origin;
 
@@ -556,7 +561,7 @@ static void usage(void)
             "usage: preview.exe --dll <ui.dll> --build-cmd <build.cmd>\n"
             "                   [--project <root>] [--ui-dir <dir>] [--build-dir <dir>]\n"
             "                   [--fast-build <build-ui.cmd>] [--cmake <exe>] [--vcvars <bat>]\n"
-            "                   [--width <n>] [--height <n>] [--topmost] [--page <name>]\n"
+            "                   [--width <n>] [--height <n>] [--topmost] [--round] [--page <name>]\n"
             "                   [--watch <path>]...\n");
 }
 
@@ -737,6 +742,7 @@ static void log_memory(void)
 }
 
 static void release_pointer(void);
+static void release_inputs(void);
 
 static void goto_page(int index)
 {
@@ -744,6 +750,7 @@ static void goto_page(int index)
     if(!p_goto_page || g_page_total <= 0) return;
     if(index < 0 || index >= g_page_total) return;
     release_pointer();
+    release_inputs();
     if(p_goto_page(index) != 0) return;
     log_memory();
 
@@ -774,6 +781,40 @@ static void release_pointer(void)
     if(p_pointer) p_pointer(g_ptr_last_x, g_ptr_last_y, 0);
     if(g_hwnd && GetCapture() == g_hwnd) ReleaseCapture();
     if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static void release_inputs(void)
+{
+    if(g_key_down) {
+        uint32_t k = g_key_down;
+        g_key_down = 0;
+        if(p_key) p_key(k, 0);
+    }
+    if(g_enc_down) {
+        g_enc_down = 0;
+        if(p_encoder) p_encoder(0, 0);
+        if(g_hwnd && GetCapture() == g_hwnd) ReleaseCapture();
+    }
+}
+
+static uint32_t map_preview_key(WPARAM wp, int alt_down, int shift_down)
+{
+    if(alt_down) {
+        switch(wp) {
+            case VK_UP:    return UI_KEY_UP;
+            case VK_DOWN:  return UI_KEY_DOWN;
+            case VK_LEFT:  return UI_KEY_LEFT;
+            case VK_RIGHT: return UI_KEY_RIGHT;
+            default:       return 0;
+        }
+    }
+    switch(wp) {
+        case VK_RETURN: return UI_KEY_ENTER;
+        case VK_TAB:    return shift_down ? UI_KEY_PREV : UI_KEY_NEXT;
+        case VK_BACK:   return UI_KEY_BACKSPACE;
+        case VK_DELETE: return UI_KEY_DEL;
+        default:        return 0;
+    }
 }
 
 static void refresh_now(HWND hwnd)
@@ -816,6 +857,7 @@ static void end_window_drag(void)
 static void unload_ui(void)
 {
     release_pointer();
+    release_inputs();
     if(g_dll) {
         if(p_detach) p_detach();
         FreeLibrary(g_dll);
@@ -823,6 +865,7 @@ static void unload_ui(void)
         p_attach = NULL; p_tick = NULL; p_pixels = NULL; p_detach = NULL;
         p_page_total = NULL; p_page_name = NULL; p_page_index = NULL;
         p_set_page = NULL; p_goto_page = NULL; p_scroll = NULL; p_pointer = NULL;
+        p_key = NULL; p_encoder = NULL;
         p_mem = NULL;
         g_page_total = 0;
     }
@@ -886,6 +929,8 @@ static int load_ui(void)
     int (*goto_page_fn)(int);
     int (*scroll)(int, int, int, int);
     int (*pointer)(int, int, int);
+    int (*key_fn)(uint32_t, int);
+    int (*encoder_fn)(int, int);
     int (*mem)(char *, int);
     /* The page and input exports are optional: an older ui.dll built without
        them simply omits those features and keeps working without crashing. */
@@ -896,6 +941,8 @@ static int load_ui(void)
     goto_page_fn  = (int (*)(int))                GetProcAddress(lib, "ui_goto_page");
     scroll        = (int (*)(int, int, int, int)) GetProcAddress(lib, "ui_wheel");
     pointer       = (int (*)(int, int, int))      GetProcAddress(lib, "ui_pointer_event");
+    key_fn        = (int (*)(uint32_t, int))      GetProcAddress(lib, "ui_key_event");
+    encoder_fn    = (int (*)(int, int))           GetProcAddress(lib, "ui_encoder_event");
     mem           = (int (*)(char *, int))        GetProcAddress(lib, "ui_mem_info");
 
     /* Resolve the page before attach so the very first screen is the one the
@@ -984,9 +1031,10 @@ static int load_ui(void)
         g_page_name[0] = 0;
     }
 
-    /* The new engine is up. Release any active pointer press and tear the old
-       one down before swapping pointers. */
+    /* The new engine is up. Release any active pointer/key/encoder press and
+       tear the old one down before swapping pointers. */
     release_pointer();
+    release_inputs();
     if(g_dll) {
         if(p_detach) p_detach();
         FreeLibrary(g_dll);
@@ -1006,6 +1054,8 @@ static int load_ui(void)
     p_goto_page = goto_page_fn;
     p_scroll = scroll;
     p_pointer = pointer;
+    p_key = key_fn;
+    p_encoder = encoder_fn;
     p_mem = mem;
     log_memory();
     g_loaded_stamp = dll_stamp();
@@ -1430,6 +1480,28 @@ static void paint(HWND hwnd)
             RECT right = { dx + dw, dy, rc.right, dy + dh };
             FillRect(hdc, &right, bg);
         }
+        if(g_round_mask && dw > 0 && dh > 0) {
+            HRGN rect_rgn = CreateRectRgn(dx, dy, dx + dw, dy + dh);
+            HRGN ellip_rgn = CreateEllipticRgn(dx, dy, dx + dw + 1, dy + dh + 1);
+            HRGN mask_rgn = CreateRectRgn(0, 0, 0, 0);
+            if(rect_rgn && ellip_rgn && mask_rgn) {
+                CombineRgn(mask_rgn, rect_rgn, ellip_rgn, RGN_DIFF);
+                FillRgn(hdc, mask_rgn, bg);
+            }
+            if(mask_rgn) DeleteObject(mask_rgn);
+            if(ellip_rgn) DeleteObject(ellip_rgn);
+            if(rect_rgn) DeleteObject(rect_rgn);
+
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(58, 63, 71));
+            if(pen) {
+                HGDIOBJ old_pen = SelectObject(hdc, pen);
+                HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Ellipse(hdc, dx, dy, dx + dw, dy + dh);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(pen);
+            }
+        }
     }
     EndPaint(hwnd, &ps);
 }
@@ -1459,6 +1531,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if(g_win_dragging) return 0;
             if(GetKeyState(VK_MENU) & 0x8000) {
                 start_window_drag(hwnd);
+                return 0;
+            }
+            if((GetKeyState(VK_SHIFT) & 0x8000) && p_encoder) {
+                g_enc_down = 1;
+                SetCapture(hwnd);
+                p_encoder(0, 1);
+                refresh_now(hwnd);
                 return 0;
             }
             if(p_pointer && client_to_lvgl(hwnd, cx, cy, 0, &lx, &ly)) {
@@ -1506,6 +1585,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 end_window_drag();
                 return 0;
             }
+            if(g_enc_down) {
+                g_enc_down = 0;
+                if(p_encoder) p_encoder(0, 0);
+                if(GetCapture() == hwnd) ReleaseCapture();
+                refresh_now(hwnd);
+                return 0;
+            }
             if(g_ptr_down) {
                 if(client_to_lvgl(hwnd, cx, cy, 1, &lx, &ly)) {
                     g_ptr_last_x = lx;
@@ -1530,6 +1616,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CAPTURECHANGED:
             if((HWND)lp != hwnd) {
                 release_pointer();
+                release_inputs();
                 if(g_win_dragging) {
                     g_win_dragging = 0;
                     save_window_pos();
@@ -1539,23 +1626,29 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_KILLFOCUS:
         case WM_CANCELMODE:
             release_pointer();
+            release_inputs();
             end_window_drag();
             break;
         case WM_MOUSEWHEEL: {
-            /* Wheel: hand the mapped LVGL point and pixel deltas to ui.dll,
-             * which hit-tests the deepest scrollable object and moves its
-             * offset. delta > 0 means "away from the user" (show earlier
-             * content), hence the negated dy. */
+            /* Shift+wheel emulates encoder rotation when ui.dll exports
+             * ui_encoder_event; otherwise fall back to horizontal scroll. */
             POINT pt;
             int lx, ly;
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            int notches = delta / WHEEL_DELTA;
+            if(notches == 0) notches = delta > 0 ? 1 : -1;
+            if((wp & MK_SHIFT) && p_encoder) {
+                int step_dir = notches > 0 ? 1 : -1;
+                int count = notches > 0 ? notches : -notches;
+                for(int i = 0; i < count; i++) p_encoder(step_dir, 0);
+                refresh_now(hwnd);
+                return 0;
+            }
             pt.x = (short)LOWORD(lp);
             pt.y = (short)HIWORD(lp);
             ScreenToClient(hwnd, &pt);
             if(p_scroll && client_to_lvgl(hwnd, pt.x, pt.y, 0, &lx, &ly)) {
-                int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                int notches = delta / WHEEL_DELTA;
                 int step = 40;
-                if(notches == 0) notches = delta > 0 ? 1 : -1;
                 if(wp & MK_SHIFT) p_scroll(lx, ly, -notches * step, 0);
                 else p_scroll(lx, ly, 0, -notches * step);
                 refresh_now(hwnd);
@@ -1563,11 +1656,49 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_KEYDOWN:
-            if(wp == VK_ESCAPE) PostQuitMessage(0);
-            else if(wp == VK_NEXT || wp == VK_RIGHT) step_page(1);
-            else if(wp == VK_PRIOR || wp == VK_LEFT) step_page(-1);
-            else if(wp >= '1' && wp <= '9') goto_page((int)(wp - '1'));
-            return 0;
+        case WM_SYSKEYDOWN: {
+            int alt_down = (msg == WM_SYSKEYDOWN) || ((GetKeyState(VK_MENU) & 0x8000) != 0);
+            int shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if(msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+                PostQuitMessage(0);
+                return 0;
+            }
+            if(msg == WM_SYSKEYDOWN && wp == VK_F4) break;
+            uint32_t k = map_preview_key(wp, alt_down, shift_down);
+            if(k != 0) {
+                if(p_key) {
+                    g_key_down = k;
+                    p_key(k, 1);
+                    refresh_now(hwnd);
+                }
+                return 0;
+            }
+            if(msg == WM_KEYDOWN && !alt_down) {
+                if(wp == VK_NEXT || wp == VK_RIGHT) step_page(1);
+                else if(wp == VK_PRIOR || wp == VK_LEFT) step_page(-1);
+                else if(wp >= '1' && wp <= '9') goto_page((int)(wp - '1'));
+                return 0;
+            }
+            break;
+        }
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            int alt_down = (msg == WM_SYSKEYUP) || ((GetKeyState(VK_MENU) & 0x8000) != 0);
+            int shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            uint32_t k = map_preview_key(wp, alt_down, shift_down);
+            if(!k && g_key_down && (wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT || wp == VK_TAB)) {
+                k = g_key_down;
+            }
+            if(k != 0 && (g_key_down == k || p_key)) {
+                if(g_key_down == k) g_key_down = 0;
+                if(p_key) {
+                    p_key(k, 0);
+                    refresh_now(hwnd);
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_HOTKEY:
             /* Ctrl+Alt+T: pin/unpin without restarting the preview. */
             if(wp == 1) {
@@ -1640,6 +1771,9 @@ static int parse_args(int argc, wchar_t **argv)
         else if(!wcscmp(a, L"--topmost")) {
             g_topmost = 1;
             g_topmost_forced = 1;
+        }
+        else if(!wcscmp(a, L"--round")) {
+            g_round_mask = 1;
         }
         else if(!wcscmp(a, L"--page")) {
             if(++i >= argc || set_wstr(g_page_request, sizeof(g_page_request) / sizeof(g_page_request[0]), argv[i]) != 0) return 2;

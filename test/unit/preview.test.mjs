@@ -40,7 +40,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
   }
 });
 
-test('host ABI declares and exports ui_pointer_event alongside existing symbols', () => {
+test('host ABI declares and exports 15 symbols including pointer, keypad and encoder', () => {
   const toolDir = path.resolve(import.meta.dirname, '../..');
   const def = fs.readFileSync(path.join(toolDir, 'host/ui.def'), 'utf8');
   const exports = def
@@ -48,6 +48,7 @@ test('host ABI declares and exports ui_pointer_event alongside existing symbols'
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('LIBRARY') && !line.startsWith('EXPORTS') && !line.startsWith(';'));
 
+  assert.equal(exports.length, 15);
   assert.deepEqual(exports, [
     'ui_attach',
     'ui_tick',
@@ -61,14 +62,20 @@ test('host ABI declares and exports ui_pointer_event alongside existing symbols'
     'ui_scroll',
     'ui_wheel',
     'ui_pointer_event',
+    'ui_key_event',
+    'ui_encoder_event',
     'ui_mem_info',
   ]);
 
   const header = fs.readFileSync(path.join(toolDir, 'host/ui_host.h'), 'utf8');
   assert.match(header, /UI_EXPORT\s+int\s+ui_pointer_event\s*\(\s*int\s+x\s*,\s*int\s+y\s*,\s*int\s+pressed\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+int\s+ui_key_event\s*\(\s*uint32_t\s+key\s*,\s*int\s+pressed\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+int\s+ui_encoder_event\s*\(\s*int\s+diff\s*,\s*int\s+pressed\s*\)\s*;/);
 
   const preview = fs.readFileSync(path.join(toolDir, 'host/preview_main.c'), 'utf8');
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_pointer_event"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_key_event"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_encoder_event"\s*\)/);
   assert.doesNotMatch(preview, /if\s*\(\s*hit\s*==\s*HTCLIENT\s*\)\s*hit\s*=\s*HTCAPTION/);
 });
 
@@ -96,6 +103,14 @@ test('previewArgs pins the window only when asked', () => {
   const on = previewArgs(projectCtx(), { topmost: true });
   assert.equal(on[on.length - 1], '--topmost');
   assert.equal(on.length, off.length + 1);
+});
+
+test('previewArgs passes --round when display shape is round or overridden', () => {
+  assert.equal(previewArgs(projectCtx()).includes('--round'), false);
+  assert.equal(previewArgs(projectCtx({ display: { width: 240, height: 240, shape: 'round' } })).includes('--round'), true);
+  assert.equal(previewArgs(projectCtx(), { shape: 'round' }).includes('--round'), true);
+  assert.equal(previewArgs(projectCtx({ display: { width: 240, height: 240, shape: 'round' } }), { shape: 'rect' }).includes('--round'), false);
+  assert.throws(() => previewArgs(projectCtx(), { shape: 'circle' }), /shape/);
 });
 
 test('previewArgs starts on the requested page and ignores an empty name', () => {

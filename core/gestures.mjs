@@ -10,6 +10,10 @@
 //   { type: 'drag', x1, y1, x2, y2, durationFrames?, durationMs, settleMs, waitFrames?, waitMs }
 //   { type: 'drag', target: '@name', dir | percent, durationFrames?, durationMs, settleMs, waitFrames?, waitMs }
 //   { type: 'wait', waitFrames?, waitMs }
+//   { type: 'key', key: '<name>', waitFrames?, waitMs }
+//   { type: 'enc', action: 'turn', steps: N, waitFrames?, waitMs }
+//   { type: 'enc', action: 'press', waitFrames?, waitMs }
+//   { type: 'enc', action: 'longpress', holdFrames?, holdMs, waitFrames?, waitMs }
 //
 // The CLI accepts `--gesture <type>:<args>` where durations use `<N>f`
 // (N frames of 33 ms) or `<N>ms`. Coordinates are absolute screen pixels;
@@ -27,8 +31,23 @@ export const DEFAULT_SWIPE_MS = 200;
 export const DEFAULT_DRAG_MS = 330;
 export const DRAG_SETTLE_FRAMES = 4;
 export const DRAG_SETTLE_MS = DRAG_SETTLE_FRAMES * FRAME_MS;
+export const KEY_HOLD_MS = FRAME_MS;
+export const DEFAULT_KEY_WAIT_MS = 100;
+export const ENC_TURN_TICK_MS = 16;
+export const MAX_ENC_STEPS = 100;
+export const DEFAULT_ENC_WAIT_MS = 100;
+export const DEFAULT_ENC_PRESS_HOLD_MS = 60;
+export const DEFAULT_ENC_PRESS_WAIT_MS = 150;
+export const DEFAULT_ENC_LONGPRESS_HOLD_MS = 600;
+export const DEFAULT_ENC_LONGPRESS_WAIT_MS = 150;
 
-const GESTURE_TYPES = ['tap', 'longpress', 'swipe', 'drag', 'wait'];
+export const KEY_NAMES = [
+  'up', 'down', 'left', 'right', 'enter', 'esc',
+  'next', 'prev', 'home', 'end', 'backspace', 'del',
+];
+export const ENC_ACTIONS = ['turn', 'press', 'longpress'];
+
+const GESTURE_TYPES = ['tap', 'longpress', 'swipe', 'drag', 'wait', 'key', 'enc'];
 export const GESTURE_DIRS = ['up', 'down', 'left', 'right'];
 export const TARGET_NAME_RE = /^@([A-Za-z0-9_.-]{1,64})$/;
 
@@ -45,6 +64,8 @@ const ALLOWED_KEYS = {
   swipe: new Set([...COMMON_KEYS, 'x1', 'y1', 'x2', 'y2', 'target', 'dir', 'durationFrames', 'durationMs']),
   drag: new Set([...COMMON_KEYS, 'x1', 'y1', 'x2', 'y2', 'target', 'dir', 'percent', 'durationFrames', 'durationMs', 'settleMs']),
   wait: new Set(COMMON_KEYS),
+  key: new Set([...COMMON_KEYS, 'key']),
+  enc: new Set([...COMMON_KEYS, 'action', 'steps', 'holdFrames', 'holdMs']),
 };
 
 /** Virtual time consumed by one normalized gesture step (ms). */
@@ -60,6 +81,11 @@ export function stepDurationMs(step) {
       return step.durationMs + DRAG_SETTLE_MS + step.waitMs;
     case 'wait':
       return step.waitMs;
+    case 'key':
+      return KEY_HOLD_MS + step.waitMs;
+    case 'enc':
+      if (step.action === 'turn') return Math.abs(step.steps) * ENC_TURN_TICK_MS + step.waitMs;
+      return step.holdMs + step.waitMs;
     default:
       throw new Error(`unknown gesture type: ${step.type}`);
   }
@@ -85,6 +111,15 @@ export function shotGestureArg(step) {
       return `drag,${step.x1},${step.y1},${step.x2},${step.y2},${step.durationMs},${step.waitMs}`;
     case 'wait':
       return `wait,${step.waitMs}`;
+    case 'key':
+      return `key,${step.key},${step.waitMs}`;
+    case 'enc':
+      if (step.action === 'turn') {
+        const signed = step.steps > 0 ? `+${step.steps}` : `${step.steps}`;
+        return `enc,${signed},${step.waitMs}`;
+      }
+      if (step.action === 'press') return `enc,press,${step.holdMs},${step.waitMs}`;
+      return `enc,longpress,${step.holdMs},${step.waitMs}`;
     default:
       throw new Error(`unknown gesture type: ${step.type}`);
   }
@@ -163,14 +198,14 @@ export function normalizeGestures(gestures, display) {
   let totalMs = 0;
   return Array.from(gestures, (gesture, i) => {
     if (!gesture || typeof gesture !== 'object' || Array.isArray(gesture)) {
-      throw new Error(`gesture ${i + 1}: expected a gesture object with type tap|longpress|swipe|drag|wait`);
+      throw new Error(`gesture ${i + 1}: expected a gesture object with type tap|longpress|swipe|drag|wait|key|enc`);
     }
     const { type } = gesture;
     const parsed = PARSED_GESTURES.has(gesture);
     const known = typeof type === 'string' && Object.prototype.hasOwnProperty.call(ALLOWED_KEYS, type);
     const invalid = (message) => new Error(`${known ? `${type} ${i + 1}` : `gesture ${i + 1}`}: ${message}`);
     if (!known) {
-      throw invalid('type must be tap, longpress, swipe, drag or wait');
+      throw invalid('type must be tap, longpress, swipe, drag, wait, key or enc');
     }
     for (const key of Object.keys(gesture)) {
       if (!ALLOWED_KEYS[type].has(key)) {
@@ -285,6 +320,77 @@ export function normalizeGestures(gestures, display) {
           waitMs: wait.ms,
         };
       }
+    } else if (type === 'key') {
+      if (typeof gesture.key !== 'string') {
+        throw invalid(`key must be one of ${KEY_NAMES.join('|')}`);
+      }
+      const key = gesture.key.toLowerCase();
+      if (!KEY_NAMES.includes(key)) {
+        throw invalid(`key must be one of ${KEY_NAMES.join('|')}`);
+      }
+      const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: false, parsed }, invalid)
+        ?? { ms: DEFAULT_KEY_WAIT_MS };
+      step = {
+        type: 'key',
+        key,
+        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+        waitMs: wait.ms,
+      };
+    } else if (type === 'enc') {
+      const action = gesture.action;
+      if (typeof action !== 'string' || !ENC_ACTIONS.includes(action)) {
+        throw invalid(`action must be one of ${ENC_ACTIONS.join('|')}`);
+      }
+      if (action === 'turn') {
+        if (gesture.holdFrames !== undefined || gesture.holdMs !== undefined) {
+          throw invalid('holdFrames/holdMs are only valid for enc action press/longpress');
+        }
+        const steps = gesture.steps;
+        if (!Number.isSafeInteger(steps) || steps === 0 || Math.abs(steps) > MAX_ENC_STEPS) {
+          throw invalid(`steps must be a non-zero integer in -${MAX_ENC_STEPS}..${MAX_ENC_STEPS}`);
+        }
+        const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: false, parsed }, invalid)
+          ?? { ms: DEFAULT_ENC_WAIT_MS };
+        step = {
+          type: 'enc',
+          action: 'turn',
+          steps,
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
+      } else if (action === 'press') {
+        if (gesture.steps !== undefined) {
+          throw invalid('steps is only valid for enc action turn');
+        }
+        if (gesture.holdFrames !== undefined || (gesture.holdMs !== undefined && gesture.holdMs !== DEFAULT_ENC_PRESS_HOLD_MS)) {
+          throw invalid(`press uses fixed holdMs=${DEFAULT_ENC_PRESS_HOLD_MS}; use action longpress for custom hold`);
+        }
+        const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: false, parsed }, invalid)
+          ?? { ms: DEFAULT_ENC_PRESS_WAIT_MS };
+        step = {
+          type: 'enc',
+          action: 'press',
+          holdMs: DEFAULT_ENC_PRESS_HOLD_MS,
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
+      } else {
+        if (gesture.steps !== undefined) {
+          throw invalid('steps is only valid for enc action turn');
+        }
+        const hold = resolveDuration(gesture, 'holdFrames', 'holdMs', { positive: true, parsed }, invalid)
+          ?? { ms: DEFAULT_ENC_LONGPRESS_HOLD_MS };
+        const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: false, parsed }, invalid)
+          ?? { ms: DEFAULT_ENC_LONGPRESS_WAIT_MS };
+        step = {
+          type: 'enc',
+          action: 'longpress',
+          ...(hold.frames !== undefined && { holdFrames: hold.frames }),
+          holdMs: hold.ms,
+          ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+          waitMs: wait.ms,
+        };
+      }
     } else {
       const wait = resolveDuration(gesture, 'waitFrames', 'waitMs', { positive: true, parsed }, invalid);
       if (!wait) throw invalid('wait needs a duration greater than 0');
@@ -313,15 +419,15 @@ export function parseGesture(spec) {
     return step;
   };
   if (typeof spec !== 'string' || spec === '') {
-    fail('needs <tap|longpress|swipe|drag|wait>:<args>, for example --gesture tap:120,80,2f');
+    fail('needs <tap|longpress|swipe|drag|wait|key|enc>:<args>, for example --gesture tap:120,80,2f');
   }
   const colon = spec.indexOf(':');
   if (colon <= 0) {
-    fail('needs <tap|longpress|swipe|drag|wait>:<args>, for example --gesture tap:120,80,2f');
+    fail('needs <tap|longpress|swipe|drag|wait|key|enc>:<args>, for example --gesture tap:120,80,2f');
   }
   const type = spec.slice(0, colon);
   if (!GESTURE_TYPES.includes(type)) {
-    fail(`unknown gesture type ${JSON.stringify(type)}; expected tap, longpress, swipe, drag or wait`);
+    fail(`unknown gesture type ${JSON.stringify(type)}; expected tap, longpress, swipe, drag, wait, key or enc`);
   }
   const body = spec.slice(colon + 1);
   if (body === '') fail(`${type} needs arguments after ":"`);
@@ -496,6 +602,85 @@ export function parseGesture(spec) {
       ...(dur.frames !== undefined && { durationFrames: dur.frames }),
       durationMs: dur.ms,
       ...(type === 'drag' && { settleMs: DRAG_SETTLE_MS }),
+      ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+      waitMs: wait.ms,
+    });
+  }
+
+  if (type === 'key') {
+    if (parts.length < 1 || parts.length > 2) {
+      fail('key needs <name>[,wait], for example --gesture key:next,100ms');
+    }
+    const key = parts[0].toLowerCase();
+    if (!KEY_NAMES.includes(key)) {
+      fail(`key name must be one of ${KEY_NAMES.join('|')}`);
+    }
+    const wait = parts.length === 2
+      ? duration(parts[1], 'wait', { positive: false })
+      : { ms: DEFAULT_KEY_WAIT_MS };
+    return finish({
+      type: 'key',
+      key,
+      ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+      waitMs: wait.ms,
+    });
+  }
+
+  if (type === 'enc') {
+    const head = parts[0].toLowerCase();
+    if (head === 'press') {
+      if (parts.length > 2) {
+        fail('enc:press takes press[,wait], for example --gesture enc:press,150ms');
+      }
+      const wait = parts.length === 2
+        ? duration(parts[1], 'wait', { positive: false })
+        : { ms: DEFAULT_ENC_PRESS_WAIT_MS };
+      return finish({
+        type: 'enc',
+        action: 'press',
+        holdMs: DEFAULT_ENC_PRESS_HOLD_MS,
+        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+        waitMs: wait.ms,
+      });
+    }
+    if (head === 'longpress') {
+      if (parts.length > 3) {
+        fail('enc:longpress takes longpress[,hold][,wait], for example --gesture enc:longpress,600ms,150ms');
+      }
+      const hold = parts.length >= 2
+        ? duration(parts[1], 'hold', { positive: true })
+        : { ms: DEFAULT_ENC_LONGPRESS_HOLD_MS };
+      const wait = parts.length === 3
+        ? duration(parts[2], 'wait', { positive: false })
+        : { ms: DEFAULT_ENC_LONGPRESS_WAIT_MS };
+      return finish({
+        type: 'enc',
+        action: 'longpress',
+        ...(hold.frames !== undefined && { holdFrames: hold.frames }),
+        holdMs: hold.ms,
+        ...(wait.frames !== undefined && { waitFrames: wait.frames }),
+        waitMs: wait.ms,
+      });
+    }
+    const turnMatch = /^([+-])(\d+)$/.exec(parts[0]);
+    if (!turnMatch) {
+      fail('enc needs <+N|-N|press|longpress>[,hold][,wait], for example --gesture enc:+1');
+    }
+    if (parts.length > 2) {
+      fail('enc:+N/-N takes <+N|-N>[,wait], for example --gesture enc:+2,100ms');
+    }
+    const count = Number(turnMatch[2]);
+    if (!Number.isSafeInteger(count) || count < 1 || count > MAX_ENC_STEPS) {
+      fail(`enc steps must be between 1 and ${MAX_ENC_STEPS}`);
+    }
+    const steps = turnMatch[1] === '-' ? -count : count;
+    const wait = parts.length === 2
+      ? duration(parts[1], 'wait', { positive: false })
+      : { ms: DEFAULT_ENC_WAIT_MS };
+    return finish({
+      type: 'enc',
+      action: 'turn',
+      steps,
       ...(wait.frames !== undefined && { waitFrames: wait.frames }),
       waitMs: wait.ms,
     });

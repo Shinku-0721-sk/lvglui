@@ -287,3 +287,37 @@ test('sdkconfig non-16 LV_COLOR_DEPTH fails', () => {
   assert.match(r.problem, /8/);
   assert.match(r.problem, /16/);
 });
+
+test('resolves display.shape with cli > config > rect default and rejects invalid values', () => {
+  const def = detect({ config: { display: { width: 240, height: 240, colorDepth: 16 } }, sdkconfig: sdk16 });
+  assert.equal(def.ok, true);
+  assert.equal(def.shape, 'rect');
+
+  const fromCfg = detect({ config: { display: { width: 240, height: 240, colorDepth: 16, shape: 'round' } }, sdkconfig: sdk16 });
+  assert.equal(fromCfg.ok, true);
+  assert.equal(fromCfg.shape, 'round');
+
+  const overrideRect = detect({
+    config: { display: { width: 240, height: 240, colorDepth: 16, shape: 'round' } },
+    sdkconfig: sdk16,
+    cli: { shape: 'rect' },
+  });
+  assert.equal(overrideRect.ok, true);
+  assert.equal(overrideRect.shape, 'rect');
+
+  const overrideRound = detect({
+    config: { display: { width: 240, height: 240, colorDepth: 16, shape: 'rect' } },
+    sdkconfig: sdk16,
+    cli: { shape: 'round' },
+  });
+  assert.equal(overrideRound.ok, true);
+  assert.equal(overrideRound.shape, 'round');
+
+  const badCli = detect({ config: { display: { width: 240, height: 240, colorDepth: 16 } }, cli: { shape: 'oval' } });
+  assert.equal(badCli.ok, false);
+  assert.match(badCli.problem, /--shape/);
+
+  const badCfg = detect({ config: { display: { width: 240, height: 240, colorDepth: 16, shape: 'pill' } } });
+  assert.equal(badCfg.ok, false);
+  assert.match(badCfg.problem, /display\.shape/);
+});

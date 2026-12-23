@@ -296,6 +296,33 @@ test('initProject accepts explicit width/height when ctx.display is absent', () 
   }
 });
 
+test('initProject writes display.shape only for round and rejects invalid shape', () => {
+  const r1 = makeRoot();
+  const r2 = makeRoot();
+  const r3 = makeRoot();
+  try {
+    const roundRes = initProject(fixtureCtx(r1.root, { display: null }), { width: 240, height: 240, shape: 'round' });
+    assert.equal(roundRes.ok, true, roundRes.problems.join('; '));
+    const roundCfg = JSON.parse(fs.readFileSync(roundRes.configFile, 'utf8'));
+    assert.deepEqual(roundCfg.display, { width: 240, height: 240, colorDepth: 16, shape: 'round' });
+
+    const rectRes = initProject(fixtureCtx(r2.root, { display: null }), { width: 240, height: 240, shape: 'rect' });
+    assert.equal(rectRes.ok, true, rectRes.problems.join('; '));
+    const rectCfg = JSON.parse(fs.readFileSync(rectRes.configFile, 'utf8'));
+    assert.deepEqual(rectCfg.display, { width: 240, height: 240, colorDepth: 16 });
+    assert.equal(Object.hasOwn(rectCfg.display, 'shape'), false);
+
+    const badRes = initProject(fixtureCtx(r3.root, { display: null }), { width: 240, height: 240, shape: 'triangle' });
+    assert.equal(badRes.ok, false);
+    assert.match(badRes.problems.join(' '), /shape/);
+    assert.equal(fs.existsSync(path.join(r3.root, 'lvglui.json')), false);
+  } finally {
+    cleanup(r1.base);
+    cleanup(r2.base);
+    cleanup(r3.base);
+  }
+});
+
 test('initProject rejects display dimensions outside the config range', () => {
   const { base, root } = makeRoot();
   try {

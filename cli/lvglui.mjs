@@ -19,7 +19,7 @@ import { discoverProject } from '../core/discover.mjs';
 import { readText } from '../core/fsutil.mjs';
 import { fontAddWithChanges, fontOff, fontStatus, FONT_PRESET, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../core/font.mjs';
 import { parseDiagnostics } from '../core/diagnostics.mjs';
-import { DISPLAY_MAX, DISPLAY_MIN } from '../core/config.mjs';
+import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { normalizeTaps, parseTap } from '../core/taps.mjs';
 import { normalizeGestures, parseGesture } from '../core/gestures.mjs';
 import { extraWatchPaths, runWatch } from './watch.mjs';
@@ -55,12 +55,13 @@ const COMMANDS = new Set([
   'help',
 ]);
 
-const VALUE_FLAGS = new Set(['project', 'width', 'height', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct']);
+const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct']);
 const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct']);
 const KNOWN_FLAGS = new Set([
   'project',
   'width',
   'height',
+  'shape',
   'frames',
   'out',
   'port',
@@ -117,6 +118,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --project <dir>   工程目录（默认 LVGLUI_PROJECT 或当前目录）
   --width <n>       显示宽度（工程未配置 display 时必填，不会默认 240x320）
   --height <n>      显示高度
+  --shape <mode>    屏幕形状：rect（默认）或 round（圆屏遮罩与内切圆越界诊断）
   --frames <n>      渲染帧数（默认 12）
   --out <dir>       渲染输出目录（默认 <project>/.lvglui/out）
   --no-build        渲染时跳过编译，直接复用已有 shot.exe
@@ -130,7 +132,8 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --gesture <spec>  render 执行手势后等待并截图：tap:<x>,<y>|@<name>[,<wait>]、
                    longpress:<x>,<y>|@<name>[,<hold>][,<wait>]、
                    swipe:<x1>,<y1>,<x2>,<y2>|@<name>,<dir>[,<dur>][,<wait>]、
-                   drag:<x1>,<y1>,<x2>,<y2>|@<name>,<dir|pct%>[,<dur>][,<wait>]、wait:<dur>；
+                   drag:<x1>,<y1>,<x2>,<y2>|@<name>,<dir|pct%>[,<dur>][,<wait>]、wait:<dur>、
+                   key:<name>[,<wait>]、enc:<+N|-N|press|longpress>[,<hold>][,<wait>]；
                    时长用 <N>f 或 <N>ms，可与 --tap 混排，不能与 --all-pages 同用
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
@@ -268,6 +271,14 @@ function stepLogLine(step) {
     }
     case 'wait':
       return `step ${step.step} wait ${step.waitMs}ms ${files}`;
+    case 'key':
+      return `step ${step.step} key ${step.key} +${step.waitMs}ms ${files}`;
+    case 'enc':
+      if (step.action === 'turn') {
+        const signed = step.steps > 0 ? `+${step.steps}` : `${step.steps}`;
+        return `step ${step.step} enc ${signed} +${step.waitMs}ms ${files}`;
+      }
+      return `step ${step.step} enc ${step.action} hold ${step.holdMs}ms +${step.waitMs}ms ${files}`;
     default:
       return `step ${step.step} ${step.type} ${files}`;
   }
@@ -326,6 +337,7 @@ function loadFor(command, flags) {
     projectDir: flags.project,
     cliWidth: flags.width,
     cliHeight: flags.height,
+    cliShape: flags.shape,
     requireUi: command !== 'init' && command !== 'doctor',
   });
 }
@@ -446,6 +458,14 @@ export function validationProblem(command, flags, positionals) {
     && (!Number.isInteger(flags.height) || flags.height < DISPLAY_MIN || flags.height > DISPLAY_MAX)) {
     return `--height 必须是 ${DISPLAY_MIN}..${DISPLAY_MAX} 的整数`;
   }
+  if (flags.shape !== undefined) {
+    if (command !== 'init' && command !== 'render' && command !== 'preview') {
+      return '--shape 只用于 init、render 或 preview';
+    }
+    if (!DISPLAY_SHAPES.includes(flags.shape)) {
+      return `--shape 必须是 rect 或 round，收到 ${JSON.stringify(flags.shape)}`;
+    }
+  }
   if (flags.frames !== undefined
     && (!isPositiveInteger(flags.frames) || flags.frames > FRAMES_MAX)) {
     return `--frames 必须是 1..${FRAMES_MAX} 的整数`;
@@ -542,6 +562,7 @@ async function runRender(flags) {
     allPages: flags.allPages === true,
     scroll: flags.scroll,
     maxHeapPct: flags.maxHeapPct,
+    shape: flags.shape,
   };
   if (flags.gesture !== undefined) {
     // Any --gesture (even `tap:...`) switches to the ordered gesture channel.
@@ -691,6 +712,7 @@ async function runInit(flags) {
   const result = initProject(ctx, {
     width: flags.width,
     height: flags.height,
+    shape: flags.shape,
     force: flags.force === true,
   });
 
@@ -813,7 +835,12 @@ export async function runPreview(flags, options = {}) {
   // ui_port.h lives outside uiDir; the C window must watch it too, otherwise
   // editing the port header leaves the preview showing stale data.
   const extraWatch = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? [ctx.portInclude] : [];
-  const result = preview(ctx, { topmost: flags.topmost === true, page: flags.page, extraWatch });
+  const result = preview(ctx, {
+    topmost: flags.topmost === true,
+    page: flags.page,
+    extraWatch,
+    shape: flags.shape,
+  });
   if (!result.ok) {
     if (flags.json) writeJson(result);
     console.error(`[lvglui] preview failed (${result.error?.stage ?? 'unknown'}): ${result.error?.message ?? 'unknown error'}`);

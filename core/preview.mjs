@@ -261,6 +261,13 @@ export function previewArgs(ctx, options = {}) {
 
   // Keep the preview above the editor while the user writes UI code.
   if (opts.topmost === true) args.push('--topmost');
+
+  // Optional circular bezel mask override (cli > ctx.display.shape > 'rect').
+  if (opts.shape !== undefined && opts.shape !== 'rect' && opts.shape !== 'round') {
+    throw new Error(`previewArgs: shape must be "rect" or "round", got ${JSON.stringify(opts.shape)}`);
+  }
+  const shape = opts.shape ?? ctx.display?.shape ?? 'rect';
+  if (shape === 'round') args.push('--round');
   return args;
 }
 

@@ -243,12 +243,13 @@ function isOverlapParticipant(node) {
 /**
  * Full static visual & layout diagnostics over the raw widget tree.
  *
- * Runs five deterministic checks (each bounded to `limit` warnings):
+ * Runs six deterministic checks (each bounded to `limit` warnings):
  *   - `[clip]`           content larger than box or outside a non-scrolling parent
  *   - `[low-contrast]`   visible non-empty label with WCAG ratio < `contrastThreshold`
  *   - `[overlap]`        overlapping visible semantic/interactive sibling widgets
  *   - `[tiny-target]`    clickable target smaller than `minTarget`x`minTarget`px
  *   - `[duplicate-name]` duplicate `@name` across visible widgets on the same screen
+ *   - `[round-clip]`     visible content/interactive widget corner outside inscribed ellipse (`shape === 'round'`)
  *
  * @returns {string[]} human-readable warnings
  */
@@ -259,6 +260,9 @@ export function treeWarnings(tree, {
   minTarget = 20,
   minOverlapArea = 16,
   minOverlapRatio = 0.2,
+  w,
+  h,
+  shape = 'rect',
 } = {}) {
   const root = sourceRoot(tree);
   if (!isObject(root)) return [];
@@ -267,14 +271,29 @@ export function treeWarnings(tree, {
   const lowContrast = [];
   const overlaps = [];
   const tinyTargets = [];
+  const roundClips = [];
   const nameCounts = new Map();
   const rootBox = nodeBox(root);
+  const checkRound = shape === 'round';
+  const screenW = Number.isFinite(w) && w > 0 ? w : (rootBox?.w ?? 0);
+  const screenH = Number.isFinite(h) && h > 0 ? h : (rootBox?.h ?? 0);
+  const roundReady = checkRound && screenW > 0 && screenH > 0;
+  const cx = screenW / 2;
+  const cy = screenH / 2;
+  const rx = screenW / 2 + 1.5;
+  const ry = screenH / 2 + 1.5;
 
   const pushBounded = (bucket, message) => {
     if (bucket.length < limit) bucket.push(message);
   };
 
-  const walk = (node, ancestorHidden) => {
+  const outsideRound = (px, py) => {
+    const nx = (px - cx) / rx;
+    const ny = (py - cy) / ry;
+    return nx * nx + ny * ny > 1.0;
+  };
+
+  const walk = (node, ancestorHidden, isRoot) => {
     if (!isObject(node)) return;
     const isHidden = ancestorHidden || node.hidden === true;
     if (isHidden) return;
@@ -305,6 +324,33 @@ export function treeWarnings(tree, {
         tinyTargets,
         `[tiny-target] ${formatNodeRef(node)}: clickable target is ${box.w}x${box.h}px (min ${minTarget}x${minTarget}px)`,
       );
+    }
+
+    if (roundReady && !isRoot && box) {
+      const isFullScreenBg = box.w >= screenW && box.h >= screenH && !(kind === 'label' && hasText);
+      const isRoundTarget = (kind === 'label' && hasText)
+        || node.clickable === true
+        || OVERLAP_SEMANTIC_TYPES.has(kind);
+      if (!isFullScreenBg && isRoundTarget) {
+        const x0 = Math.max(0, box.x0);
+        const y0 = Math.max(0, box.y0);
+        const x1 = Math.min(screenW, box.x1);
+        const y1 = Math.min(screenH, box.y1);
+        if (x1 > x0 && y1 > y0) {
+          const corners = [];
+          if (outsideRound(x0, y0)) corners.push('top-left');
+          if (outsideRound(x1, y0)) corners.push('top-right');
+          if (outsideRound(x0, y1)) corners.push('bottom-left');
+          if (outsideRound(x1, y1)) corners.push('bottom-right');
+          if (corners.length > 0) {
+            pushBounded(
+              roundClips,
+              `[round-clip] ${formatNodeRef(node)}: box (${x0},${y0})-(${x1},${y1}) extends outside round screen `
+                + `${screenW}x${screenH} (${corners.join(', ')}); move inward into the inscribed safe area`,
+            );
+          }
+        }
+      }
     }
 
     const children = Array.isArray(node.children) ? node.children : [];
@@ -340,10 +386,10 @@ export function treeWarnings(tree, {
       }
     }
 
-    for (const child of children) walk(child, false);
+    for (const child of children) walk(child, false, false);
   };
 
-  walk(root, false);
+  walk(root, false, true);
 
   const duplicates = [];
   for (const name of [...nameCounts.keys()].sort()) {
@@ -368,8 +414,11 @@ export function treeWarnings(tree, {
   if (duplicates.length >= limit) {
     duplicates.push(`[duplicate-name] ... more duplicate names were not listed (limit ${limit})`);
   }
+  if (roundClips.length >= limit) {
+    roundClips.push(`[round-clip] ... more round-clipped widgets were not listed (limit ${limit})`);
+  }
 
-  return [...out, ...lowContrast, ...overlaps, ...tinyTargets, ...duplicates];
+  return [...out, ...lowContrast, ...overlaps, ...tinyTargets, ...duplicates, ...roundClips];
 }
 
 /**

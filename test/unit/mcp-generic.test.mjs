@@ -364,6 +364,12 @@ test('MCP callTool rejects unknown parameters, invalid width/height, and allPage
     assert.match(toolBody(rh).message, /height/);
   }
 
+  for (const toolName of ['init_ui', 'render_ui', 'preview_ui']) {
+    const rs = await callTool(toolName, { shape: 'diamond' });
+    assert.equal(rs.isError, true, `${toolName} invalid shape`);
+    assert.match(toolBody(rs).message, /shape/);
+  }
+
   const conflict = await callTool('render_ui', {
     allPages: true,
     expect: [{ target: '@lbl', exists: true }],

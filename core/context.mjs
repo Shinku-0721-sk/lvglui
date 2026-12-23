@@ -28,7 +28,7 @@ function emptyLvgl(problem = null) {
 }
 
 function emptyDisplay(problem = null) {
-  return { width: null, height: null, colorDepth: null, source: null, problem };
+  return { width: null, height: null, colorDepth: null, shape: 'rect', source: null, problem };
 }
 
 function emptyPaths() {
@@ -52,6 +52,7 @@ function uniqueStrings(values) {
  * @param {string} [options.projectDir] explicit project root (wins over startDir)
  * @param {number} [options.cliWidth] `--width` override
  * @param {number} [options.cliHeight] `--height` override
+ * @param {'rect'|'round'} [options.cliShape] `--shape` override
  * @param {boolean} [options.requireUi] whether a UI directory/entry is required
  * @returns {object} the composed context described above
  */
@@ -60,6 +61,7 @@ export function loadContext({
   projectDir,
   cliWidth,
   cliHeight,
+  cliShape,
   requireUi = true,
 } = {}) {
   const start = path.resolve(projectDir ?? startDir ?? process.cwd());
@@ -158,6 +160,7 @@ export function loadContext({
   const cli = {};
   if (cliWidth !== undefined) cli.width = cliWidth;
   if (cliHeight !== undefined) cli.height = cliHeight;
+  if (cliShape !== undefined) cli.shape = cliShape;
 
   const detected = detectDisplay({
     root,
@@ -173,6 +176,7 @@ export function loadContext({
       width: detected.width,
       height: detected.height,
       colorDepth: detected.colorDepth,
+      shape: detected.shape,
       source: detected.source,
       problem: null,
     };

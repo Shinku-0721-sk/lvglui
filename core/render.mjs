@@ -24,7 +24,7 @@ import { fontStatus } from './font.mjs';
 import { detectPages, pageFileStems } from './pages.mjs';
 import { composeSheet } from './sheet.mjs';
 import { FRAME_MS, normalizeTaps } from './taps.mjs';
-import { DRAG_SETTLE_MS, normalizeGestures, shotGestureArg } from './gestures.mjs';
+import { DRAG_SETTLE_MS, ENC_TURN_TICK_MS, KEY_HOLD_MS, normalizeGestures, shotGestureArg } from './gestures.mjs';
 import { checkManagedDirs, publishBundle } from './publish.mjs';
 
 const DEFAULT_FRAMES = 12;
@@ -139,6 +139,54 @@ function stepRecord(step, number, atMs, artifacts, resolved = null) {
       ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
       waitMs: step.waitMs,
       atMs,
+      captureMs,
+      ...artifacts,
+    };
+  }
+  if (step.type === 'key') {
+    const releaseMs = atMs + KEY_HOLD_MS;
+    const captureMs = releaseMs + step.waitMs;
+    return {
+      step: number,
+      type: 'key',
+      key: step.key,
+      ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
+      waitMs: step.waitMs,
+      atMs,
+      releaseMs,
+      captureMs,
+      ...artifacts,
+    };
+  }
+  if (step.type === 'enc') {
+    if (step.action === 'turn') {
+      const releaseMs = atMs + Math.abs(step.steps) * ENC_TURN_TICK_MS;
+      const captureMs = releaseMs + step.waitMs;
+      return {
+        step: number,
+        type: 'enc',
+        action: 'turn',
+        steps: step.steps,
+        ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
+        waitMs: step.waitMs,
+        atMs,
+        releaseMs,
+        captureMs,
+        ...artifacts,
+      };
+    }
+    const releaseMs = atMs + step.holdMs;
+    const captureMs = releaseMs + step.waitMs;
+    return {
+      step: number,
+      type: 'enc',
+      action: step.action,
+      ...(step.holdFrames !== undefined && { holdFrames: step.holdFrames }),
+      holdMs: step.holdMs,
+      ...(step.waitFrames !== undefined && { waitFrames: step.waitFrames }),
+      waitMs: step.waitMs,
+      atMs,
+      releaseMs,
       captureMs,
       ...artifacts,
     };
@@ -526,6 +574,12 @@ export function renderProject(ctx, options = {}) {
   const invalid = requiredContext(ctx);
   if (invalid) return fail('ctx', invalid);
 
+  if (opts.shape !== undefined && opts.shape !== 'rect' && opts.shape !== 'round') {
+    return fail('ctx', `--shape must be "rect" or "round", got ${JSON.stringify(opts.shape)}`);
+  }
+  const displayShape = opts.shape ?? ctx.display?.shape ?? 'rect';
+  const effectiveDisplay = { ...ctx.display, shape: displayShape };
+
   const hasTaps = opts.taps !== undefined;
   const hasGestures = opts.gestures !== undefined;
   if (hasTaps && hasGestures) {
@@ -810,12 +864,14 @@ export function renderProject(ctx, options = {}) {
         return fail('pages', `cannot clear stale artifacts for page ${JSON.stringify(name)}: ${e.message}`);
       }
 
-      const run = shotRun(shotPath, [
+      const pageArgs = [
         '--raw', rawFile,
         '--frames', String(frameCount),
         '--tree', treeFile,
         '--page', String(i),
-      ]);
+      ];
+      if (displayShape === 'round') pageArgs.push('--round');
+      const run = shotRun(shotPath, pageArgs);
       result.shotMs += run.elapsed;
       if (run.error || run.status !== 0) {
         const reason = run.error ? run.error.message : `exit ${run.status}`;
@@ -870,7 +926,7 @@ export function renderProject(ctx, options = {}) {
       const truncated = compact.truncated === true || rawTree.truncated === true;
       if (truncated) compact.truncated = true;
       const totalNodes = Number.isInteger(rawTree.nodes) ? rawTree.nodes : compact.nodes;
-      for (const warning of treeWarnings(rawTree)) {
+      for (const warning of treeWarnings(rawTree, { w: geometry.width, h: geometry.height, shape: displayShape })) {
         warnings.push(`page ${JSON.stringify(name)}: ${warning}`);
       }
 
@@ -961,7 +1017,7 @@ export function renderProject(ctx, options = {}) {
       project: ctx.root,
       uiDir: ctx.uiDir,
       entry: ctx.entry,
-      display: ctx.display,
+      display: effectiveDisplay,
       lvgl: ctx.lvgl.version ?? null,
       idf: ctx.idf?.version ?? null,
       frames: frameCount,
@@ -1032,6 +1088,7 @@ export function renderProject(ctx, options = {}) {
   }
 
   const shotArgs = ['--raw', workRawPath, '--frames', String(frameCount), '--tree', workTreePath];
+  if (displayShape === 'round') shotArgs.push('--round');
   if (pageIndex !== null) shotArgs.push('--page', String(pageIndex));
   if (scrollSpec !== null) shotArgs.push('--scroll', scrollSpec);
   let scratch = null;
@@ -1134,7 +1191,7 @@ export function renderProject(ctx, options = {}) {
   // truncated (depth/node caps), and that fact must survive into the result.
   const treeTruncated = compact.truncated === true || rawTree.truncated === true;
   if (treeTruncated) compact.truncated = true;
-  for (const warning of treeWarnings(rawTree)) warnings.push(warning);
+  for (const warning of treeWarnings(rawTree, { w: width, h: height, shape: displayShape })) warnings.push(warning);
   const names = collectNames(rawTree);
   const diagnostics = mergeWarnings(result.diagnostics, warnings);
   const totalNodes = Number.isInteger(rawTree.nodes) ? rawTree.nodes : compact.nodes;
@@ -1182,7 +1239,7 @@ export function renderProject(ctx, options = {}) {
     project: ctx.root,
     uiDir: ctx.uiDir,
     entry: ctx.entry,
-    display: ctx.display,
+    display: effectiveDisplay,
     lvgl: ctx.lvgl.version ?? null,
     idf: ctx.idf?.version ?? null,
     frames: frameCount,

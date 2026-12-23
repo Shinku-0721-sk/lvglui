@@ -199,3 +199,36 @@ test('treeWarnings detects duplicate visible @name values and ignores hidden dup
   assert.equal(warnings.length, 1, JSON.stringify(warnings));
   assert.match(warnings[0], /^\[duplicate-name\] "@btn_ok" appears 2 times/);
 });
+
+test('treeWarnings detects round-clip outside inscribed circle and skips safe area, bg, hidden and rect screens', () => {
+  const t = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 240,
+      children: [
+        // Full-screen background container (even if clickable) -> SKIP.
+        { cls: 'lv_obj', clickable: true, absX: 0, absY: 0, w: 240, h: 240 },
+        // Top-left corner label -> WARNING.
+        { cls: 'lv_label', name: 'lbl_corner', text: 'CLIP', absX: 4, absY: 4, w: 32, h: 16 },
+        // Center safe button -> NO warning.
+        { cls: 'lv_button', name: 'btn_safe', clickable: true, absX: 80, absY: 100, w: 80, h: 40 },
+        // Hidden corner button -> SKIP.
+        { cls: 'lv_button', name: 'btn_hidden', clickable: true, hidden: true, absX: 0, absY: 0, w: 40, h: 20 },
+      ],
+    },
+  };
+
+  // Rect / omitted shape must never emit round-clip.
+  assert.deepEqual(treeWarnings(t).filter((w) => w.startsWith('[round-clip]')), []);
+  assert.deepEqual(treeWarnings(t, { w: 240, h: 240, shape: 'rect' }).filter((w) => w.startsWith('[round-clip]')), []);
+
+  // Round shape hits only the corner label.
+  const roundWarnings = treeWarnings(t, { w: 240, h: 240, shape: 'round' })
+    .filter((w) => w.startsWith('[round-clip]'));
+  assert.equal(roundWarnings.length, 1, JSON.stringify(roundWarnings));
+  assert.match(roundWarnings[0], /^\[round-clip\] lv_label "@lbl_corner"/);
+  assert.match(roundWarnings[0], /top-left/);
+});

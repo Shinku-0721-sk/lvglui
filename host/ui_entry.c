@@ -554,6 +554,84 @@ static lv_indev_t * s_pointer;
 static lv_point_t s_pointer_point;
 static lv_indev_state_t s_pointer_state;
 
+static lv_indev_t * s_keypad;
+static uint32_t s_keypad_key;
+static lv_indev_state_t s_keypad_state;
+
+static lv_indev_t * s_encoder;
+static int32_t s_encoder_diff;
+static lv_indev_state_t s_encoder_state;
+
+static void keypad_read(lv_indev_t * indev, lv_indev_data_t * data)
+{
+    LV_UNUSED(indev);
+    data->key = s_keypad_key;
+    data->state = s_keypad_state;
+}
+
+static lv_indev_t * ensure_keypad(void)
+{
+    if(!s_keypad) {
+        s_keypad = lv_indev_create();
+        if(!s_keypad) return NULL;
+        lv_indev_set_type(s_keypad, LV_INDEV_TYPE_KEYPAD);
+        lv_indev_set_display(s_keypad, s_disp);
+        lv_indev_set_read_cb(s_keypad, keypad_read);
+        lv_indev_set_mode(s_keypad, LV_INDEV_MODE_EVENT);
+    }
+    lv_group_t * grp = lv_group_get_default();
+    if(grp && lv_indev_get_group(s_keypad) != grp) {
+        lv_indev_set_group(s_keypad, grp);
+    }
+    return s_keypad;
+}
+
+static void encoder_read(lv_indev_t * indev, lv_indev_data_t * data)
+{
+    LV_UNUSED(indev);
+    data->key = LV_KEY_ENTER;
+    data->enc_diff = s_encoder_diff;
+    s_encoder_diff = 0;
+    data->state = s_encoder_state;
+}
+
+static lv_indev_t * ensure_encoder(void)
+{
+    if(!s_encoder) {
+        s_encoder = lv_indev_create();
+        if(!s_encoder) return NULL;
+        lv_indev_set_type(s_encoder, LV_INDEV_TYPE_ENCODER);
+        lv_indev_set_display(s_encoder, s_disp);
+        lv_indev_set_read_cb(s_encoder, encoder_read);
+        lv_indev_set_mode(s_encoder, LV_INDEV_MODE_EVENT);
+    }
+    lv_group_t * grp = lv_group_get_default();
+    if(grp && lv_indev_get_group(s_encoder) != grp) {
+        lv_indev_set_group(s_encoder, grp);
+    }
+    return s_encoder;
+}
+
+int ui_key_event(uint32_t key, int pressed)
+{
+    if(!s_attached || !s_disp) return -1;
+    if(!ensure_keypad()) return -1;
+    s_keypad_key = key;
+    s_keypad_state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    lv_indev_read(s_keypad);
+    return 0;
+}
+
+int ui_encoder_event(int diff, int pressed)
+{
+    if(!s_attached || !s_disp) return -1;
+    if(!ensure_encoder()) return -1;
+    s_encoder_diff += (int32_t)diff;
+    s_encoder_state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    lv_indev_read(s_encoder);
+    return 0;
+}
+
 static void pointer_read(lv_indev_t * indev, lv_indev_data_t * data)
 {
     LV_UNUSED(indev);
@@ -722,6 +800,53 @@ int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms)
 void ui_wait(int wait_ms)
 {
     if(wait_ms > 0) tick_advance(wait_ms);
+}
+
+int ui_key(uint32_t key, int wait_ms)
+{
+    if(!s_attached || !s_disp || wait_ms < 0) return -1;
+    if(!ensure_keypad()) return -1;
+    s_keypad_key = key;
+    s_keypad_state = LV_INDEV_STATE_PRESSED;
+    lv_indev_read(s_keypad);
+    ui_tick(33);
+    s_keypad_state = LV_INDEV_STATE_RELEASED;
+    lv_indev_read(s_keypad);
+    if(wait_ms > 0) tick_advance(wait_ms);
+    else ui_tick(0);
+    return 0;
+}
+
+int ui_encoder_turn(int steps, int wait_ms)
+{
+    if(!s_attached || !s_disp || steps == 0 || wait_ms < 0) return -1;
+    if(!ensure_encoder()) return -1;
+    int dir = steps > 0 ? 1 : -1;
+    int count = steps > 0 ? steps : -steps;
+    for(int i = 0; i < count; i++) {
+        if(!ensure_encoder()) return -1;
+        s_encoder_diff += dir;
+        s_encoder_state = LV_INDEV_STATE_RELEASED;
+        lv_indev_read(s_encoder);
+        ui_tick(16);
+    }
+    if(wait_ms > 0) tick_advance(wait_ms);
+    else ui_tick(0);
+    return 0;
+}
+
+int ui_encoder_press(int hold_ms, int wait_ms)
+{
+    if(!s_attached || !s_disp || hold_ms <= 0 || wait_ms < 0) return -1;
+    if(!ensure_encoder()) return -1;
+    s_encoder_state = LV_INDEV_STATE_PRESSED;
+    lv_indev_read(s_encoder);
+    tick_advance(hold_ms);
+    s_encoder_state = LV_INDEV_STATE_RELEASED;
+    lv_indev_read(s_encoder);
+    if(wait_ms > 0) tick_advance(wait_ms);
+    else ui_tick(0);
+    return 0;
 }
 
 int ui_resolve_target(const char * name, int dir, int percent, int is_drag_pct,
@@ -990,6 +1115,12 @@ int ui_attach(int width, int height)
     s_pointer_state = LV_INDEV_STATE_RELEASED;
     s_pointer_point.x = 0;
     s_pointer_point.y = 0;
+    s_keypad = NULL;
+    s_keypad_key = 0;
+    s_keypad_state = LV_INDEV_STATE_RELEASED;
+    s_encoder = NULL;
+    s_encoder_diff = 0;
+    s_encoder_state = LV_INDEV_STATE_RELEASED;
 
     lv_init();
 
@@ -1068,6 +1199,11 @@ int ui_tick(uint32_t ms)
     if(!s_attached) return 0;
     lv_tick_inc(ms);
     lv_timer_handler();
+    /* LVGL 9 does not resume the read timer for LV_INDEV_TYPE_ENCODER in
+     * event mode, so poll explicitly while pressed to drive long-press. */
+    if(s_encoder && s_encoder_state == LV_INDEV_STATE_PRESSED) {
+        lv_indev_read(s_encoder);
+    }
     lv_refr_now(s_disp);
     s_version++;
     return 1;
@@ -1092,6 +1228,14 @@ void ui_detach(void)
     s_pointer_point.y = 0;
     if(s_pointer) lv_indev_delete(s_pointer);
     s_pointer = NULL;
+    s_keypad_key = 0;
+    s_keypad_state = LV_INDEV_STATE_RELEASED;
+    if(s_keypad) lv_indev_delete(s_keypad);
+    s_keypad = NULL;
+    s_encoder_diff = 0;
+    s_encoder_state = LV_INDEV_STATE_RELEASED;
+    if(s_encoder) lv_indev_delete(s_encoder);
+    s_encoder = NULL;
     lv_deinit();
     s_disp = NULL;
     free(s_page_screens);
