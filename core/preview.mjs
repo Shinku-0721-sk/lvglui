@@ -11,6 +11,9 @@ import { spawn, spawnSync } from 'node:child_process';
 
 import { buildHost } from './build.mjs';
 import { findToolchain } from './toolchain.mjs';
+import { LAUNCHER_SOURCES } from './hostsources.mjs';
+
+export { LAUNCHER_SOURCES };
 
 const TOOLCHAIN_FIELDS = ['vcvars', 'cmake', 'ninja'];
 
@@ -88,19 +91,6 @@ function failure(stage, message, args = []) {
 // host sources change (a new release, a fix like the draggable window), an
 // existing preview.exe would silently keep the old behaviour, so compare the
 // mtimes of the files that make up the launcher.
-export const LAUNCHER_SOURCES = [
-  'CMakeLists.txt',
-  'host/preview_main.c',
-  'host/ui_entry.c',
-  'host/ui_host.h',
-  'host/shot_main.c',
-  'host/png_write.c',
-  'host/png_write.h',
-  'host/path_utf8.c',
-  'host/path_utf8.h',
-  'host/ui.def',
-];
-
 function toolSourcesNewer(exePath, toolDir) {
   if (typeof toolDir !== 'string' || toolDir === '') return false;
   let stamp;

@@ -310,6 +310,10 @@ Common options:
 - `--frames <n>`: number of rendered frames, 12 by default
 - `--out <dir>`: output **directory** (not a PNG file path)
 - `--no-build`: reuse an existing `shot.exe` (it is built automatically when missing)
+- `--rebuild` (alias `--force-build`): for `render`, force the build path. By default
+  `render` does an incremental build guarded by a conservative source/config fingerprint and
+  skips the build entirely (`buildMs=0`) when nothing changed; any input change falls back to
+  a normal build. Cannot be combined with `--no-build`
 - `--page <name|n>`: for `render`, render only that page (numeric page numbers start
   at 0, matching the `--all-pages` render order); for `preview`, use it as the start page
   (page name, or a 1-based page number matching the title bar and the `1`–`9` keys;

@@ -219,6 +219,7 @@ const TOOLS = [
     description:
       '编译并渲染界面为 PNG 图片，同时返回控件树（含可滚动容器的 scrollX/scrollY 偏移）和元数据。' +
       '改完 .c 再调一次，看图再改。同一份源码、同一配置下像素确定。' +
+      '默认按源码/配置指纹智能增量编译（零改动直接复用已有 shot.exe）；' +
       '可用 taps 点击，或用 gestures 执行 5 种手势：tap、longpress、swipe、drag、wait。',
     inputSchema: {
       type: 'object',
@@ -227,7 +228,10 @@ const TOOLS = [
         width: WIDTH_ARG,
         height: HEIGHT_ARG,
         frames: { type: 'number', description: '截图前跑几帧（默认 12 × 33ms）' },
-        rebuild: { type: 'boolean', description: '渲染前先编译（默认 true）' },
+        rebuild: {
+          type: 'boolean',
+          description: '默认不传时按源码/配置指纹智能增量编译（无改动直接跳过构建）；显式 true 强制重新编译；false 跳过编译复用已有 shot.exe',
+        },
         outDir: { type: 'string', description: '输出目录（默认工程的 .lvglui/out）' },
         page: {
           type: 'string',
@@ -385,6 +389,23 @@ function resolveToolchain(ctx) {
 
 const FRAMES_MAX = 10000;
 
+// Map render_ui arguments to renderProject options. Omitted `rebuild` uses the
+// smart Fast Skip default; explicit `true` forces buildHost; `false` skips it.
+export function renderToolOptions(args = {}) {
+  return {
+    frames: args.frames,
+    rebuild: args.rebuild === false ? false : undefined,
+    forceRebuild: args.rebuild === true,
+    outDir: args.outDir,
+    page: args.page,
+    allPages: args.allPages === true,
+    scroll: args.scroll,
+    taps: args.taps,
+    gestures: args.gestures,
+    maxHeapPct: args.maxHeapPct,
+  };
+}
+
 // Exported for unit tests: the transport layer only adds JSON-RPC framing.
 export async function callTool(name, args = {}, serverOptions = {}) {
   let project;
@@ -446,17 +467,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     }
     const ctx = load(project, true, args);
     if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
-    const r = renderProject(ctx, {
-      frames: args.frames,
-      rebuild: args.rebuild !== false,
-      outDir: args.outDir,
-      page: args.page,
-      allPages: args.allPages === true,
-      scroll: args.scroll,
-      taps: args.taps,
-      gestures: args.gestures,
-      maxHeapPct: args.maxHeapPct,
-    });
+    const r = renderProject(ctx, renderToolOptions(args));
     if (!r.ok) {
       return toolResult(
         {

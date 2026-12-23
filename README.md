@@ -241,6 +241,7 @@ FreeType 不生成 `.c` 字库，工程体积小，但运行时占 RAM、首次�
 - `--frames <n>`：渲染帧数，默认 12
 - `--out <dir>`：输出**目录**（不是 PNG 文件路径）
 - `--no-build`：复用已有 `shot.exe`（shot 缺失时会自动构建）
+- `--rebuild`（`--force-build` 同义）：`render` 强制走构建流程；默认不传时按源码/配置指纹智能增量编译，零改动直接跳过构建（`buildMs=0`），任何文件变化都会自动回退完整构建。不能与 `--no-build` 同用
 - `--page <name|n>`：`render` 只渲染某一页（数字页号从 0 开始，与 `--all-pages` 的渲染顺序一致）；`preview` 用它作为启动页（页名，或从 1 开始的页号，与标题栏和 `1`–`9` 键一致；需要 `ui_page_*` 契约）
 - `--scroll <spec>`：`render` 先滚动再截图，写入 `meta.json.scroll`；`120` 滚当前屏第一个可竖滚对象，`name=120` 指定控件，`name=bottom`/`name=top` 跳到端点（需要控件设置 `lv_obj_set_name`）；不能和 `--all-pages` 同用
 - `--tap <x,y[,Nf|Nms]>`：`render` 按绝对坐标点击序列；可按顺序重复，不能和 `--all-pages` 同用

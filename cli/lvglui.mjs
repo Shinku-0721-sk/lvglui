@@ -67,6 +67,8 @@ const KNOWN_FLAGS = new Set([
   'json',
   'force',
   'noBuild',
+  'rebuild',
+  'forceBuild',
   'noRender',
   'topmost',
   'stop',
@@ -118,6 +120,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --frames <n>      渲染帧数（默认 12）
   --out <dir>       渲染输出目录（默认 <project>/.lvglui/out）
   --no-build        渲染时跳过编译，直接复用已有 shot.exe
+  --rebuild         强制重新编译（默认仅在源码/配置变化时做增量编译；--force-build 同义）
   --topmost        实时预览窗口置顶（Ctrl+Alt+T 也可以随时切换）
   --stop           关闭本工具启动的预览窗口（只用于 preview）
   --page <name|n>   render 只渲染某一页（数字页号从 0 开始，与 --all-pages 顺序一致）；
@@ -477,6 +480,12 @@ export function validationProblem(command, flags, positionals) {
   if (flags.stop !== undefined && command !== 'preview') {
     return '--stop 只用于 preview';
   }
+  if ((flags.rebuild !== undefined || flags.forceBuild !== undefined) && command !== 'render') {
+    return '--rebuild 只用于 render';
+  }
+  if ((flags.rebuild === true || flags.forceBuild === true) && flags.noBuild === true) {
+    return '--rebuild 与 --no-build 不能同时使用';
+  }
   if (flags.maxHeapPct !== undefined && command !== 'render') {
     return '--max-heap-pct 只用于 render';
   }
@@ -506,7 +515,8 @@ async function runRender(flags) {
 
   const renderOptions = {
     frames: flags.frames,
-    rebuild: flags.noBuild !== true,
+    rebuild: flags.noBuild === true ? false : undefined,
+    forceRebuild: flags.rebuild === true || flags.forceBuild === true,
     outDir: flags.out,
     page: flags.page,
     allPages: flags.allPages === true,

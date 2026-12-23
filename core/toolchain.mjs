@@ -10,8 +10,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+
+import { cacheDirectory, cacheDisabled } from './envcache.mjs';
 
 const ITEMS = ['vcvars', 'cmake', 'ninja'];
+const TOOLCHAIN_CACHE_VERSION = 1;
+
+// In-process reuse: a long-lived MCP server resolves the toolchain on every
+// render/build/doctor call; a validated memory hit costs 0ms.
+const memoryCache = new Map();
+
+/** Drop the in-process toolchain cache (mainly for tests). */
+export function clearToolchainCache() {
+  memoryCache.clear();
+}
 
 const ENV_KEYS = {
   vcvars: 'LVGLUI_VCVARS',
@@ -104,7 +117,13 @@ function idfToolsRoots(root, env) {
     const resolved = resolveAgainst(root, value.trim());
     if (!roots.includes(resolved)) roots.push(resolved);
   };
-  push(env?.IDF_TOOLS_PATH);
+  if (typeof env?.IDF_TOOLS_PATH === 'string' && env.IDF_TOOLS_PATH.trim() !== '') {
+    // ESP-IDF's IDF_TOOLS_PATH is the parent of the tools directory
+    // (e.g. E:/Espressif). Accept both shapes.
+    const base = resolveAgainst(root, env.IDF_TOOLS_PATH.trim());
+    push(base);
+    push(path.join(base, 'tools'));
+  }
   push('E:/Espressif/tools');
   const home = env?.USERPROFILE || env?.HOME || os.homedir();
   if (home) push(path.join(home, '.espressif', 'tools'));
@@ -176,12 +195,138 @@ function findInIdfTools(name, roots, exists) {
   return null;
 }
 
-function findAuto(item, { root, env, exists, run }) {
+function findAuto(item, { root, env, exists, run, preferIdf }) {
   if (item === 'vcvars') return findVcvarsAuto(env, exists, run);
+  const roots = idfToolsRoots(root, env);
+  // When viewing known IDF tools directories (or the caller points at them),
+  // check those directories with plain fs checks before spawning `where.exe`
+  // (which costs ~280ms and is guaranteed to fail on machines where
+  // cmake/ninja are not on PATH).
+  const idfFirst = preferIdf === true
+    || (typeof env?.IDF_TOOLS_PATH === 'string' && env.IDF_TOOLS_PATH.trim() !== '');
+  let fromIdf = idfFirst ? findInIdfTools(item, roots, exists) : null;
+  if (fromIdf) return { path: fromIdf, source: 'idf-tools' };
   const onPath = findOnPath(item, exists, run);
   if (onPath) return { path: onPath, source: 'path' };
-  const fromIdf = findInIdfTools(item, idfToolsRoots(root, env), exists);
+  if (!idfFirst) fromIdf = findInIdfTools(item, roots, exists);
   return fromIdf ? { path: fromIdf, source: 'idf-tools' } : null;
+}
+
+function normalizedCachePath(value) {
+  const resolved = path.resolve(String(value));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function configuredPath(root, build, item, env, envKey) {
+  const configured = typeof build[item] === 'string' ? build[item].trim() : '';
+  if (configured !== '') return normalizedCachePath(resolveAgainst(root, configured));
+  const fromEnv = typeof env[envKey] === 'string' ? env[envKey].trim() : '';
+  if (fromEnv !== '') return normalizedCachePath(resolveAgainst(root, fromEnv));
+  return '';
+}
+
+// Cache key covers every input that can change discovery: configured
+// overrides, the LVGLUI_* env overrides, IDF/VS locations and PATH contents.
+function toolchainCacheKey({ root, build, env }) {
+  const inputs = {
+    version: TOOLCHAIN_CACHE_VERSION,
+    config: {
+      vcvars: configuredPath(root, build, 'vcvars', env, ENV_KEYS.vcvars),
+      cmake: configuredPath(root, build, 'cmake', env, ENV_KEYS.cmake),
+      ninja: configuredPath(root, build, 'ninja', env, ENV_KEYS.ninja),
+    },
+    env: {
+      LVGLUI_VCVARS: configuredPath(root, build, 'vcvars', env, ENV_KEYS.vcvars),
+      LVGLUI_CMAKE: configuredPath(root, build, 'cmake', env, ENV_KEYS.cmake),
+      LVGLUI_NINJA: configuredPath(root, build, 'ninja', env, ENV_KEYS.ninja),
+      IDF_TOOLS_PATH: typeof env.IDF_TOOLS_PATH === 'string' ? env.IDF_TOOLS_PATH : '',
+      VSINSTALLDIR: typeof env.VSINSTALLDIR === 'string' ? env.VSINSTALLDIR : '',
+      VCINSTALLDIR: typeof env.VCINSTALLDIR === 'string' ? env.VCINSTALLDIR : '',
+      'ProgramFiles(x86)': typeof env['ProgramFiles(x86)'] === 'string' ? env['ProgramFiles(x86)'] : '',
+      ProgramFiles: typeof env.ProgramFiles === 'string' ? env.ProgramFiles : '',
+      USERPROFILE: typeof env.USERPROFILE === 'string' ? env.USERPROFILE : '',
+      HOME: typeof env.HOME === 'string' ? env.HOME : '',
+      PATH: createHash('sha256').update(typeof env.PATH === 'string' ? env.PATH : '').digest('hex'),
+    },
+    arch: process.arch,
+    platform: process.platform,
+  };
+  return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+}
+
+function cachePathsValid(entry) {
+  if (!isPlainObject(entry)) return false;
+  for (const item of ITEMS) {
+    const value = entry[item];
+    if (typeof value !== 'string' || value === '') return false;
+    try {
+      if (!fs.existsSync(value)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeCachedResult(data) {
+  if (!isPlainObject(data) || data.version !== TOOLCHAIN_CACHE_VERSION) return null;
+  if (data.ok !== true || !cachePathsValid(data)) return null;
+  return {
+    ok: true,
+    vcvars: data.vcvars,
+    cmake: data.cmake,
+    ninja: data.ninja,
+    source: typeof data.source === 'string' ? data.source : 'mixed',
+    problems: Array.isArray(data.problems) ? data.problems.filter((p) => typeof p === 'string') : [],
+  };
+}
+
+function cloneResult(result) {
+  return {
+    ok: result.ok === true,
+    vcvars: result.vcvars,
+    cmake: result.cmake,
+    ninja: result.ninja,
+    source: result.source,
+    problems: Array.isArray(result.problems) ? [...result.problems] : [],
+  };
+}
+
+function toolchainCacheFile(cacheDir, key) {
+  return path.join(cacheDir, `toolchain-${key}.json`);
+}
+
+function readToolchainCache(cacheDir, key) {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(toolchainCacheFile(cacheDir, key), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(data) || data.key !== key) return null;
+  return normalizeCachedResult(data);
+}
+
+function writeToolchainCache(cacheDir, key, result) {
+  const file = toolchainCacheFile(cacheDir, key);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(tmp, `${JSON.stringify({
+      version: TOOLCHAIN_CACHE_VERSION,
+      key,
+      ok: true,
+      vcvars: result.vcvars,
+      cmake: result.cmake,
+      ninja: result.ninja,
+      source: result.source,
+      problems: [],
+      savedAt: new Date().toISOString(),
+    })}\n`);
+    fs.renameSync(tmp, file);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+  }
 }
 
 /**
@@ -205,6 +350,28 @@ export function findToolchain(options = {}) {
   const env = isPlainObject(options.env) ? options.env : {};
   const exists = typeof options.exists === 'function' ? options.exists : fs.existsSync;
   const run = typeof options.run === 'function' ? options.run : defaultRun;
+
+  // Test doubles (injected exists/run) bypass the cache so mocked lookups stay
+  // deterministic. LVGLUI_NO_CACHE=1 disables memory and disk caches entirely.
+  const injected = typeof options.exists === 'function' || typeof options.run === 'function';
+  const useCache = !injected && options.cache !== false && !cacheDisabled(env);
+  const cacheDir = typeof options.cacheDir === 'string' && options.cacheDir !== ''
+    ? path.resolve(options.cacheDir)
+    : cacheDirectory(env);
+  let cacheKey = null;
+  if (useCache) {
+    cacheKey = toolchainCacheKey({ root, build, env });
+    const fromMemory = memoryCache.get(cacheKey);
+    if (fromMemory) {
+      if (cachePathsValid(fromMemory)) return cloneResult(fromMemory);
+      memoryCache.delete(cacheKey);
+    }
+    const fromDisk = readToolchainCache(cacheDir, cacheKey);
+    if (fromDisk) {
+      memoryCache.set(cacheKey, fromDisk);
+      return cloneResult(fromDisk);
+    }
+  }
 
   const found = { vcvars: null, cmake: null, ninja: null };
   const origins = { vcvars: null, cmake: null, ninja: null };
@@ -242,9 +409,12 @@ export function findToolchain(options = {}) {
     }
 
     // 3. auto discovery
+    // Real runs check the known tool directories before `where.exe`; injected
+    // test doubles keep the where-first order so mocked lookups stay exact.
+    const preferIdf = !injected;
     for (const item of ITEMS) {
       if (found[item] || blocked.has(item)) continue;
-      const auto = findAuto(item, { root, env, exists, run });
+      const auto = findAuto(item, { root, env, exists, run, preferIdf });
       if (auto) {
         found[item] = auto.path;
         origins[item] = auto.source;
@@ -260,7 +430,7 @@ export function findToolchain(options = {}) {
   const distinct = new Set(ITEMS.map((item) => origins[item]));
   const source = allFound && distinct.size === 1 ? origins.vcvars : 'mixed';
 
-  return {
+  const result = {
     ok: problems.length === 0 && allFound,
     vcvars: found.vcvars,
     cmake: found.cmake,
@@ -268,4 +438,10 @@ export function findToolchain(options = {}) {
     source,
     problems,
   };
+  if (useCache && result.ok && cacheKey !== null) {
+    const cached = cloneResult(result);
+    memoryCache.set(cacheKey, cached);
+    writeToolchainCache(cacheDir, cacheKey, cached);
+  }
+  return result;
 }

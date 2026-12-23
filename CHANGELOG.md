@@ -4,6 +4,14 @@ All notable changes to lvglui are documented here.
 
 ## Unreleased
 
+### Changed
+
+- 热增量与零改动渲染提速：`CMakeLists.txt` 在 `project()` 之前固定默认 `Release`（避免 CMake 3.24+/4 预置 Debug 的 PDB/增量链接首跑惩罚），`CMAKE_BUILD_TYPE` 写入 `lvglui.cmake` 并纳入 `clearStaleCmakeCache`（旧 Debug 缓存自动清一次）。
+- 新增 `vcvars64.bat` 环境快照缓存（`core/envcache.mjs`）与 Node 直调 `cmake`/`ninja`（跳过 `cmd.exe`/`vcvars`，天然支持 Unicode 路径）；疑似环境过期时自动失效缓存并经 `build.cmd` 回退重试一次。
+- 新增 `.configure-stamp.json`：构建输入（lvglui.cmake 内容、CMakeLists.txt、UI 源文件列表、工具链）未变时跳过冗余 `cmake configure`。
+- 新增保守 Fast Skip 指纹（`.build-stamp.json`）：`render` / MCP `render_ui` 默认在源码与配置零改动时跳过构建（`buildMs=0`），任何缺失/变更/mtime 竞态一律回退构建；CLI 新增 `--rebuild`（`--force-build` 同义），MCP 显式 `rebuild:true` 强制走构建。
+- `findToolchain()` 增加进程内与用户级磁盘缓存，并在设置 `IDF_TOOLS_PATH` 时优先扫描 IDF tools 目录、避免无效的 `where.exe` 子进程；`render` 仅构建 `shot` 目标。
+
 ## [1.1.0] - 2026-12-22
 
 Interaction and integration release. Headless interaction grows from fixed taps

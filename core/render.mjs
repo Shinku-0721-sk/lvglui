@@ -11,7 +11,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-import { buildHost } from './build.mjs';
+import { buildHost, expectedCacheScript } from './build.mjs';
+import { isBuildFresh } from './buildstamp.mjs';
 import { ensureLvConf } from './lvconf.mjs';
 import { findToolchain } from './toolchain.mjs';
 import { parseDiagnostics } from './diagnostics.mjs';
@@ -389,12 +390,15 @@ export function firstBuildError(log, diagnostics) {
 
 /**
  * @param {object} ctx shared project context from `loadContext`
- * @param {{frames?: number, rebuild?: boolean, outDir?: string,
+ * @param {{frames?: number, rebuild?: boolean, forceRebuild?: boolean, outDir?: string,
  *   taps?: {x: number, y: number, waitFrames?: number, waitMs?: number}[],
  *   gestures?: object[]}} [options]
  *   `taps` and `gestures` are mutually exclusive; a gesture step is one of the
  *   five typed steps from core/gestures.mjs. `rebuild:false` reuses an existing
- *   shot.exe; a missing shot.exe still builds
+ *   shot.exe; a missing shot.exe still builds. By default (or with
+ *   `rebuild:true`) a conservative Fast Skip fingerprint is checked first and
+ *   the build is skipped only when every tracked input is unchanged;
+ *   `forceRebuild:true` always runs buildHost.
  * @returns {{ok: boolean, png: Buffer|null, pngPath: string|null,
  *   tree: object|null, treePath: string|null, meta: object|null,
  *   metaPath: string|null, diagnostics: object, names: string[],
@@ -542,24 +546,17 @@ export function renderProject(ctx, options = {}) {
     ? opts.frames
     : DEFAULT_FRAMES;
   const rebuild = opts.rebuild !== false;
+  const forceRebuild = opts.forceRebuild === true;
   // Resolve the toolchain only when a build is actually needed: a warm
   // rebuild:false run must succeed on a machine without MSVC/CMake/Ninja.
   const shotExisted = fs.existsSync(shotPath);
   const needsBuild = rebuild || !shotExisted;
   let builtBecauseMissing = false;
 
-  if (needsBuild) {
-    const resolved = resolveToolchain(ctx);
-    if (!resolved.ok) return fail('toolchain', resolved.message);
-    const buildCtx = { ...ctx, toolchain: resolved.toolchain };
-
-    try {
-      ensureLvConf(ctx, warnings);
-    } catch (e) {
-      return fail('lvconf', `cannot create lv_conf.h: ${e.message}`);
-    }
-
-    const build = buildHost(buildCtx);
+  // One build attempt: records buildMs and turns a busy/failed result into the
+  // structured render error used by CLI and MCP.
+  const runBuild = (buildCtx) => {
+    const build = buildHost(buildCtx, { targets: ['shot'] });
     result.buildMs = build.durationMs;
     if (!build.ok && build.busy) {
       const merged = mergeWarnings(emptyDiagnostics(), warnings);
@@ -604,7 +601,48 @@ export function renderProject(ctx, options = {}) {
         },
       );
     }
-    builtBecauseMissing = !rebuild;
+    return null;
+  };
+
+  if (needsBuild) {
+    if (rebuild && !forceRebuild) {
+      // Smart default: prepare lv_conf.h (writeIfChanged, ~10ms) and skip the
+      // whole build only when the conservative Fast Skip fingerprint matches.
+      // Any missing/changed/newer input falls back to a normal build.
+      try {
+        ensureLvConf(ctx, warnings);
+      } catch (e) {
+        return fail('lvconf', `cannot create lv_conf.h: ${e.message}`);
+      }
+      const resolved = resolveToolchain(ctx);
+      if (!resolved.ok) return fail('toolchain', resolved.message);
+      const buildCtx = { ...ctx, toolchain: resolved.toolchain };
+      let fresh = false;
+      try {
+        fresh = isBuildFresh(ctx, buildCtx, {
+          cacheText: expectedCacheScript(buildCtx),
+          cacheScriptPath: path.join(ctx.buildDir, 'lvglui.cmake'),
+        });
+      } catch {
+        fresh = false;
+      }
+      if (!fresh) {
+        const failure = runBuild(buildCtx);
+        if (failure) return failure;
+      }
+    } else {
+      const resolved = resolveToolchain(ctx);
+      if (!resolved.ok) return fail('toolchain', resolved.message);
+      const buildCtx = { ...ctx, toolchain: resolved.toolchain };
+      try {
+        ensureLvConf(ctx, warnings);
+      } catch (e) {
+        return fail('lvconf', `cannot create lv_conf.h: ${e.message}`);
+      }
+      const failure = runBuild(buildCtx);
+      if (failure) return failure;
+      builtBecauseMissing = !rebuild;
+    }
   }
 
   if (!fs.existsSync(shotPath)) {

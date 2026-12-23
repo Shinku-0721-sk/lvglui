@@ -16,14 +16,20 @@
 #    shot     : 无头渲染，吐出原始 RGB565 帧
 # ===========================================================================
 cmake_minimum_required(VERSION 3.20)
-project(lvglui C)
 
-# CMake 4 defaults single-config generators (Ninja) to Debug, whose /RTC1
-# conflicts with the hardcoded /O2 below (MSVC error D8016). Pick Release
-# explicitly unless the caller chose a build type, and keep /O2 conditional.
+# CMake 3.24+/4.x seeds single-config generators (Ninja) with
+# CMAKE_BUILD_TYPE=Debug while running project(), which compiles with
+# /Zi /Ob0 /Od /RTC1 and links with /debug /INCREMENTAL: every freshly linked
+# shot.exe then pays a large PDB/incremental-link startup penalty and Debug's
+# /RTC1 conflicts with /O2 (MSVC error D8016). Pick Release before project()
+# so Debug is never seeded; core/build.mjs also writes CMAKE_BUILD_TYPE into
+# lvglui.cmake and clears pre-1.1.1 Debug caches once. Keep /O2 conditional so
+# an explicit -DCMAKE_BUILD_TYPE=Debug still works.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
+
+project(lvglui C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

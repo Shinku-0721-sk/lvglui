@@ -301,3 +301,18 @@ test('render_ui rejects out-of-range frames and maxHeapPct values', async () => 
     fs.rmSync(project, { recursive: true, force: true });
   }
 });
+
+test('render_ui rebuild mapping: omitted = smart skip, true = force, false = no build', async () => {
+  const { renderToolOptions } = await import('../../cli/lvglui-mcp.mjs');
+  const smart = renderToolOptions({ project: 'D:/p', frames: 12 });
+  assert.equal(smart.rebuild, undefined);
+  assert.equal(smart.forceRebuild, false);
+
+  const forced = renderToolOptions({ project: 'D:/p', rebuild: true });
+  assert.equal(forced.rebuild, undefined);
+  assert.equal(forced.forceRebuild, true);
+
+  const skipped = renderToolOptions({ project: 'D:/p', rebuild: false });
+  assert.equal(skipped.rebuild, false);
+  assert.equal(skipped.forceRebuild, false);
+});

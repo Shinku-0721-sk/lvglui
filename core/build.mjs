@@ -1,5 +1,12 @@
-// Generate the Windows build script that configures and builds the host
-// targets (ui, shot, preview), then run it and capture a build log.
+// Generate the host build script/CMake cache, then run the build.
+//
+// Hot path: once a vcvars64.bat environment snapshot is available, cmake and
+// ninja are spawned directly from Node with the cached environment (skipping
+// cmd.exe and the ~1.5s vcvars call). A warm build also skips the redundant
+// `cmake configure` when every configure input is unchanged. The generated
+// build.cmd stays in place as the compatibility/fallback path, and any failure
+// that looks environment-related invalidates the snapshot and retries once
+// through build.cmd.
 
 import path from 'node:path';
 import fs from 'node:fs';
@@ -7,8 +14,25 @@ import { spawnSync } from 'node:child_process';
 import { writeIfChanged } from './fsutil.mjs';
 import { acquireBuildLock, describeHolder } from './buildlock.mjs';
 import { ensureLvConf } from './lvconf.mjs';
+import {
+  CMAKE_BUILD_TYPE,
+  buildStampPath,
+  computeConfigureStamp,
+  configureStampMatches,
+  writeBuildStamp,
+  writeConfigureStamp,
+} from './buildstamp.mjs';
+import {
+  cacheDisabled,
+  captureVcvarsEnv,
+  invalidateVcvarsEnv,
+  mergeEnv,
+  resolveVcvarsEnv,
+  saveCachedVcvarsEnv,
+} from './envcache.mjs';
 
 const MAX_BUFFER = 32 * 1024 * 1024;
+const DEFAULT_TARGETS = ['ui', 'shot', 'preview'];
 
 const CMakeEntries = [
   ['LVGLUI_TOOL_DIR', 'toolDir', 'PATH'],
@@ -25,6 +49,26 @@ const CMakeEntries = [
   ['LVGLUI_FONT_PATH', 'fontPath', 'FILEPATH'],
   ['LVGLUI_HAS_PAGES', 'hasPages', 'BOOL'],
   ['LVGLUI_PORT_INCLUDE', 'portInclude', 'PATH'],
+  // Release keeps /debug and /INCREMENTAL out of the link, avoiding the PDB /
+  // ILK cost on the first run of every freshly linked shot.exe. Recorded in
+  // the CMake cache so a pre-1.1.1 Debug cache is treated as stale and rebuilt
+  // once cleanly (clearStaleCmakeCache compares this entry like any other).
+  ['CMAKE_BUILD_TYPE', 'buildType', 'STRING'],
+];
+
+// Error signatures that point at a stale/incomplete MSVC environment rather
+// than a real project error. Only these trigger the build.cmd retry.
+const STALE_ENV_PATTERNS = [
+  /is not recognized as an internal or external command/i,
+  /不是内部或外部命令/,
+  /'?(?:cl|cl\.exe|rc|rc\.exe|cvtres|cvtres\.exe|mt|mt\.exe|link|link\.exe|lib|lib\.exe)'?\s+(?:is not recognized|不是内部或外部命令)/i,
+  /fatal error C1083:\s*Cannot open include file:\s*['"]?(?:windows\.h|stddef\.h|stdint\.h|vcruntime\.h|corecrt\.h|eh\.h|type_traits|crtdefs\.h)/i,
+  /LNK1158/,
+  /cannot run ['"]?(?:rc|cvtres|mt)\.exe['"]?/i,
+  /could not find ['"]?(?:rc|cvtres|mt)\.exe['"]?/i,
+  /mspdbcore\.dll|mspdb\d+\.dll/i,
+  /is not able to compile a simple test program/i,
+  /No CMAKE_C_COMPILER could be found/i,
 ];
 
 function isPlainObject(value) {
@@ -106,6 +150,7 @@ function readCtx(ctx) {
     fontPath,
     hasPages,
     portInclude,
+    buildType: CMAKE_BUILD_TYPE,
     vcvars,
     cmake,
     ninja,
@@ -168,6 +213,7 @@ function cacheValues(values, buildDir) {
     fontPath: values.fontPath,
     hasPages: values.hasPages ? 'ON' : 'OFF',
     portInclude: values.portInclude,
+    buildType: values.buildType ?? CMAKE_BUILD_TYPE,
   };
 }
 
@@ -177,6 +223,15 @@ function renderCache(values, buildDir) {
     `set(${name} ${cmakeQuote(mapped[key], key)} CACHE ${type} "")`
   ));
   return `${lines.join('\n')}\n`;
+}
+
+/**
+ * The exact lvglui.cmake text the current context will write. Used by the
+ * Fast Skip fingerprint without touching disk.
+ */
+export function expectedCacheScript(ctx) {
+  const values = readCtx(ctx);
+  return renderCache(values, values.buildDir);
 }
 
 function renderScript(values, buildDir, cacheScript) {
@@ -235,28 +290,31 @@ function text(value) {
  * @param {string} ctx.entry UI entry function
  * @param {{width: number, height: number}} ctx.display preview size
  * @param {{vcvars: string, cmake: string, ninja: string}} ctx.toolchain
- * @returns {{script: string, cacheScript: string}} absolute generated paths
+ * @returns {{script: string, cacheScript: string, cacheCleared: boolean, cacheChanged: boolean}}
+ *   absolute generated paths plus whether the stale-cache check cleared the
+ *   CMake cache and whether lvglui.cmake content changed
  */
 export function writeBuildScript(ctx) {
   const values = readCtx(ctx);
   const cacheScript = path.join(values.buildDir, 'lvglui.cmake');
   const script = path.join(values.buildDir, 'build.cmd');
 
-  clearStaleCmakeCache(values.buildDir, values);
-  writeIfChanged(cacheScript, renderCache(values, values.buildDir));
+  const cacheCleared = clearStaleCmakeCache(values.buildDir, values);
+  const cacheWrite = writeIfChanged(cacheScript, renderCache(values, values.buildDir));
   writeIfChanged(script, renderScript(values, values.buildDir, cacheScript));
 
-  return { script, cacheScript };
+  return { script, cacheScript, cacheCleared, cacheChanged: cacheWrite.changed };
 }
 
 // A checkout moved or cloned keeps the same relative .lvglui/build path, but
 // CMakeCache.txt records the old tool source directory. Changing lvglui.json
-// (uiDir/entry/font/lvgl) also leaves values that -C cannot override after the
-// first configure. Clear only generated CMake/Ninja state when any of those
-// inputs differs; keep lv_conf.h (written before buildHost) and the build log.
+// (uiDir/entry/font/lvgl) or CMAKE_BUILD_TYPE (an old Debug cache) also leaves
+// values that -C cannot override after the first configure. Clear only
+// generated CMake/Ninja state when any of those inputs differs; keep lv_conf.h
+// (written before buildHost) and the build log.
 function clearStaleCmakeCache(buildDir, values) {
   const cacheFile = path.join(buildDir, 'CMakeCache.txt');
-  if (!fs.existsSync(cacheFile)) return;
+  if (!fs.existsSync(cacheFile)) return false;
   const text = fs.readFileSync(cacheFile, 'utf8');
 
   const value = (key) => {
@@ -283,11 +341,27 @@ function clearStaleCmakeCache(buildDir, values) {
     }
   }
 
-  if (!stale) return;
+  if (!stale) return false;
 
-  for (const name of ['CMakeCache.txt', 'CMakeFiles', 'build.ninja', '.ninja_deps', '.ninja_log', 'cmake_install.cmake']) {
+  for (const name of [
+    'CMakeCache.txt',
+    'CMakeFiles',
+    'build.ninja',
+    '.ninja_deps',
+    '.ninja_log',
+    'cmake_install.cmake',
+    '.configure-stamp.json',
+    // Debug leftovers from an older lvglui (PDB/ILK are unused by Release).
+    'ui.pdb',
+    'ui.ilk',
+    'shot.pdb',
+    'shot.ilk',
+    'preview.pdb',
+    'preview.ilk',
+  ]) {
     fs.rmSync(path.join(buildDir, name), { recursive: true, force: true });
   }
+  return true;
 }
 
 /**
@@ -305,16 +379,60 @@ export function buildErrors(result) {
   return text ? [text] : [];
 }
 
+function normalizeTargets(targets) {
+  const list = Array.isArray(targets)
+    ? targets.filter((entry) => typeof entry === 'string' && entry.trim() !== '')
+    : [];
+  if (list.length === 0) return [...DEFAULT_TARGETS];
+  return [...new Set(list)];
+}
+
+function combineOutput(stdout, stderr) {
+  let combined = stdout;
+  if (stderr) {
+    if (combined && !combined.endsWith('\n')) combined += '\n';
+    combined += stderr;
+  }
+  return combined;
+}
+
+function joinChunk(acc, chunk) {
+  if (!chunk) return acc;
+  if (acc && !acc.endsWith('\n')) return `${acc}\n${chunk}`;
+  return `${acc}${chunk}`;
+}
+
+function formatCommand(cmd, args) {
+  const quote = (value) => (/[\s"]/.test(String(value)) ? `"${String(value)}"` : String(value));
+  return [cmd, ...args].map(quote).join(' ');
+}
+
+function sectionText(display, result) {
+  return `$ ${display}\n\n${combineOutput(result.stdout, result.stderr)}`;
+}
+
+function looksLikeStaleEnv(text) {
+  const value = String(text ?? '');
+  return STALE_ENV_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+function ensureTrailingNewline(value) {
+  return value.endsWith('\n') ? value : `${value}\n`;
+}
+
 /**
- * Run the generated build script. Never throws: spawn failures and invalid
- * contexts become `ok:false` with a message in `stderr`. A UTF-8 log with the
- * exact command plus combined stdout/stderr is always attempted. When the
- * context carries `lvConfPath`, `lv_conf.h` is generated before the script runs
- * so a cold project builds on the first call.
+ * Run the build. Never throws: spawn failures and invalid contexts become
+ * `ok:false` with a message in `stderr`. A UTF-8 log with the exact command(s)
+ * plus combined stdout/stderr is always attempted. When the context carries
+ * `lvConfPath`, `lv_conf.h` is generated before building so a cold project
+ * builds on the first call.
  *
  * @param {object} ctx same shape as `writeBuildScript`
- * @param {{quiet?: boolean, run?: Function}} [options] `quiet` is accepted for
- *   call-site symmetry; `buildHost` always captures output and never prints it.
+ * @param {{quiet?: boolean, run?: Function, env?: object, targets?: string[],
+ *   forceConfigure?: boolean, lockTimeoutMs?: number}} [options]
+ *   `quiet` is accepted for call-site symmetry; `targets` defaults to
+ *   `['ui', 'shot', 'preview']`; `forceConfigure` disables the configure skip.
+ *   `env` defaults to `process.env` and drives the cache/toolchain lookups.
  * @returns {{ok: boolean, exitCode: number|null, durationMs: number,
  *   stdout: string, stderr: string, logPath: string|null}}
  */
@@ -323,6 +441,9 @@ export function buildHost(ctx, options = {}) {
   const elapsed = () => Date.now() - started;
   const opts = isPlainObject(options) ? options : {};
   const injectedRun = typeof opts.run === 'function' ? opts.run : null;
+  const env = isPlainObject(opts.env) ? opts.env : process.env;
+  const targets = normalizeTargets(opts.targets);
+  const forceConfigure = opts.forceConfigure === true;
 
   // Serialize with any other lvglui process (a second CLI/MCP call, or the
   // preview window's watcher) before touching CMake/Ninja state.
@@ -346,9 +467,13 @@ export function buildHost(ctx, options = {}) {
   }
 
   try {
-  let script;
+  // Taken after acquiring the lock and before any source is read for this
+  // build; the Fast Skip mtime guard requires inputs to be strictly older.
+  const buildStartedAt = Date.now();
+
+  let prepared;
   try {
-    ({ script } = writeBuildScript(ctx));
+    prepared = writeBuildScript(ctx);
   } catch (e) {
     return {
       ok: false,
@@ -379,54 +504,235 @@ export function buildHost(ctx, options = {}) {
     }
   }
 
-  const buildDir = path.dirname(script);
+  const buildDir = path.dirname(prepared.script);
   const logPath = path.join(buildDir, 'build.log');
-  const command = `cmd.exe /c "${script}"`;
+  const tmpDir = path.join(buildDir, 'tmp');
+  let values = null;
+  try {
+    values = readCtx(ctx);
+  } catch {
+    // writeBuildScript already validated ctx; keep values null defensively.
+  }
+
+  const runOptionsBase = {
+    cwd: buildDir,
+    encoding: 'utf8',
+    maxBuffer: MAX_BUFFER,
+    windowsHide: true,
+  };
+  const runChild = (cmd, args, runOptions) => {
+    try {
+      const result = injectedRun
+        ? injectedRun(cmd, args, runOptions)
+        : spawnSync(cmd, args, runOptions);
+      if (result && result.error) {
+        return { stdout: '', stderr: text(result.error.message), exitCode: null, spawnError: true };
+      }
+      const exitCode = typeof result?.status === 'number' ? result.status : null;
+      return { stdout: text(result?.stdout), stderr: text(result?.stderr), exitCode, spawnError: false };
+    } catch (e) {
+      return { stdout: '', stderr: e.message, exitCode: null, spawnError: true };
+    }
+  };
+  const scriptCommandDisplay = `cmd.exe /c "${prepared.script}"`;
+  const runScript = () => {
+    const result = runChild('cmd.exe', ['/c', prepared.script], runOptionsBase);
+    result.display = scriptCommandDisplay;
+    return result;
+  };
 
   let stdout = '';
   let stderr = '';
   let exitCode = null;
   let ok = false;
-
-  try {
-    const runOptions = {
-      cwd: buildDir,
-      encoding: 'utf8',
-      maxBuffer: MAX_BUFFER,
-      windowsHide: true,
-    };
-    const result = injectedRun
-      ? injectedRun('cmd.exe', ['/c', script], runOptions)
-      : spawnSync('cmd.exe', ['/c', script], runOptions);
-
-    if (result && result.error) {
-      stderr = text(result.error.message);
-      exitCode = null;
-    } else {
-      stdout = text(result?.stdout);
-      stderr = text(result?.stderr);
-      exitCode = typeof result?.status === 'number' ? result.status : null;
-      ok = exitCode === 0;
+  let logText = '';
+  let handledDirect = false;
+  let configureStamp = null;
+  let configureStampPresent = false;
+  if (values) {
+    try {
+      const cacheText = renderCache(values, values.buildDir);
+      configureStamp = computeConfigureStamp(values, ctx, cacheText);
+    } catch {
+      configureStamp = null;
     }
-  } catch (e) {
-    stderr = e.message;
-    exitCode = null;
   }
 
-  let combined = stdout;
-  if (stderr) {
-    if (combined && !combined.endsWith('\n')) combined += '\n';
-    combined += stderr;
+  if (values && process.platform === 'win32') {
+    const snapshot = resolveVcvarsEnv(values.vcvars, {
+      env,
+      run: injectedRun ?? undefined,
+      tmpDir,
+    });
+    if (snapshot.ok) {
+      handledDirect = true;
+      const cacheText = renderCache(values, values.buildDir);
+      const configureNeeded = forceConfigure
+        || prepared.cacheCleared
+        || prepared.cacheChanged
+        || !fs.existsSync(path.join(buildDir, 'build.ninja'))
+        || !fs.existsSync(path.join(buildDir, 'CMakeCache.txt'))
+        || !configureStampMatches(buildDir, configureStamp);
+      const childEnv = mergeEnv(env, snapshot.env, { TMP: tmpDir, TEMP: tmpDir });
+      try {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      } catch {
+        // Capture already created it; the child will report a real error.
+      }
+      const directRunOptions = { ...runOptionsBase, env: childEnv };
+      const sections = [];
+      let directStdout = '';
+      let directStderr = '';
+      let failure = null;
+
+      const record = (display, result) => {
+        directStdout = joinChunk(directStdout, result.stdout);
+        directStderr = joinChunk(directStderr, result.stderr);
+        sections.push(sectionText(display, result));
+      };
+
+      if (configureNeeded) {
+        const args = [
+          '-S', values.toolDir,
+          '-B', buildDir,
+          '-G', 'Ninja',
+          `-DCMAKE_MAKE_PROGRAM=${values.ninja}`,
+          '-C', prepared.cacheScript,
+        ];
+        const display = formatCommand(values.cmake, args);
+        const result = runChild(values.cmake, args, directRunOptions);
+        record(display, result);
+        if (result.spawnError || result.exitCode !== 0) {
+          failure = { ...result, stage: 'configure' };
+        } else if (configureStamp) {
+          try {
+            writeConfigureStamp(buildDir, configureStamp);
+            configureStampPresent = true;
+          } catch {
+            // Best effort: a missing stamp only costs one extra configure.
+          }
+        }
+      }
+
+      if (!failure) {
+        const args = ['-C', buildDir, ...targets];
+        const display = formatCommand(values.ninja, args);
+        const result = runChild(values.ninja, args, directRunOptions);
+        record(display, result);
+        if (result.spawnError || result.exitCode !== 0) {
+          failure = { ...result, stage: 'build' };
+        }
+      }
+
+      if (!failure) {
+        ok = true;
+        exitCode = 0;
+        stdout = directStdout;
+        stderr = directStderr;
+        logText = ensureTrailingNewline(sections.join('\n'));
+      } else {
+        const failureText = `${failure.stdout}\n${failure.stderr}`;
+        const staleEnv = failure.spawnError
+          || failure.exitCode === null
+          || looksLikeStaleEnv(failureText);
+        if (staleEnv) {
+          try {
+            invalidateVcvarsEnv(values.vcvars, { env });
+          } catch {
+            // Cache invalidation is best effort.
+          }
+          const fallback = runScript();
+          const fallbackSection = sectionText(fallback.display, fallback);
+          logText = ensureTrailingNewline([...sections, fallbackSection].join('\n'));
+          stdout = joinChunk(directStdout, fallback.stdout);
+          stderr = joinChunk(directStderr, fallback.stderr);
+          exitCode = fallback.exitCode;
+          ok = exitCode === 0;
+          if (ok) {
+            // build.cmd always runs cmake configure, so the configure stamp is
+            // valid again; refresh the invalidated environment snapshot too.
+            if (configureStamp) {
+              try {
+                writeConfigureStamp(buildDir, configureStamp);
+                configureStampPresent = true;
+              } catch {
+                // best effort
+              }
+            }
+            if (!cacheDisabled(env) && values) {
+              try {
+                const recaptured = captureVcvarsEnv(values.vcvars, {
+                  env,
+                  run: injectedRun ?? undefined,
+                  tmpDir,
+                });
+                if (recaptured.ok) saveCachedVcvarsEnv(values.vcvars, recaptured.env, { env });
+              } catch {
+                // A failed refresh just means the next build captures again.
+              }
+            }
+          }
+        } else {
+          stdout = directStdout;
+          stderr = directStderr;
+          exitCode = failure.exitCode;
+          ok = false;
+          logText = ensureTrailingNewline(sections.join('\n'));
+        }
+      }
+    }
   }
 
-  let logText = `$ ${command}\n\n${combined}`;
-  if (!logText.endsWith('\n')) logText += '\n';
+  if (!handledDirect) {
+    const result = runScript();
+    stdout = result.stdout;
+    stderr = result.stderr;
+    exitCode = result.exitCode;
+    ok = exitCode === 0;
+    logText = ensureTrailingNewline(`$ ${scriptCommandDisplay}\n\n${combineOutput(stdout, stderr)}`);
+    if (ok && configureStamp && !configureStampPresent) {
+      try {
+        writeConfigureStamp(buildDir, configureStamp);
+        configureStampPresent = true;
+      } catch {
+        // best effort
+      }
+    }
+  }
+
   let writtenLogPath = null;
   try {
     writeIfChanged(logPath, logText);
     writtenLogPath = logPath;
   } catch (e) {
     stderr = stderr ? `${stderr}\n${e.message}` : e.message;
+  }
+
+  // Update the Fast Skip stamp only when this build produced shot.exe; any
+  // other outcome (failure, or a target list without shot) invalidates it so
+  // the next render cannot skip a build with a stale shot.exe.
+  try {
+    if (ok && values && targets.includes('shot')) {
+      const cacheText = renderCache(values, values.buildDir);
+      const stampCtx = {
+        ...ctx,
+        buildDir,
+        toolchain: { vcvars: values.vcvars, cmake: values.cmake, ninja: values.ninja },
+      };
+      writeBuildStamp(stampCtx, stampCtx, buildStartedAt, {
+        cacheText,
+        cacheScriptPath: prepared.cacheScript,
+      });
+    } else {
+      fs.rmSync(buildStampPath(buildDir), { force: true });
+    }
+  } catch {
+    // Stamping is best effort: never turn a successful build into a failure.
+    try {
+      fs.rmSync(buildStampPath(buildDir), { force: true });
+    } catch {
+      // ignore
+    }
   }
 
   return {

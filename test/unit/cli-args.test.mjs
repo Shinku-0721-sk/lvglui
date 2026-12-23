@@ -125,3 +125,23 @@ test('validationProblem gates scroll and heap budget before any work starts', ()
   assert.match(validationProblem('render', { ...base, maxHeapPct: 101 }, []), /1-100/);
   assert.match(validationProblem('render', { ...base, maxHeapPct: 'x' }, []), /1-100/);
 });
+
+test('--rebuild / --force-build are render-only and conflict with --no-build', () => {
+  const base = { project: 'D:/proj/lvglui_app' };
+  const rebuild = parseArgs(['render', '--rebuild']);
+  assert.equal(rebuild.flags.rebuild, true);
+  assert.equal(validationProblem('render', { ...base, rebuild: true }, []), null);
+  const forceBuild = parseArgs(['render', '--force-build']);
+  assert.equal(forceBuild.flags.forceBuild, true);
+  assert.equal(validationProblem('render', { ...base, forceBuild: true }, []), null);
+
+  assert.match(validationProblem('build', { ...base, rebuild: true }, []), /只用于 render/);
+  assert.match(
+    validationProblem('render', { ...base, rebuild: true, noBuild: true }, []),
+    /不能同时使用/,
+  );
+  assert.match(
+    validationProblem('render', { ...base, forceBuild: true, noBuild: true }, []),
+    /不能同时使用/,
+  );
+});

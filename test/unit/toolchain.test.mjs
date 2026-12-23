@@ -327,7 +327,7 @@ test('writes the port include dir into the cache when the project has one', (t) 
   );
 });
 
-test('cache sets all fourteen variables with the exact values', (t) => {
+test('cache sets all fifteen variables with the exact values', (t) => {
   const buildDir = tempDir(t, 'lvglui-cache-');
   const r = writeBuildScript(planCtx(buildDir));
   const cache = fs.readFileSync(r.cacheScript, 'utf8');
@@ -347,6 +347,7 @@ test('cache sets all fourteen variables with the exact values', (t) => {
     'set(LVGLUI_FONT_PATH "" CACHE FILEPATH "")',
     'set(LVGLUI_HAS_PAGES "OFF" CACHE BOOL "")',
     'set(LVGLUI_PORT_INCLUDE "" CACHE PATH "")',
+    'set(CMAKE_BUILD_TYPE "Release" CACHE STRING "")',
   ].join('\n')}\n`;
   assert.equal(cache, expected);
 });
