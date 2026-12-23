@@ -75,7 +75,7 @@ test/                node:test 单测 + 集成测试
 - `build/`：`lv_conf.h`、`lvglui.cmake`、`build.cmd`、`build.log`、`shot.exe`、`preview.exe`、`ui.dll`
 - `out/`：`shot.png`、`tree.json`、`meta.json`；指定 `--page` 时另写 `shot-<page>.png`、`tree-<page>.json`
 
-共享构建缓存默认放在 `%LOCALAPPDATA%/lvglui/cache/`（含 `vcvars` 环境快照、工具链探测结果和跨工程复用的预编译 `lvgl-lib/` 静态库，默认保留 4 份 / 160 MB；缓存命中前校验 SHA-256，预编译构建失败会自动淘汰条目并回退源码编译）：
+共享构建缓存默认放在 `%LOCALAPPDATA%/lvglui/cache/`（含 `vcvars` 环境快照、工具链探测结果和按 LVGL 源码内容 SHA-256 跨工程复用的预编译 `lvgl-lib/` 静态库，默认保留 4 份 / 160 MB；缓存命中前校验 SHA-256，预编译构建失败会自动淘汰条目并回退源码编译）：
 
 - `LVGLUI_CACHE_DIR`：覆盖用户级缓存根目录
 - `LVGLUI_NO_CACHE=1`：禁用全部缓存读写

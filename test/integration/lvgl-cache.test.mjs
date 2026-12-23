@@ -37,17 +37,53 @@ function runCliWithEnv(args, env, timeoutMs = 15 * 60 * 1000) {
   return { ...result, json: () => JSON.parse(result.stdout) };
 }
 
-function writeConfig(projectDir) {
+function writeConfig(projectDir, lvglDir = fx.lvglDir) {
   const config = {
     schema: 1,
     idfPath: fx.idfDir,
-    lvglDir: fx.lvglDir,
+    lvglDir,
     uiDir: 'components/app_ui',
     entry: 'ui_start',
     display: DISPLAY,
     build: { dir: '.lvglui/build' },
   };
   fs.writeFileSync(path.join(projectDir, 'lvglui.json'), `${JSON.stringify(config, null, 2)}\n`);
+}
+
+function shiftTreeMtimes(dir, deltaMs) {
+  let shifted = 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      shifted += shiftTreeMtimes(full, deltaMs);
+    } else if (entry.isFile()) {
+      const st = fs.statSync(full);
+      const next = new Date(st.mtimeMs + deltaMs);
+      fs.utimesSync(full, next, next);
+      shifted += 1;
+    }
+  }
+  return shifted;
+}
+
+function copyLvglWithRewrittenMtimes(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const sub of ['src', 'include']) {
+    const srcSub = path.join(srcDir, sub);
+    if (fs.existsSync(srcSub)) {
+      fs.cpSync(srcSub, path.join(dstDir, sub), { recursive: true });
+    }
+  }
+  for (const file of ['lv_version.h', 'lvgl.h', 'lvgl_private.h', 'lv_conf_template.h']) {
+    const srcFile = path.join(srcDir, file);
+    if (fs.existsSync(srcFile)) {
+      fs.copyFileSync(srcFile, path.join(dstDir, file));
+    }
+  }
+  // Shift every file's mtime back by 24h so timestamps differ from srcDir
+  // while staying strictly older than buildStartedAt (preserving Fast Skip).
+  const count = shiftTreeMtimes(dstDir, -86_400_000);
+  assert.ok(count > 100, `expected copied LVGL files, got ${count}`);
 }
 
 function listCacheEntries(cacheRoot) {
@@ -84,8 +120,15 @@ test('shared precompiled lvgl.lib cache speeds up Project B and invalidates on s
   try {
     fs.cpSync(path.join(repoRoot, 'test', 'fixtures', 'basic'), projectA, { recursive: true });
     fs.cpSync(path.join(repoRoot, 'test', 'fixtures', 'basic'), projectB, { recursive: true });
-    writeConfig(projectA);
-    writeConfig(projectB);
+    const lvglB = path.join(projectB, 'managed_components', 'lvgl__lvgl');
+    copyLvglWithRewrittenMtimes(fx.lvglDir, lvglB);
+    assert.notEqual(path.resolve(lvglB), path.resolve(fx.lvglDir));
+    assert.notEqual(
+      fs.statSync(path.join(lvglB, 'lv_conf_template.h')).mtimeMs,
+      fs.statSync(path.join(fx.lvglDir, 'lv_conf_template.h')).mtimeMs,
+    );
+    writeConfig(projectA, fx.lvglDir);
+    writeConfig(projectB, lvglB);
 
     const ctxA = loadContext({ projectDir: projectA });
     assert.ok(ctxA.ok, `loadContext failed:\n${ctxA.problems.join('\n')}`);

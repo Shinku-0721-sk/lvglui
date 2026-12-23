@@ -19,6 +19,7 @@ import {
   writeBuildStamp,
 } from '../../core/buildstamp.mjs';
 import {
+  LVGL_CACHE_RECIPE,
   LVGL_CACHE_SCHEMA,
   LVGL_CACHE_SUBDIR,
   computeLvglCacheKey,
@@ -551,4 +552,119 @@ test('buildHost publishes on miss, hits on project B, keeps warm local builds, a
   const refreshed = lookupLvglCache(buildA.lvglCache.key, { env: fx.env });
   assert.ok(refreshed);
   assert.equal(fs.readFileSync(refreshed.libPath, 'utf8'), 'rebuilt-from-source-after-fallback');
+});
+
+function setTreeMtime(dir, date) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) setTreeMtime(full, date);
+    else if (entry.isFile()) fs.utimesSync(full, date, date);
+  }
+}
+
+test('LVGL cache key matches across directories and rewritten mtimeMs, hitting shared cache', (t) => {
+  const fx = makeFixture(t, 'proj-a');
+  const opts = { env: fx.env, compilerEnv: fx.compilerEnv };
+  const lvglB = path.join(fx.base, 'independent-idf', 'managed_components', 'lvgl__lvgl');
+  fs.cpSync(fx.lvglDir, lvglB, { recursive: true });
+  const differentMtime = new Date('2020-05-06T07:08:09.000Z');
+  setTreeMtime(lvglB, differentMtime);
+
+  const statA = fs.statSync(path.join(fx.lvglDir, 'src', 'lv_init.c'));
+  const statB = fs.statSync(path.join(lvglB, 'src', 'lv_init.c'));
+  assert.notEqual(statA.mtimeMs, statB.mtimeMs);
+
+  const keyA = computeLvglCacheKey(keyInputs(fx), opts);
+  const keyB = computeLvglCacheKey(keyInputs(fx, { lvglDir: lvglB }), opts);
+  assert.ok(keyA && keyB);
+  assert.equal(keyA.payload.schema, LVGL_CACHE_SCHEMA);
+  assert.equal(keyA.payload.recipe, LVGL_CACHE_RECIPE);
+  assert.equal(keyB.key, keyA.key);
+  assert.equal(keyB.payload.lvglSourcesHash, keyA.payload.lvglSourcesHash);
+  assert.equal(keyB.payload.lvglSourcesCount, keyA.payload.lvglSourcesCount);
+
+  const mockA = makeMockRun(fx, { libBytes: 'compiled-lvgl-copy-a' });
+  const buildA = buildHost(fx.ctx, { run: mockA.run, env: fx.env });
+  assert.equal(buildA.ok, true, buildA.stderr);
+  assert.equal(buildA.lvglCache.status, 'miss');
+
+  const rootB = path.join(fx.base, 'proj-b');
+  const buildDirB = path.join(rootB, '.lvglui', 'build');
+  fs.mkdirSync(path.join(rootB, 'components', 'app_ui', 'src'), { recursive: true });
+  fs.mkdirSync(buildDirB, { recursive: true });
+  fs.writeFileSync(path.join(rootB, 'components', 'app_ui', 'src', 'ui.c'), 'void ui_start(void) {}\n');
+  fs.writeFileSync(path.join(rootB, 'sdkconfig'), 'CONFIG_LV_USE_FLEX=y\n');
+  fs.writeFileSync(path.join(buildDirB, 'lv_conf.h'), fs.readFileSync(fx.ctx.lvConfPath, 'utf8'));
+  const ctxB = {
+    ...fx.ctx,
+    root: rootB,
+    uiDir: path.join(rootB, 'components', 'app_ui'),
+    sources: [path.join(rootB, 'components', 'app_ui', 'src', 'ui.c')],
+    lvgl: { dir: lvglB, version: '9.6.0' },
+    sdkconfig: path.join(rootB, 'sdkconfig'),
+    stateDir: path.join(rootB, '.lvglui'),
+    buildDir: buildDirB,
+    outDir: path.join(rootB, '.lvglui', 'out'),
+    lvConfPath: path.join(buildDirB, 'lv_conf.h'),
+  };
+
+  const mockB = makeMockRun(fx);
+  const buildB = buildHost(ctxB, { run: mockB.run, env: fx.env });
+  assert.equal(buildB.ok, true, buildB.stderr);
+  assert.equal(buildB.lvglCache.status, 'hit');
+  assert.equal(buildB.lvglCache.key, buildA.lvglCache.key);
+});
+
+test('LVGL cache key changes on same-size 1-byte edit even with identical mtimeMs', (t) => {
+  const fx = makeFixture(t);
+  const opts = { env: fx.env, compilerEnv: fx.compilerEnv };
+  const lvglB = path.join(fx.base, 'lvgl-copy-b');
+  fs.cpSync(fx.lvglDir, lvglB, { recursive: true });
+  setTreeMtime(lvglB, OLD_MTIME);
+
+  const keyA = computeLvglCacheKey(keyInputs(fx), opts);
+  const keyBInitial = computeLvglCacheKey(keyInputs(fx, { lvglDir: lvglB }), opts);
+  assert.equal(keyBInitial.key, keyA.key);
+
+  // Flip 1 byte in a .c file while preserving exact size and mtimeMs.
+  const cFileA = path.join(fx.lvglDir, 'src', 'lv_init.c');
+  const cFileB = path.join(lvglB, 'src', 'lv_init.c');
+  const origC = fs.readFileSync(cFileA);
+  const mutatedC = Buffer.from(origC);
+  const idxC = mutatedC.indexOf('0');
+  assert.ok(idxC >= 0);
+  mutatedC[idxC] = '1'.charCodeAt(0);
+  assert.equal(mutatedC.length, origC.length);
+  const origCStat = fs.statSync(cFileA);
+  fs.writeFileSync(cFileB, mutatedC);
+  fs.utimesSync(cFileB, origCStat.atime, origCStat.mtime);
+  assert.equal(fs.statSync(cFileB).size, origCStat.size);
+  assert.equal(fs.statSync(cFileB).mtimeMs, origCStat.mtimeMs);
+
+  const keyAfterC = computeLvglCacheKey(keyInputs(fx, { lvglDir: lvglB }), opts);
+  assert.notEqual(keyAfterC.key, keyA.key);
+  assert.notEqual(keyAfterC.payload.lvglSourcesHash, keyA.payload.lvglSourcesHash);
+
+  // Restore .c file, then flip 1 byte in a .h file with same size and mtimeMs.
+  fs.writeFileSync(cFileB, origC);
+  fs.utimesSync(cFileB, origCStat.atime, origCStat.mtime);
+  assert.equal(computeLvglCacheKey(keyInputs(fx, { lvglDir: lvglB }), opts).key, keyA.key);
+
+  const hFileA = path.join(fx.lvglDir, 'lv_version.h');
+  const hFileB = path.join(lvglB, 'lv_version.h');
+  const origH = fs.readFileSync(hFileA);
+  const mutatedH = Buffer.from(origH);
+  const idxH = mutatedH.indexOf('9');
+  assert.ok(idxH >= 0);
+  mutatedH[idxH] = '8'.charCodeAt(0);
+  assert.equal(mutatedH.length, origH.length);
+  const origHStat = fs.statSync(hFileA);
+  fs.writeFileSync(hFileB, mutatedH);
+  fs.utimesSync(hFileB, origHStat.atime, origHStat.mtime);
+  assert.equal(fs.statSync(hFileB).size, origHStat.size);
+  assert.equal(fs.statSync(hFileB).mtimeMs, origHStat.mtimeMs);
+
+  const keyAfterH = computeLvglCacheKey(keyInputs(fx, { lvglDir: lvglB }), opts);
+  assert.notEqual(keyAfterH.key, keyA.key);
+  assert.notEqual(keyAfterH.payload.lvglSourcesHash, keyA.payload.lvglSourcesHash);
 });

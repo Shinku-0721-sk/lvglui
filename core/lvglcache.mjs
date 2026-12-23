@@ -20,11 +20,11 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { acquireBuildLock } from './buildlock.mjs';
-import { hashFileList, hashLvglSources, walkFiles } from './buildstamp.mjs';
+import { hashFileList, walkFiles } from './buildstamp.mjs';
 import { cacheDirectory, cacheDisabled } from './envcache.mjs';
 
-export const LVGL_CACHE_SCHEMA = 'lvgl-lib-cache-v1';
-export const LVGL_CACHE_RECIPE = 1;
+export const LVGL_CACHE_SCHEMA = 'lvgl-lib-cache-v2';
+export const LVGL_CACHE_RECIPE = 2;
 export const LVGL_CACHE_SUBDIR = 'lvgl-lib';
 export const DEFAULT_MAX_ENTRIES = 4;
 export const DEFAULT_MAX_BYTES = 160 * 1024 * 1024;
@@ -59,9 +59,9 @@ function sha256Text(value) {
   return createHash('sha256').update(String(value), 'utf8').digest('hex');
 }
 
-function sha256File(filePath) {
+function sha256File(filePath, sharedBuf = null) {
   const hash = createHash('sha256');
-  const buf = Buffer.allocUnsafe(1024 * 1024);
+  const buf = sharedBuf ?? Buffer.allocUnsafe(1024 * 1024);
   const fd = fs.openSync(filePath, 'r');
   let size = 0;
   try {
@@ -75,6 +75,62 @@ function sha256File(filePath) {
     fs.closeSync(fd);
   }
   return { sha256: hash.digest('hex'), size };
+}
+
+/**
+ * Content-based deterministic fingerprint of an LVGL source tree: `src/`,
+ * optional `include/`, and root `lv_version.h`/`lvgl.h` hashed by sorted
+ * relative POSIX path and raw file content SHA-256 (ignoring `mtimeMs` and
+ * absolute directory path so independent `idf.py` checkouts share entries).
+ */
+export function hashLvglSourcesContent(lvglDir) {
+  const root = path.resolve(String(lvglDir));
+  const srcEntries = [];
+  walkFiles(path.join(root, 'src'), 'src', null, srcEntries);
+  let includeState = 'missing';
+  const includeEntries = [];
+  try {
+    const st = fs.statSync(path.join(root, 'include'));
+    if (st.isDirectory()) {
+      includeState = 'dir';
+      walkFiles(path.join(root, 'include'), 'include', null, includeEntries);
+    } else {
+      includeState = 'other';
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  const lvglEntries = [...srcEntries, ...includeEntries];
+  for (const extra of ['lv_version.h', 'lvgl.h']) {
+    const full = path.join(root, extra);
+    let st;
+    try {
+      st = fs.statSync(full);
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw e;
+    }
+    if (st.isFile()) {
+      lvglEntries.push({ rel: extra, full });
+    }
+  }
+  lvglEntries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+
+  const buf = Buffer.allocUnsafe(256 * 1024);
+  const hash = createHash('sha256');
+  hash.update(`${includeState}\n`);
+  for (const entry of lvglEntries) {
+    const { sha256 } = sha256File(entry.full, buf);
+    hash.update(entry.rel);
+    hash.update('\0');
+    hash.update(sha256);
+    hash.update('\n');
+  }
+  return {
+    hash: hash.digest('hex'),
+    count: lvglEntries.length,
+    includeState,
+  };
 }
 
 function normalizePath(value) {
@@ -292,7 +348,7 @@ export function computeLvglCacheKey(inputs, options = {}) {
   let cmakeDigest;
   let ftInfo;
   try {
-    lvglInfo = hashLvglSources(lvglDir);
+    lvglInfo = hashLvglSourcesContent(lvglDir);
     lvConfSha256 = createHash('sha256').update(fs.readFileSync(lvConfPath)).digest('hex');
     cmakeDigest = lvglCmakeDigest(toolDir);
     ftInfo = freetypeFingerprint(Boolean(inputs.freetype), inputs.freetypeDir);
