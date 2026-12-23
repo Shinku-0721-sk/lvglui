@@ -116,3 +116,25 @@ test('page signatures with inline comments are still detected', (t) => {
   assert.equal(result.supported, true);
   assert.deepEqual(result.problems, []);
 });
+
+test('page contract accepts int ui_page_count() without void, unnamed int, and excludes static', (t) => {
+  const dir = tempDir(t);
+  const source = writeSource(dir, 'ui.c', `
+    static int ui_page_count(void) { return 99; }
+    int ui_page_count() { return 2; }
+    const char *ui_page_name(int) { return "home"; }
+    lv_obj_t *ui_page_show(int, lv_obj_t *) { return NULL; }
+  `);
+  const result = detectPages([source]);
+  assert.equal(result.supported, true);
+  assert.deepEqual(result.problems, []);
+
+  const staticOnly = writeSource(dir, 'priv.c', `
+    static int ui_page_count(void) { return 1; }
+    static const char *ui_page_name(int i) { return "p"; }
+    static lv_obj_t *ui_page_show(int i, lv_obj_t *p) { return p; }
+  `);
+  const privRes = detectPages([staticOnly]);
+  assert.equal(privRes.supported, false);
+  assert.deepEqual(privRes.found, []);
+});

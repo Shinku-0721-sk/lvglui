@@ -250,6 +250,21 @@ test('discoverProject ignores commented-out call sites and definitions', (t) => 
   assert.equal(p.entryHow, 'call-site');
 });
 
+test('discoverProject excludes static functions and forward declarations when picking definition entry', (t) => {
+  const root = emptyProject(t);
+  write(path.join(root, 'components', 'app_ui', 'ui.c'), [
+    'lv_obj_t *forward_only_create(lv_obj_t *parent);',
+    'static lv_obj_t *private_helper_create(lv_obj_t *parent) { return parent; }',
+    'lv_obj_t *public_entry_create(lv_obj_t *parent) { return private_helper_create(parent); }',
+    '',
+  ].join('\n'));
+
+  const p = discoverProject(root);
+  assert.equal(p.ok, true);
+  assert.equal(p.entry, 'public_entry_create');
+  assert.equal(p.entryHow, 'definition');
+});
+
 test('ESP-IDF 5.3.1 project supports init -> discover -> loadContext -> doctor chain', (t) => {
   const root = tempDir(t, 'lvglui-idf5-chain-');
   const idf = path.join(root, 'esp-idf-v5.3.1');

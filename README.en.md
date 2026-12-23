@@ -39,6 +39,7 @@
 ### 1. Prerequisites
 
 - **Windows 10/11** + **Node.js ≥ 22**
+- **Zero runtime dependencies for base compiling and rendering**: before using `font add` to generate custom fonts, run `npm install` once in the `lvglui` repository root (to install `lv_font_conv`).
 - **A C compiler** (auto-detected in order `GCC → Clang → zig cc → MSVC`):
   - **Recommended (lightest):** extract portable [w64devkit](https://github.com/skeeto/w64devkit/releases) (MinGW-w64 GCC, tens of MB) into `%LOCALAPPDATA%\lvglui\toolchains\w64devkit` — no global PATH setup needed.
   - **Also supported:** MSYS2 (`ucrt64`/`mingw64`), LLVM-MinGW / Clang, `zig cc`, or an existing Visual Studio 2022 install (automatic fallback).

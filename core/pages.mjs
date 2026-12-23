@@ -14,26 +14,46 @@
 // error at build time.
 
 import fs from 'node:fs';
-import { stripCCommentsAndStrings } from './cscan.mjs';
+import { scanCFunctionDefinitions, stripCCommentsAndStrings } from './cscan.mjs';
+
+function normalizeType(text) {
+  return text.replace(/\s+/g, ' ').replace(/\s*\*\s*/g, '*').trim();
+}
+
+function normalizeParams(text) {
+  return stripCCommentsAndStrings(text).replace(/\s+/g, ' ').trim();
+}
 
 const DEFINITIONS = [
   {
     key: 'count',
     symbol: 'ui_page_count',
-    re: /\bint\s+ui_page_count\s*\(\s*void\s*\)\s*\{/,
     signature: 'int ui_page_count(void)',
+    matches: (def) =>
+      def.name === 'ui_page_count' &&
+      !/\bstatic\b/.test(def.returnType) &&
+      normalizeType(def.returnType) === 'int' &&
+      /^(?:void)?$/.test(normalizeParams(def.params)),
   },
   {
     key: 'name',
     symbol: 'ui_page_name',
-    re: /\bconst\s+char\s*\*\s*ui_page_name\s*\(\s*int\s+\w*\s*\)\s*\{/,
     signature: 'const char *ui_page_name(int index)',
+    matches: (def) =>
+      def.name === 'ui_page_name' &&
+      !/\bstatic\b/.test(def.returnType) &&
+      normalizeType(def.returnType) === 'const char*' &&
+      /^int(?:\s+[A-Za-z_]\w*)?$/.test(normalizeParams(def.params)),
   },
   {
     key: 'show',
     symbol: 'ui_page_show',
-    re: /\blv_obj_t\s*\*\s*ui_page_show\s*\(\s*int\s+\w*\s*,\s*lv_obj_t\s*\*\s*\w*\s*\)\s*\{/,
     signature: 'lv_obj_t *ui_page_show(int index, lv_obj_t *parent)',
+    matches: (def) =>
+      def.name === 'ui_page_show' &&
+      !/\bstatic\b/.test(def.returnType) &&
+      normalizeType(def.returnType) === 'lv_obj_t*' &&
+      /^int(?:\s+[A-Za-z_]\w*)?\s*,\s*lv_obj_t\s*\*(?:\s*[A-Za-z_]\w*)?$/.test(normalizeParams(def.params)),
   },
 ];
 
@@ -45,22 +65,24 @@ const DEFINITIONS = [
  */
 export function detectPages(sources) {
   const files = Array.isArray(sources) ? sources.filter((s) => typeof s === 'string' && s !== '') : [];
-  const texts = [];
+  const defs = [];
   const problems = [];
 
   for (const file of files) {
     try {
-      texts.push(stripCCommentsAndStrings(fs.readFileSync(file, 'utf8')));
+      const source = fs.readFileSync(file, 'utf8');
+      for (const def of scanCFunctionDefinitions(source, { namePattern: /^ui_page_(?:count|name|show)$/ })) {
+        defs.push(def);
+      }
     } catch (e) {
       problems.push(`cannot read ${file}: ${e.message}`);
     }
   }
-  const text = texts.join('\n');
 
   const found = [];
   const missing = [];
   for (const def of DEFINITIONS) {
-    if (def.re.test(text)) found.push(def.key);
+    if (defs.some((item) => def.matches(item))) found.push(def.key);
     else missing.push(def.key);
   }
 

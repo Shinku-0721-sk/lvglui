@@ -309,6 +309,9 @@ export function validateExpectations(expectList, { stepCount = null } = {}) {
       if (EXPECT_NUMBER_KEYS.has(key) && (typeof value !== 'number' || !Number.isFinite(value))) {
         throw new Error(`${prefix}: ${key} 必须是有限数字`);
       }
+      if (key === 'shaChanged' && stepCount === 0) {
+        throw new Error(`${prefix}: 当前调用未传 taps/gestures（静态帧），不能断言 shaChanged`);
+      }
       if (key !== 'shaChanged' && item.target === undefined) {
         throw new Error(`${prefix}: 断言 ${key} 时必须提供 target`);
       }
@@ -320,16 +323,17 @@ function findNamedNode(tree, targetName) {
   const root = sourceRoot(tree);
   if (!root || !targetName) return null;
   let hit = null;
-  const walk = (node) => {
+  const walk = (node, ancestorHidden) => {
     if (!isObject(node) || hit !== null) return;
+    const isHidden = ancestorHidden || node.hidden === true;
     if (node.name === targetName) {
-      hit = node;
+      hit = { node, effectiveHidden: isHidden };
       return;
     }
     const children = Array.isArray(node.children) ? node.children : [];
-    for (const child of children) walk(child);
+    for (const child of children) walk(child, isHidden);
   };
-  walk(root);
+  walk(root, false);
   return hit;
 }
 
@@ -360,7 +364,8 @@ export function evaluateExpectations(expectList, {
       ? (stepDiffs.find((d) => d?.step === resolvedStep) ?? stepDiffs[resolvedStep - 1] ?? null)
       : null;
     const bareTarget = item.target !== undefined ? normalizeTargetName(item.target) : null;
-    const node = bareTarget !== null ? findNamedNode(tree, bareTarget) : null;
+    const found = bareTarget !== null ? findNamedNode(tree, bareTarget) : null;
+    const node = found ? found.node : null;
 
     const failures = [];
     const fail = (field, expected, actual) => failures.push({ field, expected, actual });
@@ -374,7 +379,7 @@ export function evaluateExpectations(expectList, {
       if (actual !== item.shaChanged) fail('shaChanged', item.shaChanged, actual);
     }
     if (item.hidden !== undefined) {
-      const actual = node ? Boolean(node.hidden) : null;
+      const actual = found ? found.effectiveHidden : null;
       if (actual !== item.hidden) fail('hidden', item.hidden, actual);
     }
     if (item.text !== undefined) {

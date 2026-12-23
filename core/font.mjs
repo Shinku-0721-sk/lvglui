@@ -7,6 +7,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -16,6 +17,7 @@ import {
   findCMakeKeyword,
   findFunctionBody,
   scanCIncludes,
+  stripCComments,
   stripCMakeComments,
 } from './cscan.mjs';
 
@@ -114,8 +116,8 @@ function walkCFiles(dir, out, depth = 0) {
 
 /**
  * Collect the characters that appear in C string literals under the UI dir.
- * Comments are not parsed; false positives only make the subset slightly
- * larger, never smaller.
+ * C comments (`//` and `/* ... *\/`) are stripped first so stray quotes or
+ * commented-out text cannot desynchronize string scanning.
  *
  * @param {string} uiDir absolute UI source directory
  * @returns {{chars:string[], files:string[], warnings:string[]}}
@@ -133,7 +135,8 @@ export function collectUiCharacters(uiDir) {
       warnings.push(`cannot read ${file}: ${e.message}`);
       continue;
     }
-    for (const match of source.matchAll(/"((?:\\.|[^"\\])*)"/g)) {
+    const stripped = stripCComments(source);
+    for (const match of stripped.matchAll(/"((?:\\.|[^"\\])*)"/g)) {
       for (const ch of decodeCString(match[1])) {
         const cp = ch.codePointAt(0);
         if (cp === undefined || cp < 0x20 || cp === 0x7f) continue;
@@ -319,9 +322,60 @@ function escapeRegExp(value) {
   return out;
 }
 
+function findCMakeCommentStart(line) {
+  let inStr = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+    } else if (ch === '"') {
+      inStr = true;
+    } else if (ch === '#') {
+      return i;
+    }
+  }
+  return -1;
+}
+
 function removeCMakeLine(source, relFile) {
-  const re = new RegExp('^[ \t]*"' + escapeRegExp(relFile) + '"[ \t]*\r?\n?', 'm');
-  return source.replace(re, '');
+  const escaped = escapeRegExp(relFile);
+  const standaloneRe = new RegExp(`^[ \\t]*(?:"${escaped}"|${escaped})[ \\t]*$`);
+  const tokenRe = new RegExp(`(?<=^|[ \\t(])(?:"${escaped}"|${escaped})(?=$|[ \\t)])`, 'g');
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const hasTrailingEol = source.endsWith('\n');
+  const lines = source.split(/\r?\n/);
+  if (hasTrailingEol) lines.pop();
+  const out = [];
+  for (const line of lines) {
+    if (standaloneRe.test(line)) continue;
+    if (/^[ \t]*#/.test(line)) {
+      out.push(line);
+      continue;
+    }
+    const hashIdx = findCMakeCommentStart(line);
+    const code = hashIdx === -1 ? line : line.slice(0, hashIdx);
+    const comment = hashIdx === -1 ? '' : line.slice(hashIdx);
+    const cleanedCode = code.replace(tokenRe, '');
+    if (cleanedCode === code) {
+      out.push(line);
+      continue;
+    }
+    const indentMatch = /^[ \t]*/.exec(cleanedCode);
+    const indent = indentMatch ? indentMatch[0] : '';
+    const rest = cleanedCode.slice(indent.length)
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/[ \t]+\)/g, ')')
+      .replace(/\([ \t]+/g, '(')
+      .trimEnd();
+    if (rest === '' && comment === '') continue;
+    const sep = comment && rest && /[ \t]$/.test(cleanedCode) ? ' ' : '';
+    out.push(`${indent}${rest}${sep}${comment}`);
+  }
+  return out.join(eol) + (hasTrailingEol ? eol : '');
 }
 
 function fontFailure(message, problems = [message]) {
@@ -590,13 +644,11 @@ export function fontAdd(ctx, options = {}) {
   ]);
   if (cmakeIssue) return fontFailure(cmakeIssue);
 
-  // ---- Write phase ----------------------------------------------------
-  // The preflight above proved the theme/CMake edits are possible, so nothing
-  // below can reject the request after the old artifacts are already gone.
-  removeGeneratedArtifacts(uiDir);
-  fs.mkdirSync(fontsDir, { recursive: true });
-  fs.mkdirSync(path.dirname(header), { recursive: true });
-
+  // ---- Convert into a temporary directory first -----------------------
+  // Keep old font artifacts, ui_theme.c, CMakeLists.txt and lvglui.json
+  // untouched if lv_font_conv fails or emits an empty file.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-font-'));
+  const tmpOut = path.join(tmpDir, `${suggested}.c`);
   const args = [
     conv,
     '--size', String(size),
@@ -606,21 +658,39 @@ export function fontAdd(ctx, options = {}) {
     '--font', sourceFont,
     '--symbols', clean.join(''),
     '--lv-font-name', suggested,
-    '--output', cfile,
+    '--output', tmpOut,
   ];
   const run = typeof options.run === 'function' ? options.run : defaultRun;
-  let result;
+  let fontText;
   try {
-    result = run(args, { cwd: ctx.toolDir });
-  } catch (e) {
-    return fontFailure(`字体转换失败: ${e.message}`);
-  }
-  if (!result || result.status !== 0 || !fs.existsSync(cfile)) {
-    const detail = text(result?.stderr).trim() || text(result?.stdout).trim();
-    return fontFailure(`字体转换失败${detail ? `: ${detail}` : ''}`);
+    let result;
+    try {
+      result = run(args, { cwd: ctx.toolDir });
+    } catch (e) {
+      return fontFailure(`字体转换失败: ${e.message}`);
+    }
+    if (!result || result.status !== 0 || !fs.existsSync(tmpOut)) {
+      const detail = text(result?.stderr).trim() || text(result?.stdout).trim();
+      return fontFailure(`字体转换失败${detail ? `: ${detail}` : ''}`);
+    }
+    if (fs.statSync(tmpOut).size === 0) {
+      return fontFailure('字体转换失败: 生成的字体文件为空');
+    }
+    fontText = fs.readFileSync(tmpOut, 'utf8');
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // best-effort temp cleanup
+    }
   }
 
-  let fontText = fs.readFileSync(cfile, 'utf8');
+  // ---- Write phase ----------------------------------------------------
+  // Preflight and conversion both succeeded; now replace old artifacts.
+  removeGeneratedArtifacts(uiDir);
+  fs.mkdirSync(fontsDir, { recursive: true });
+  fs.mkdirSync(path.dirname(header), { recursive: true });
+
   fontText = fontText.replace(/#include "lvgl\/lvgl\.h"/, '#include "lvgl.h"');
   fs.writeFileSync(cfile, fontText, 'utf8');
   const glyphs = parseCodepoints(cfile);

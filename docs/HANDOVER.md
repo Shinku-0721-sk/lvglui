@@ -13,8 +13,9 @@
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
   - 对外接口：CLI（`cli/lvglui.mjs`）、通用标准 MCP stdio Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）、通用 AI Skill（`skills/lvglui/SKILL.md`）以及可选的 DeepSeek Harness 薄适配层（`dsh/`）。
-- **当前仓库状态**（已合入 M9.5 ESP-IDF 5.x / 6.x 双代兼容与 M9a 多工具链后端）：
-  - 主分支已支持 **ESP-IDF 5.x（≥ 5.0）与 6.x**、以及 **GCC / Clang / `zig cc` / MSVC** 四种编译器后端（默认 `auto` 自动探测，可通过 `LVGLUI_TOOLCHAIN` 或 `build.toolchain` 指定）；公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
+- **当前仓库状态**（已合入 M9.5 / M9a / M11a / M11b）：
+  - 主分支已支持 **ESP-IDF 5.x（≥ 5.0）与 6.x**、以及 **GCC / Clang / `zig cc` / MSVC** 四种编译器后端（默认 `auto` 自动探测，环境变量优先于 `lvglui.json` 配置）；公共 CI 在 `windows-latest` 上跑通全量单测与集成测试。
+  - M11a 已完成 `preview` 实时鼠标/切屏、`ui.dll` 过期检测、工具链优先级与缓存/构建锁加固；M11b 完成 MCP 契约严格校验、`doctor` 对齐 CLI、链接诊断补齐及词法/字体/复杂工程边界清雷。
   - 本地可能存在历史 `.claude/worktrees/` 及未跟踪的 `.dsh/`，改动前先确认所在 worktree 与 `git status`。
 
 ---
@@ -58,7 +59,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | `cli/lvglui.mjs` | CLI 入口。只做参数解析（`parseArgs`）、参数校验（`validationProblem`）、命令编排、退出码映射（`0` 成功 / `1` 构建渲染失败 / `2` 用法配置错误 / `3` 运行时 IO 错误）和文本/JSON 输出，**不复制核心逻辑**。包含 `render`/`build`/`watch`/`serve`/`preview`/`init`/`new`/`doctor`/`font *`/`dsh install`/`help`（其中 `watch`/`serve` 实现已抽离至 `cli/watch.mjs` 与 `cli/serve.mjs`，并保留原导出转发）。 |
 | `cli/watch.mjs` | `lvglui watch` 命令与共用的 `extraWatchPaths` / `createProjectWatchers` 文件监听逻辑（防抖、watcher 错误容错、Windows 递归监听）。 |
 | `cli/serve.mjs` | `lvglui serve` HTTP + SSE 实时预览服务（独立 HTML 页面、`/shot.png`、`/events`、`/state`、端口占用自动 +1、子进程树清理）。 |
-| `cli/lvglui-mcp.mjs` | 通用标准 stdio 换行分隔 JSON-RPC 2.0 MCP Server（协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`），`package.json` 的 `bin` 暴露 `lvglui-mcp`（Windows 另有根目录 `lvglui-mcp.cmd`）。启动参数支持 `--project <dir>` / `--project=<dir>`、`--help`/`-h`；未知选项写 stderr 并退出 2，stdout 严格只输出 JSON-RPC。暴露 7 个工具：`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`。默认工程目录优先级：单次调用 `project` 参数 → 启动参数 `--project` → 环境变量 `LVGLUI_PROJECT` → Server cwd。 |
+| `cli/lvglui-mcp.mjs` | 通用标准 stdio 换行分隔 JSON-RPC 2.0 MCP Server（协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`），`package.json` 的 `bin` 暴露 `lvglui-mcp`（Windows 另有根目录 `lvglui-mcp.cmd`）。启动参数支持 `--project <dir>` / `--project=<dir>`、`--help`/`-h`；未知选项写 stderr 并退出 2，stdout 严格只输出 JSON-RPC。暴露 7 个工具：`detect_project`、`init_ui`、`render_ui`、`build_ui`、`doctor`、`font`、`preview_ui`。`callTool` 对未知参数做白名单拒绝，校验 `width`/`height` 范围（`DISPLAY_MIN..DISPLAY_MAX`），拒绝 `allPages && expect`；`doctor` 不因未 `init` 短路且缺工具链必报 `ok: false`。默认工程目录优先级：单次调用 `project` 参数 → 启动参数 `--project` → 环境变量 `LVGLUI_PROJECT` → Server cwd。 |
 | `skills/lvglui/SKILL.md` | 通用 AI Skill 唯一真源（含 frontmatter），工具名不写死客户端前缀；指导任意 MCP 客户端按“探测 → 编写 → 渲染 → 看图/树/内存 → 修正”的视觉验收闭环工作，并覆盖手势、字体、多页与工程边界。 |
 | `dsh/` | 可选 DeepSeek Harness 薄适配层：`lib/index.js` 直接读取顶层 `skills/lvglui/SKILL.md` 注册 skill（不再保存副本）；`cordis.patch.template.yml` 由 `dsh install` 渲染为被 `.gitignore` 忽略的 `cordis.patch.yml`，拉起同一个 `cli/lvglui-mcp.mjs`。 |
 | `ui-template/` & `ui-port-template/` | `init` 注入的双组件骨架：`components/app_ui`（含 `ui.h`、`ui_pages.h`、`ui_theme.*`、`ui_port_stub.c`、`pages/home.*`）和独立的 `components/ui_port`（`ui_port.h` + `ui_port_impl.c`）。 |
@@ -70,35 +71,35 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 | --- | --- | --- |
 | **上下文与发现** | `context.mjs` | `loadContext()`：只读组合缝，串联工程发现、配置校验、IDF/LVGL/分辨率/多页检测与路径派生。**故意不探测 C 编译器工具链**，保证无编译环境也能运行配置/发现类逻辑。 |
 | | `config.mjs` | `lvglui.json`（`schema: 1`）读写与规范化。校验 `display`（16..2048，色深仅 16）、`uiDir`/`build.dir`/`font.file` 不得逃逸工程根。 |
-| | `discover.mjs` | 向上查找工程根（`lvglui.json` 或 `CMakeLists.txt` 含 `project()` + `sdkconfig`/`main/`），**自动跳过 `toolRoot` 及其子目录**。探测 UI 目录与入口函数（配置 → `lv_screen_load(...)` 调用点 → `lv_obj_t *fn(...)` 定义）。 |
-| | `idf.mjs` | ESP-IDF 5.x / 6.x 发现，顺序：`config.idfPath` → `build/project_description.json` → `.vscode/settings.json`（支持 JSONC 去注释、`idf.currentSetup` / `idf.espIdfPathWin` / `idf.espIdfPath`）→ `env.IDF_PATH`。支持直接目录与 `<dir>/esp-idf` 布局；按 `esp_idf_version.h` → `tools/cmake/version.cmake` → `version.txt` 解析版本并校验主版本为 5 或 6。 |
+| | `discover.mjs` | 向上查找工程根（`lvglui.json` 或 `CMakeLists.txt` 含 `project()` + `sdkconfig`/`main/`），**自动跳过 `toolRoot` 及其子目录**。探测 UI 目录与入口函数（配置 → `lv_screen_load(...)` 调用点 → 非 `static` 的 `lv_obj_t *fn(...)` 定义，排除前向声明）。 |
+| | `idf.mjs` | ESP-IDF 5.x / 6.x 发现，顺序：`config.idfPath` → `build/project_description.json` → `.vscode/settings.json`（支持 JSONC 去注释与尾逗号、`idf.currentSetup` / `idf.espIdfPathWin` / `idf.espIdfPath`）→ `env.IDF_PATH`。支持直接目录与 `<dir>/esp-idf` 布局；按 `esp_idf_version.h` → `tools/cmake/version.cmake` → `version.txt` 解析版本并校验主版本为 5 或 6。 |
 | | `lvgl.mjs` | LVGL 9.x 发现，顺序：`config.lvglDir` → `managed_components/lvgl__lvgl` → `components/lvgl` → 工程根深度 4 遍历。兼容 9.6 根目录弃用 shim 头，跳过无定义的 shim 读取真实版本头。 |
 | | `display.mjs` | 纯函数解析宽高与色深。优先级：`cli > config.display > sdkconfig > sourceText`。**绝不默认 240×320**；色深只接受 16-bit RGB565。 |
-| | `pages.mjs` | 静态正则检测可选多页契约（`ui_page_count` / `ui_page_name` / `ui_page_show`），只实现部分时直接报错；提供安全文件名生成（`pageFileStems`）。 |
+| | `pages.mjs` | 基于 `cscan.mjs` 的 `scanCFunctionDefinitions` 检测可选多页契约（`ui_page_count` / `ui_page_name` / `ui_page_show`，兼容无 `void`、多行签名与注释，排除 `static`），只实现部分时直接报错；提供安全文件名生成（`pageFileStems`）。 |
 | **配置与构建** | `kconfig.mjs` | `sdkconfig` → `lv_conf.h` 翻译器。以 `lv_conf_template.h` 为白名单过滤，过滤 `BUILD_ONLY`、`DEPRECATED`（`LV_COLOR_DEPTH`）与空字符串宏；通过 `writeIfChanged` 避免无变化写盘触发全量重编。 |
-| | `toolchain.mjs` | 发现 C 编译器后端（`auto`: `gcc → clang → zig → msvc`，支持绿色 `w64devkit` / MSYS2 / LLVM-MinGW / Zig / `vcvars64.bat`）、`cmake.exe`、`ninja.exe`。单项顺序：显式配置 → 环境变量（`LVGLUI_TOOLCHAIN`/`LVGLUI_CC`/`LVGLUI_VCVARS`/`LVGLUI_CMAKE`/`LVGLUI_NINJA`）→ 自动发现（`%LOCALAPPDATA%\lvglui\toolchains\`、常见安装目录、`VCINSTALLDIR`/`vswhere.exe`/`where.exe`/ESP-IDF tools）。显式路径失效时不静默回退；老配置仅设 `build.vcvars` / `LVGLUI_VCVARS` 时默认走 `msvc`。探测结果缓存到进程内 Map 与用户级磁盘缓存（`LVGLUI_CACHE_DIR` / `LVGLUI_NO_CACHE=1`），命中前用 `fs.existsSync` 复验。 |
+| | `toolchain.mjs` | 发现 C 编译器后端（`auto`: `gcc → clang → zig → msvc`，支持绿色 `w64devkit` / MSYS2 / LLVM-MinGW / Zig / `vcvars64.bat`）、`cmake.exe`、`ninja.exe`。单项顺序：环境变量（`LVGLUI_TOOLCHAIN`/`LVGLUI_CC`/`LVGLUI_VCVARS`/`LVGLUI_CMAKE`/`LVGLUI_NINJA`）→ 显式配置 → 自动发现（`%LOCALAPPDATA%\lvglui\toolchains\`、常见安装目录、`VCINSTALLDIR`/`vswhere.exe`/`where.exe`/ESP-IDF tools）。显式路径失效时不静默回退；老配置仅设 `build.vcvars` / `LVGLUI_VCVARS` 时默认走 `msvc`。探测结果缓存到进程内 Map 与用户级磁盘缓存（`LVGLUI_CACHE_DIR` / `LVGLUI_NO_CACHE=1`），命中前用 `fs.existsSync` 复验。 |
 | | `envcache.mjs` | 用户级缓存目录与 `vcvars64.bat` 环境快照缓存（键含 vcvars 路径/size/mtime、平台架构与 `VSLANG`；命中前校验 `PATH`/`INCLUDE`/`LIB` 非空且 PATH 上能找到 `cl.exe`）；`LVGLUI_CACHE_DIR` / `LVGLUI_NO_CACHE=1` 控制隔离与禁用。 |
 | | `buildstamp.mjs` | `.configure-stamp.json`（跳过冗余 `cmake configure`）与 `.build-stamp.json`（保守 Fast Skip 指纹：UI `.c/.h`、`ui_port.h`、`lv_conf.h` 内容、`lvglui.cmake` 内容、`lvglui.json`/`sdkconfig`、工具源码、LVGL 路径与 `src`/`include`、可选 `LVGLUI_PREBUILT_LVGL` 路径/stat、工具链与 `CMAKE_BUILD_TYPE`；任何缺失/变更/mtime ≥ 上次构建开始时间一律回退完整构建）。导出 `walkFiles` / `hashFileList` 供 `lvglcache.mjs` 复用（热路径 Fast Skip 仍保持轻量 `mtimeMs` 检查）。 |
 | | `lvglcache.mjs` | 跨工程共享预编译 LVGL 静态库缓存（`lvgl.lib` / `liblvgl.a`，零三方依赖，位于 `<cacheDir>/lvgl-lib/`）。键为强 `sha256`（协议版本 `lvgl-lib-cache-v2` + 配方版本 `3` + 编译器类型与版本/路径 + LVGL 源码内容 SHA-256 指纹 + `lv_conf.h` 内容哈希 + `x64`/`Release`/`CFLAGS` + FreeType 开关与头文件指纹 + `CMakeLists.txt` LVGL 目标摘要）。写入与 LRU 淘汰复用 `.build-lock`，原子发布（先写临时文件、核验哈希再 rename `manifest.json`），命中严格重算 SHA-256，损坏自动删条并返回 miss。默认上限 4 份 / 160 MB（`LVGLUI_LVGL_CACHE_MAX_ENTRIES` 可覆盖，`LVGLUI_NO_CACHE=1` 禁用读写）。 |
 | | `hostsources.mjs` | 工具侧 host 源码清单（`LAUNCHER_SOURCES`），供 `preview.mjs` 启动器过期检测与 `buildstamp.mjs` 指纹共用，避免循环依赖。 |
 | | `build.mjs` | 生成 `lvglui.cmake` 与 `build.cmd`，检测并清理过期 CMakeCache（`clearStaleCmakeCache`，含 `LVGLUI_PREBUILT_LVGL` 与 `CMAKE_BUILD_TYPE`）；获取构建锁并确保 `lv_conf.h` 后优先用缓存的 vcvars 环境快照直调 `cmake`/`ninja`（冷构建或缓存失效时查 `lvglcache`：命中走 `LVGLUI_PREBUILT_LVGL` 极速链接，失败自动淘汰条目并置空回退源码重编一次，未命中编成功后发布 `lvgl.lib`；已就绪热工程保留本地 `lvgl.lib` 增量构建不重配）；并在 `.configure-stamp.json` 匹配时跳过 `cmake configure`；写 UTF-8 `build.log` 与 `.build-stamp.json`。 |
 | | `lvconf.mjs` | 冷启动 `lv_conf.h` 准备与复用辅助模块（由 `build.mjs` / `render.mjs` 共用），确保无缓存首次构建也能生成与固件一致的预览配置。 |
-| | `cscan.mjs` | 零依赖轻量 C/CMake 词法扫描模块：基于状态机剥离注释与可选字符串（保留 `\r`/`\n` 与 1:1 字符偏移对齐），提供 `#include` 扫描、排除控制流关键字的 C 函数定义/声明扫描、`findFunctionBody` 与 `findCMakeKeyword`，供 `doctor`/`pages`/`discover`/`font` 共用。 |
+| | `cscan.mjs` | 零依赖轻量 C/CMake 词法扫描模块：兼容开头 UTF-8 BOM（替为空格保持 1:1 偏移对齐），基于状态机剥离注释与可选字符串（保留 `\r`/`\n`），提供 `#include` 扫描、排除控制流关键字的 C 函数定义/声明扫描、`findFunctionBody` 与 `findCMakeKeyword`，供 `doctor`/`pages`/`discover`/`font` 共用。 |
 | | `buildlock.mjs` | 基于原子 `mkdir` 的跨进程目录锁 `<buildDir>/.build-lock` + `owner.json`（记录 pid/purpose/startedAt），死进程或超 10 分钟可回收。 |
-| | `diagnostics.mjs` | 解析 MSVC/GCC 编译与链接错误（含无行号的 `LNK2019` 和 `undefined reference`），归一化相对路径并附带中文修复建议（如平台头、`snprintf`、`ui_port_`）。 |
+| | `diagnostics.mjs` | 解析 MSVC/GCC/Clang/Zig 编译与链接错误（含 `LNK2019`、MinGW `ld.exe` `:file.c:` `undefined reference`、`lld-link`/`ld.lld` `undefined symbol`/`duplicate symbol`、`multiple definition` 及 `'lv_...' undeclared`），归一化相对路径并附带中文修复建议。 |
 | | `fsutil.mjs` | UTF-8 读取（无效序列自动回退 GBK）、原子临时文件 `writeIfChanged`、`sha256File`。 |
 | **渲染与产物** | `render.mjs` | 编排完整无头渲染：工具链 → `lv_conf.h` → `buildHost` → `shot.exe` → PNG 编码 → 控件树压缩与 `[clip]` 裁剪检查 → LVGL 堆解析与预算判定 → `publishBundle` 发布。支持单页、多页总览（`--all-pages`）、滚动（`--scroll`）、点击序列（`--tap`）与 5 种高层手势（`--gesture`：`tap`/`longpress`/`swipe`/`drag`/`wait`，含运行时 `@name` 跨页目标）；读取私有 scratch 中的 Step 0 初始基线并调用 `stepdiff.mjs` 生成 `meta.interaction.stepDiffs`。纯 tap 序列继续走 `--tap`/`--tap-out` 老协议，含任一新手势或 `@name` 目标改走 `--gesture`/`--gesture-out`，产物仍在 `taps/step-N.*`。 |
 | | `publish.mjs` | 产物一次性可恢复发布：校验受管目录与目标非 symlink/junction（`lstat`），先备份旧文件再 rename 新文件，`meta.json` 最后落盘；中途失败逆序回滚并保留未恢复项的备份。 |
 | | `taps.mjs` | 校验并规范化点击序列（`FRAME_MS=33`，最多 `MAX_TAPS=32` 步，总等待 ≤ `330000 ms`，坐标在屏幕范围内）。 |
 | | `gestures.mjs` | 5 种高层手势解析/规范化/预算校验（`FRAME_MS=33`、`MAX_STEPS=32`、`MAX_TOTAL_MS=330000`；`longpress` 默认 600 ms、`swipe` 默认 200 ms、`drag` 默认 330 ms + 132 ms settle、`wait` 必填 >0），支持像素与 `@name`（`dir`/`percent`）目标，`parseGesture` / `normalizeGestures` / `shotGestureArg` / `stepDurationMs`。 |
-| | `stepdiff.mjs` | 零依赖纯函数模块：`diffTrees`（优先唯一 `@name` 匹配，自动折叠整页切换为 `screenChanged: true` + `visibleTargets`，同屏输出 `text`/`checked`/`value`/`scrollX`/`scrollY`/`hidden`/`exists` 变化并限 30 条）、`buildStepDiffs`（含 Step 1 相对 Step 0 基线的 `shaChanged` 与状态变化）、`validateExpectations` / `evaluateExpectations`（最多 64 条内置断言，失败结构化返回 `expected`/`actual`）。 |
+| | `stepdiff.mjs` | 零依赖纯函数模块：`diffTrees`（优先唯一 `@name` 匹配，自动折叠整页切换为 `screenChanged: true` + `visibleTargets`，同屏输出 `text`/`checked`/`value`/`scrollX`/`scrollY`/`hidden`/`exists` 变化并限 30 条）、`buildStepDiffs`（含 Step 1 相对 Step 0 基线的 `shaChanged` 与状态变化）、`validateExpectations` / `evaluateExpectations`（最多 64 条内置断言，`hidden` 继承祖先状态，静态帧拒绝 `shaChanged`，失败结构化返回 `expected`/`actual`）。 |
 | | `tree.mjs` | 控件树读取、面向 Agent 的裁剪压缩（`compactTree`，默认上限 200 节点 / 64 字符文本，保留可滚动控件的 `scrollX`/`scrollY` 与可选 `clickable`）、精简交互视图（`buildInteractiveTree`，过滤匿名装饰容器，输出扁平高信噪比节点）、名称收集（`collectNames`）及几何裁剪告警（`clipWarnings`）。 |
 | | `png.mjs` / `sheet.mjs` | 零依赖 RGB565 → RGB888 PNG 编码器（与 `lv_color_to32()` 对齐）；多页 contact sheet 拼接器（≤4 页 2 列，否则 4 列，间距 8px，背景 `#101820`，最大宽度 2048）。 |
 | **预览与工具** | `preview.mjs` | 构造 `preview.exe` 参数、检测工具侧 C 源码是否比已有 `preview.exe` 更新（自动重编）、以 `detached: true` 启动并记录 PID，支持 `stopPreview`。 |
 | | `init.mjs` | 预检全部通过后再写入 `ui-template`、`ui-port-template` 和 `lvglui.json`，拒绝覆盖已有文件或穿越符号链接；已有 `components/ui_port/` 时原样保留（零字节修改，记入返回的 `skipped`）并继续生成缺失的 `app_ui`/`lvglui.json`；打印 `main` 接入片段。 |
 | | `newpage.mjs` | 严格解析 `init` 模板的 `s_pages[]` 表和组件 `CMakeLists.txt`，生成 `include/pages/<name>.h` 与 `src/pages/<name>.c`；改前备份到 `.lvglui/backup/`，失败自动回滚。 |
-| | `font.mjs` | 字体管理：`labels`（扫描 UI 字面量生成子集）、`common`（额外合并 `assets/fonts/common-gb2312-level1.txt` 3755 常用字）、`freetype`（复制 TTF 并生成 `ui_font_apply.c`）。通过 `/* lvglui:font:begin/end */` 标记安全修改 `ui_theme.c` 和 `CMakeLists.txt`。 |
-| | `doctor.mjs` | 只读全面自检：tool/project/idf/lvgl/display/uiDir/entry/srces/platformHeaders/toolchain/uiPort（检测 `ui_port.h` 与 `ui_port_impl.c` 声明实现漂移）/writable/appendOnly/readonly（UI 写入边界）/font/objName。 |
+| | `font.mjs` | 字体管理：`labels`（先剥离 C 注释再扫描 UI 字面量生成子集）、`common`（额外合并 `assets/fonts/common-gb2312-level1.txt` 3755 常用字）、`freetype`（复制 TTF 并生成 `ui_font_apply.c`）。`fontAdd` 先生成至临时目录，成功后再清理旧产物并落盘；通过 `/* lvglui:font:begin/end */` 标记安全修改 `ui_theme.c` 和 `CMakeLists.txt`（移除兼容单行多文件 `SRCS`）。 |
+| | `doctor.mjs` | 只读全面自检：tool/project/idf/lvgl/display/uiDir/entry/srces/platformHeaders/toolchain/uiPort（递归扫描整个 `components/ui_port/` 目录下的 `.c` 文件检测声明实现漂移）/writable/appendOnly/readonly（UI 写入边界）/font/objName。 |
 | | `dsh.mjs` | 用当前仓库绝对路径替换 `dsh/cordis.patch.template.yml` 中的 `__TOOL_DIR__` 生成 `dsh/cordis.patch.yml`。 |
 
 ### 3.3 宿主 C 层 (`CMakeLists.txt` & `host/`)
@@ -152,7 +153,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 npm test
 ```
 
-执行 `test/unit/*.test.mjs`（共 29 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY`）、通用 MCP 启动参数/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
+执行 `test/unit/*.test.mjs`（共 37 个测试文件），覆盖 CLI 参数、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY` 与 `clickable`）、通用 MCP 启动参数/白名单校验/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
 
 ### 5.2 集成测试（真实编译与渲染，需 GCC/Clang/Zig/MSVC + CMake + Ninja + LVGL 9.6）
 
@@ -179,7 +180,7 @@ npm run test:fixture:clean
 npm pack --dry-run
 ```
 
-确保 `package.json` 的 `files` 白名单包含所有需要分发的目录与文件（包括 `skills/lvglui/SKILL.md` 与 `lvglui-mcp.cmd`，且不再包含已迁出的 `dsh/skills`），且不含临时产物（如 `dsh/cordis.patch.yml`、`.lvglui/`、`test/.tmp/`、`docs/HANDOVER.md`）。
+确保 `package.json` 的 `files` 白名单包含所有需要分发的目录与文件（包括 `README.en.md`、`skills/lvglui/SKILL.md` 与 `lvglui-mcp.cmd`，排除 `docs/superpowers/` 与 `docs/HANDOVER.md`，不再包含已迁出的 `dsh/skills`），且不含临时产物（如 `dsh/cordis.patch.yml`、`.lvglui/`、`test/.tmp/`）。
 
 ---
 

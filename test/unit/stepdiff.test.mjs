@@ -334,4 +334,62 @@ test('validateExpectations rejects malformed, empty, oversized and out-of-bounds
   assert.throws(() => validateExpectations([{ target: '@a', valueMin: '10' }]), /有限数字/);
   assert.throws(() => validateExpectations([{ step: 3, target: '@a', exists: true }], { stepCount: 2 }), /超出/);
   assert.throws(() => validateExpectations([{ step: 1, target: '@a', exists: true }], { stepCount: 0 }), /未传/);
+  assert.throws(() => validateExpectations([{ shaChanged: true }], { stepCount: 0 }), /静态帧/);
+});
+
+test('evaluateExpectations inherits hidden from ancestors', () => {
+  const tree = {
+    root: {
+      cls: 'lv_obj',
+      children: [
+        {
+          cls: 'lv_obj',
+          name: 'panel_modal',
+          hidden: true,
+          children: [
+            { cls: 'lv_label', name: 'lbl_inside', text: 'secret', hidden: false },
+          ],
+        },
+        {
+          cls: 'lv_obj',
+          name: 'panel_open',
+          hidden: false,
+          children: [
+            { cls: 'lv_label', name: 'lbl_visible', text: 'ok', hidden: false },
+          ],
+        },
+      ],
+    },
+  };
+
+  const pass = evaluateExpectations([
+    { target: '@lbl_inside', exists: true, hidden: true },
+    { target: '@lbl_visible', exists: true, hidden: false },
+  ], { finalTree: tree, stepTrees: [] });
+  assert.equal(pass.ok, true, JSON.stringify(pass.results));
+
+  const fail = evaluateExpectations([
+    { target: '@lbl_inside', hidden: false },
+  ], { finalTree: tree, stepTrees: [] });
+  assert.equal(fail.ok, false);
+  assert.deepEqual(fail.results[0].failures, [{ field: 'hidden', expected: false, actual: true }]);
+});
+
+test('buildInteractiveTree retains anonymous clickable cards while folding non-clickable containers', () => {
+  const tree = {
+    root: {
+      cls: 'lv_obj', w: 240, h: 320, absX: 0, absY: 0,
+      children: [
+        {
+          cls: 'lv_obj', w: 100, h: 100, absX: 0, absY: 0,
+          children: [
+            { cls: 'lv_obj', w: 48, h: 48, absX: 8, absY: 8, clickable: true, children: [] },
+          ],
+        },
+      ],
+    },
+  };
+  const interactive = buildInteractiveTree(tree);
+  assert.equal(interactive.count, 1);
+  assert.deepEqual(interactive.nodes[0], { type: 'lv_obj', rect: [8, 8, 48, 48], clickable: true });
 });

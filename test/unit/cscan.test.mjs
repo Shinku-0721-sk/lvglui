@@ -181,3 +181,24 @@ test('findCMakeKeyword ignores comments and quoted strings with 1:1 offset align
   assert.equal(src.slice(match.index, match.index + 4), 'SRCS');
   assert.equal(lineAtOffset(src, match.index), 4);
 });
+
+test('cscan handles leading UTF-8 BOM with 1:1 offset alignment for C and CMake', () => {
+  const cSrc = '\uFEFF#include "driver/gpio.h"\nvoid ui_start(void) { return; }\n';
+  const stripped = stripCComments(cSrc);
+  assertOffsetInvariant(cSrc, stripped);
+  const includes = scanCIncludes(cSrc);
+  assert.deepEqual(includes.map((h) => ({ target: h.target, line: h.line, index: h.index })), [
+    { target: 'driver/gpio.h', line: 1, index: 1 },
+  ]);
+  const defs = scanCFunctionDefinitions(cSrc, { name: 'ui_start' });
+  assert.equal(defs.length, 1);
+  assert.equal(defs[0].line, 2);
+  assert.equal(cSrc[defs[0].open], '{');
+  assert.equal(cSrc[defs[0].close], '}');
+
+  const cmakeSrc = '\uFEFFidf_component_register(SRCS "ui.c")\n';
+  const kw = findCMakeKeyword(cmakeSrc, 'SRCS');
+  assert.ok(kw);
+  assert.equal(cmakeSrc.slice(kw.index, kw.index + 4), 'SRCS');
+  assert.equal(lineAtOffset(cmakeSrc, kw.index), 1);
+});

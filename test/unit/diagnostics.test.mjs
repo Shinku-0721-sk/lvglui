@@ -79,3 +79,33 @@ test('parses GCC/Clang compile errors, fatal errors, and ld undefined references
   assert.ok(r.hints.some((h) => h.includes('平台头文件')));
   assert.ok(r.hints.some((h) => h.includes('ui_port')));
 });
+
+test('parses MinGW ld.exe :file.c:, lld-link/ld.lld, multiple definition, and undeclared lv_ diagnostics', () => {
+  const text = [
+    "D:/w64/bin/ld.exe: CMakeFiles/ui.dir/ui.c.obj:ui.c:(.text+0x12): undefined reference to `foo_helper'",
+    'lld-link: error: undefined symbol: ui_port_read_bat',
+    'ld.lld: error: undefined symbol: bar_sym',
+    "D:/w64/bin/ld.exe: b.c.obj:b.c:(.text+0x0): multiple definition of `dup_fn'; a.c.obj:a.c:(.text+0x0): first defined here",
+    'ld.lld: error: duplicate symbol: dup_sym',
+    "D:/proj/src/ui.c:18:5: error: 'lv_font_custom_16' undeclared (first use in this function)",
+    "D:/proj/src/ui.c:22:5: error: use of undeclared identifier 'lv_chart_create'",
+  ].join('\n');
+  const r = parseDiagnostics(text, { root: 'D:/proj', toolDir: 'D:/LVGL_preview' });
+  assert.equal(r.summary.errors, 7);
+  assert.equal(r.errors[0].file, 'ui.c.obj');
+  assert.match(r.errors[0].message, /undefined reference to foo_helper/);
+  assert.equal(r.errors[1].file, 'lld-link');
+  assert.match(r.errors[1].message, /undefined symbol: ui_port_read_bat/);
+  assert.equal(r.errors[2].file, 'ld.lld');
+  assert.match(r.errors[2].message, /undefined symbol: bar_sym/);
+  assert.equal(r.errors[3].file, 'b.c.obj');
+  assert.match(r.errors[3].message, /multiple definition of/);
+  assert.equal(r.errors[4].file, 'ld.lld');
+  assert.match(r.errors[4].message, /duplicate symbol: dup_sym/);
+  assert.equal(r.errors[5].line, 18);
+  assert.equal(r.errors[6].line, 22);
+  assert.ok(r.hints.some((h) => h.includes('ui_port')));
+  assert.ok(r.hints.some((h) => h.includes('undefined symbol')));
+  assert.ok(r.hints.some((h) => h.includes('重复定义')));
+  assert.ok(r.hints.some((h) => h.includes('CONFIG_LV_USE_')));
+});

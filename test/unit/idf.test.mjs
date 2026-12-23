@@ -198,6 +198,26 @@ test('findIdf parses JSONC .vscode/settings.json without corrupting Windows path
   assert.equal(r.version.minor, 2);
 });
 
+test('findIdf parses JSONC .vscode/settings.json with trailing commas without altering strings', () => {
+  const root = makeProject();
+  fs.mkdirSync(path.join(root, '.vscode'), { recursive: true });
+  const idf = makeIdf(5, 4, 0);
+  const settings = `{
+  "idf.currentSetup": ${JSON.stringify(idf)},
+  "idf.customExtraVars": {
+    "KEEP_ME": "a,}",
+    "ARR": [1, 2,],
+  },
+}
+`;
+  fs.writeFileSync(path.join(root, '.vscode', 'settings.json'), settings);
+  const r = findIdf({ root, config: {}, env: {} });
+  assert.equal(r.ok, true, r.problem ?? '');
+  assert.equal(r.source, 'vscode');
+  assert.equal(r.path, path.resolve(idf));
+  assert.deepEqual(r.version, { major: 5, minor: 4, patch: 0 });
+});
+
 test('findIdf lists every tried candidate path and reason when all are missing', () => {
   const root = makeProject();
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-missing-'));

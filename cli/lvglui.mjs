@@ -454,6 +454,9 @@ export function validationProblem(command, flags, positionals) {
     && (!isPositiveInteger(flags.port) || flags.port > PORT_MAX)) {
     return `--port 必须是 1..${PORT_MAX} 的整数`;
   }
+  if (flags.page !== undefined && command !== 'render' && command !== 'preview') {
+    return '--page 只用于 render 或 preview';
+  }
   if (flags.page !== undefined && flags.allPages !== undefined) {
     return '--page 与 --all-pages 不能同时使用';
   }

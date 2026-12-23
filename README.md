@@ -39,6 +39,7 @@
 ### 1. 准备环境
 
 - **Windows 10/11** + **Node.js ≥ 22**
+- **基础编译与渲染零运行时依赖**：使用 `font add` 生成自定义字体前，需先在 `lvglui` 仓库根目录运行一次 `npm install`（安装 `lv_font_conv`）。
 - **一个 C 编译器**（自动按 `GCC → Clang → zig cc → MSVC` 顺序识别）：
   - **推荐（最轻量）**：下载绿色版 [w64devkit](https://github.com/skeeto/w64devkit/releases)（MinGW-w64 GCC，仅几十 MB），解压到 `%LOCALAPPDATA%\lvglui\toolchains\w64devkit` 即可，免装环境变量。
   - **也支持**：MSYS2（`ucrt64`/`mingw64`）、LLVM-MinGW / Clang、`zig cc`，或者你已经装好的 Visual Studio 2022（自动兜底）。

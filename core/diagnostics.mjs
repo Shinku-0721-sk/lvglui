@@ -13,7 +13,17 @@ const GCC_LINE = /^(.+?):(\d+):(?:(\d+):)?\s+(?:fatal\s+)?(error|warning):\s+(.*
 const MSVC_LINK_LINE = /^(.+?)\s*:\s+(?:fatal\s+)?(error|warning)\s+(LNK\d+)\s*:\s*(.*)$/;
 // GCC/Clang: "src/ui.c:12: undefined reference to `snprintf'"
 const GCC_UNDEF_LINE = /^(.+?):(\d+):\s+undefined reference to\s+[`'"](.+?)[`'"]/;
-const GCC_LD_UNDEF_LINE = /^.*?\b([^:\s/\\]+\.(?:o|obj|a|lib))(?::\([^)]*\))?:\s+undefined reference to\s+[`'"](.+?)[`'"]/;
+// MinGW ld.exe / GNU ld:
+//   "D:/ld.exe: ui.c.obj:(.text+0x12): undefined reference to `foo'"
+//   "D:/ld.exe: ui.c.obj:ui.c:(.text+0x12): undefined reference to `foo'"
+const GCC_LD_UNDEF_LINE = /^.*?\b([^:\s/\\]+\.(?:o|obj|a|lib))(?::[^()\r\n]+?)?(?::\([^)]*\))?:\s+undefined reference to\s+[`'"](.+?)[`'"]/;
+// GNU / MinGW ld multiple definition:
+//   "D:/ld.exe: b.c.obj:(.text+0x0): multiple definition of `foo'; a.c.obj:..."
+//   "b.c.obj:b.c:(.text+0x0): multiple definition of 'foo'"
+const LD_MULTI_DEF_LINE = /^.*?\b([^:\s/\\]+\.(?:o|obj|a|lib))(?::[^()\r\n]+?)?(?::\([^)]*\))?:\s+(multiple definition of\s+[`'"](.+?)[`'"].*)$/i;
+const LD_MULTI_DEF_FALLBACK = /^.*?\b(ld(?:\.exe)?):\s+(multiple definition of\s+.+)$/i;
+// Clang / Zig lld-link and ld.lld linker diagnostics.
+const LLD_LINE = /^(?:.*?[/\\])?(lld-link|ld\.lld)(?:\.exe)?:\s+(error|warning):\s+(undefined symbol:\s+.+|duplicate symbol:\s+.+|multiple definition of\s+.+)$/i;
 
 const HINT_RULES = [
   {
@@ -28,7 +38,9 @@ const HINT_RULES = [
     text: 'MSVC 的 C 模式默认不声明 snprintf/strdup 这类 C99 函数：改用 LVGL 的 lv_snprintf，或在 CMake 里把 C 标准提到 C11',
   },
   {
-    test: (line) => (/LNK2019/.test(line) || /undefined reference to/.test(line)) && /ui_port_/.test(line),
+    test: (line) =>
+      (/LNK2019/.test(line) || /undefined reference to/.test(line) || /undefined symbol:/i.test(line)) &&
+      /ui_port_/.test(line),
     text: '在目标工程实现 ui_port 函数；host 桩只提供空实现',
   },
   {
@@ -36,12 +48,19 @@ const HINT_RULES = [
     text: '链接失败：按第一条 LNK error 找缺失的符号实现（C++ 项目还要检查 extern "C"）',
   },
   {
-    test: (line) => /undefined reference to/.test(line),
-    text: '链接失败：按第一条 undefined reference 找缺失的符号实现',
+    test: (line) => /undefined reference to|undefined symbol:/i.test(line),
+    text: '链接失败：按第一条 undefined reference / undefined symbol 找缺失的符号实现',
   },
   {
-    test: (line) => /C2065/.test(line) && /\blv_/.test(line),
-    text: '检查 LVGL 版本/头文件路径',
+    test: (line) => /multiple definition of|duplicate symbol:/i.test(line),
+    text: '链接失败：符号重复定义，检查是否在头文件里定义了非 static 函数/全局变量，或同一源文件被重复加入 SRCS',
+  },
+  {
+    test: (line) =>
+      (/C2065/.test(line) && /\blv_/.test(line)) ||
+      /['"`]lv_[A-Za-z0-9_]+['"`]?\s+undeclared\b/i.test(line) ||
+      /undeclared identifier\s+['"`]?lv_[A-Za-z0-9_]+/i.test(line),
+    text: '检查 LVGL 版本、头文件路径、对应 CONFIG_LV_USE_* 开关或字体声明',
   },
   {
     test: (line) => /ninja: build stopped/.test(line),
@@ -107,9 +126,13 @@ export function parseDiagnostics(text, { root, toolDir, max = 50 } = {}) {
     const msvc = MSVC_LINE.exec(line);
     const gcc = msvc ? null : GCC_LINE.exec(line);
     const link = msvc || gcc ? null : MSVC_LINK_LINE.exec(line);
-    const undef = msvc || gcc || link ? null : GCC_UNDEF_LINE.exec(line);
-    const ldUndef = msvc || gcc || link || undef ? null : GCC_LD_UNDEF_LINE.exec(line);
-    if (!msvc && !gcc && !link && !undef && !ldUndef) continue;
+    const lld = msvc || gcc || link ? null : LLD_LINE.exec(line);
+    const undef = msvc || gcc || link || lld ? null : GCC_UNDEF_LINE.exec(line);
+    const ldUndef = msvc || gcc || link || lld || undef ? null : GCC_LD_UNDEF_LINE.exec(line);
+    const ldMulti = msvc || gcc || link || lld || undef || ldUndef
+      ? null
+      : (LD_MULTI_DEF_LINE.exec(line) || LD_MULTI_DEF_FALLBACK.exec(line));
+    if (!msvc && !gcc && !link && !lld && !undef && !ldUndef && !ldMulti) continue;
 
     let entry;
     if (msvc || gcc) {
@@ -134,6 +157,16 @@ export function parseDiagnostics(text, { root, toolDir, max = 50 } = {}) {
         message: link[4].trim(),
         raw: line,
       };
+    } else if (lld) {
+      entry = {
+        file: lld[1],
+        line: 0,
+        col: 0,
+        severity: lld[2].toLowerCase(),
+        code: null,
+        message: lld[3].trim(),
+        raw: line,
+      };
     } else if (undef) {
       entry = {
         file: normalizeFile(undef[1], root, toolDir),
@@ -144,7 +177,7 @@ export function parseDiagnostics(text, { root, toolDir, max = 50 } = {}) {
         message: `undefined reference to ${undef[3]}`,
         raw: line,
       };
-    } else {
+    } else if (ldUndef) {
       entry = {
         file: normalizeFile(ldUndef[1], root, toolDir),
         line: 0,
@@ -152,6 +185,16 @@ export function parseDiagnostics(text, { root, toolDir, max = 50 } = {}) {
         severity: 'error',
         code: null,
         message: `undefined reference to ${ldUndef[2]}`,
+        raw: line,
+      };
+    } else {
+      entry = {
+        file: normalizeFile(ldMulti[1], root, toolDir),
+        line: 0,
+        col: 0,
+        severity: 'error',
+        code: null,
+        message: ldMulti[2].trim(),
         raw: line,
       };
     }

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readConfig } from './config.mjs';
 import { readText } from './fsutil.mjs';
-import { stripCCommentsAndStrings } from './cscan.mjs';
+import { scanCFunctionDefinitions, stripCCommentsAndStrings } from './cscan.mjs';
 
 const COMMON_UI_DIRS = ['components/app_ui', 'components/ui', 'ui', 'main/ui'];
 const SKIP_DIRS = new Set(['build', 'node_modules', 'managed_components', 'test']);
@@ -112,10 +112,14 @@ function collectDefinitions(files) {
   for (const file of files) {
     const text = readText(file);
     if (text === null) continue;
-    const clean = stripCCommentsAndStrings(text);
-    const re = /\blv_obj_t\s*\*\s*([A-Za-z_]\w*)\s*\(\s*(?:lv_obj_t\s*\*\s*\w*|void)\s*\)/g;
-    let match;
-    while ((match = re.exec(clean)) !== null) definitions.push({ name: match[1], file });
+    for (const def of scanCFunctionDefinitions(text)) {
+      if (/\bstatic\b/.test(def.returnType)) continue;
+      const normType = def.returnType.replace(/\s+/g, ' ').replace(/\s*\*\s*/g, '*').trim();
+      if (normType !== 'lv_obj_t*') continue;
+      const normParams = stripCCommentsAndStrings(def.params).replace(/\s+/g, ' ').trim();
+      if (!/^(?:lv_obj_t\s*\*\s*[A-Za-z_]\w*|void)$/.test(normParams)) continue;
+      definitions.push({ name: def.name, file });
+    }
   }
   return definitions;
 }

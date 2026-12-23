@@ -145,3 +145,12 @@ test('--rebuild / --force-build are render-only and conflict with --no-build', (
     /不能同时使用/,
   );
 });
+
+test('validationProblem rejects --page for build, watch, and serve', () => {
+  const base = { project: 'D:/proj/lvglui_app', page: 'home' };
+  assert.equal(validationProblem('render', base, []), null);
+  assert.equal(validationProblem('preview', base, []), null);
+  for (const cmd of ['build', 'watch', 'serve']) {
+    assert.match(validationProblem(cmd, base, []), /--page 只用于 render 或 preview/);
+  }
+});

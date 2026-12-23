@@ -332,3 +332,30 @@ test('doctor reports gcc, clang, zig and msvc toolchains clearly', (t) => {
   assert.equal(checkMsvc.status, 'ok');
   assert.match(checkMsvc.message, /msvc/);
 });
+
+test('uiPort scans all .c files recursively under components/ui_port/', (t) => {
+  const project = ctx(t, CLEAN_UI);
+  const port = path.join(project.root, 'components', 'ui_port');
+  fs.mkdirSync(path.join(port, 'include'), { recursive: true });
+  fs.mkdirSync(path.join(port, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(port, 'include', 'ui_port.h'),
+    '#pragma once\nfloat ui_port_get_temp(void);\nint ui_port_get_rssi(void);\n',
+  );
+  fs.writeFileSync(
+    path.join(port, 'src', 'sensor.c'),
+    'float ui_port_get_temp(void) { return 25.0f; }\n',
+  );
+  fs.writeFileSync(
+    path.join(port, 'src', 'wifi.c'),
+    'int ui_port_get_rssi(void) { return -55; }\n',
+  );
+  project.portInclude = path.join(port, 'include');
+  project.configFile = 'lvglui.json';
+
+  const r = doctor(project, { toolchain: { ok: true } });
+  const check = r.checks.find((c) => c.id === 'uiPort');
+  assert.equal(check.status, 'ok', check.message);
+  assert.match(check.message, /sensor\.c/);
+  assert.match(check.message, /wifi\.c/);
+});

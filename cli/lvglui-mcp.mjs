@@ -22,6 +22,7 @@ import { buildInteractiveTree, readTree } from '../core/tree.mjs';
 import { MAX_EXPECTATIONS, evaluateExpectations, validateExpectations } from '../core/stepdiff.mjs';
 import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
+import { DISPLAY_MAX, DISPLAY_MIN } from '../core/config.mjs';
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const FALLBACK_PROTOCOL = PROTOCOL_VERSIONS[0];
@@ -122,8 +123,18 @@ const PROJECT_ARG = {
   description: 'ESP-IDF 工程目录（默认：启动参数 --project，其次 LVGLUI_PROJECT，最后当前工作目录）',
 };
 
-const WIDTH_ARG = { type: 'number', description: '屏幕宽；缺省用 lvglui.json/sdkconfig' };
-const HEIGHT_ARG = { type: 'number', description: '屏幕高；缺省用 lvglui.json/sdkconfig' };
+const WIDTH_ARG = {
+  type: 'integer',
+  minimum: DISPLAY_MIN,
+  maximum: DISPLAY_MAX,
+  description: `屏幕宽（${DISPLAY_MIN}..${DISPLAY_MAX}）；缺省用 lvglui.json/sdkconfig`,
+};
+const HEIGHT_ARG = {
+  type: 'integer',
+  minimum: DISPLAY_MIN,
+  maximum: DISPLAY_MAX,
+  description: `屏幕高（${DISPLAY_MIN}..${DISPLAY_MAX}）；缺省用 lvglui.json/sdkconfig`,
+};
 
 const GESTURE_DURATION_MAX_FRAMES = MAX_TOTAL_MS / FRAME_MS;
 const TREE_MODES = ['compact', 'interactive', 'none'];
@@ -434,22 +445,26 @@ function pickContext(ctx) {
 }
 
 function resolveToolchain(ctx) {
-  const found = findToolchain({ root: ctx.root, config: ctx.config, idf: ctx.idf, env: process.env });
-  if (!found.ok) return { ok: false, problems: found.problems };
-  return {
-    ok: true,
-    toolchain: {
-      kind: found.kind,
-      cc: found.cc,
-      ar: found.ar,
-      vcvars: found.vcvars,
-      cmake: found.cmake,
-      ninja: found.ninja,
-      version: found.version,
-      target: found.target,
-    },
-    source: found.source,
-  };
+  try {
+    const found = findToolchain({ root: ctx.root, config: ctx.config, idf: ctx.idf, env: process.env });
+    if (!found.ok) return { ok: false, problems: found.problems ?? ['toolchain not found'] };
+    return {
+      ok: true,
+      toolchain: {
+        kind: found.kind,
+        cc: found.cc,
+        ar: found.ar,
+        vcvars: found.vcvars,
+        cmake: found.cmake,
+        ninja: found.ninja,
+        version: found.version,
+        target: found.target,
+      },
+      source: found.source,
+    };
+  } catch (e) {
+    return { ok: false, problems: [`toolchain discovery failed: ${e.message}`] };
+  }
 }
 
 const FRAMES_MAX = 10000;
@@ -473,6 +488,25 @@ export function renderToolOptions(args = {}) {
 
 // Exported for unit tests: the transport layer only adds JSON-RPC framing.
 export async function callTool(name, args = {}, serverOptions = {}) {
+  const tool = TOOLS.find((t) => t.name === name);
+  if (!tool) return errorResult(`unknown tool: ${name}`);
+
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    return errorResult(`${name} 参数必须是对象`);
+  }
+  const props = tool.inputSchema?.properties ?? {};
+  const unknownKeys = Object.keys(args).filter((key) => !Object.prototype.hasOwnProperty.call(props, key));
+  if (unknownKeys.length > 0) {
+    return errorResult(`${name} 包含未知参数: ${unknownKeys.join(', ')}`);
+  }
+  for (const dim of ['width', 'height']) {
+    if (Object.prototype.hasOwnProperty.call(props, dim) && args[dim] !== undefined) {
+      if (!Number.isInteger(args[dim]) || args[dim] < DISPLAY_MIN || args[dim] > DISPLAY_MAX) {
+        return errorResult(`${dim} 必须是 ${DISPLAY_MIN}..${DISPLAY_MAX} 的整数`);
+      }
+    }
+  }
+
   let project;
   try {
     project = projectArg(args, serverOptions);
@@ -535,6 +569,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         },
         true,
       );
+    }
+    if (args.allPages === true && args.expect !== undefined) {
+      return errorResult('allPages 与 expect 不能同时使用；请去掉 allPages 针对单页断言，或去掉 expect 渲染总览图');
     }
     if (args.expect !== undefined) {
       const stepCount = Array.isArray(args.gestures)
@@ -657,9 +694,10 @@ export async function callTool(name, args = {}, serverOptions = {}) {
 
   if (name === 'doctor') {
     const ctx = load(project, false, args);
-    if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
     const tc = resolveToolchain(ctx);
-    const d = runDoctor(ctx, { toolchain: tc.ok ? tc.toolchain : undefined });
+    const d = runDoctor(ctx, {
+      toolchain: tc.ok ? tc.toolchain : { ok: false, problems: tc.problems },
+    });
     return toolResult(d, !d.ok);
   }
 

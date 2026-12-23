@@ -346,3 +346,68 @@ test('render_ui validates includeImage, treeMode and expect options', async () =
     assert.match(toolBody(r).message, /expect/);
   }
 });
+
+test('MCP callTool rejects unknown parameters, invalid width/height, and allPages+expect', async () => {
+  const unknown = await callTool('render_ui', { includeImages: false, tree_mode: 'compact' });
+  assert.equal(unknown.isError, true);
+  assert.match(toolBody(unknown).message, /未知参数/);
+  assert.match(toolBody(unknown).message, /includeImages/);
+  assert.match(toolBody(unknown).message, /tree_mode/);
+
+  for (const bad of [-1, 0, 1.5, 4096, '240', null]) {
+    const rw = await callTool('init_ui', { width: bad, height: 320 });
+    assert.equal(rw.isError, true, `width=${JSON.stringify(bad)}`);
+    assert.match(toolBody(rw).message, /width/);
+
+    const rh = await callTool('render_ui', { width: 240, height: bad });
+    assert.equal(rh.isError, true, `height=${JSON.stringify(bad)}`);
+    assert.match(toolBody(rh).message, /height/);
+  }
+
+  const conflict = await callTool('render_ui', {
+    allPages: true,
+    expect: [{ target: '@lbl', exists: true }],
+  });
+  assert.equal(conflict.isError, true);
+  assert.match(toolBody(conflict).message, /allPages/);
+  assert.match(toolBody(conflict).message, /expect/);
+});
+
+test('MCP doctor returns full check table before init and reports ok:false when toolchain fails', async () => {
+  const project = tempDir('lvglui-mcp-doctor-');
+  const prevToolchain = process.env.LVGLUI_TOOLCHAIN;
+  const prevCc = process.env.LVGLUI_CC;
+  process.env.LVGLUI_TOOLCHAIN = 'gcc';
+  process.env.LVGLUI_CC = path.join(project, 'missing-gcc.exe');
+  try {
+    const r = await callTool('doctor', { project });
+    assert.equal(r.isError, true);
+    const body = toolBody(r);
+    assert.equal(body.ok, false);
+    assert.ok(Array.isArray(body.checks), 'doctor must return full checks array instead of short-circuiting');
+    assert.doesNotMatch(body.message ?? '', /工程探测失败/);
+
+    const ids = new Set(body.checks.map((c) => c.id));
+    for (const id of ['tool', 'project', 'idf', 'lvgl', 'display', 'uiDir', 'entry', 'toolchain', 'uiPort', 'writable', 'appendOnly', 'readonly']) {
+      assert.ok(ids.has(id), `doctor check ${id} missing from uninitialized project result`);
+    }
+    const tcCheck = body.checks.find((c) => c.id === 'toolchain');
+    assert.equal(tcCheck.status, 'fail');
+    assert.ok(Array.isArray(tcCheck.detail) && tcCheck.detail.length > 0, 'toolchain fail must expose tc.problems');
+    assert.ok(tcCheck.detail.some((line) => String(line).includes('missing-gcc.exe')));
+  } finally {
+    if (prevToolchain === undefined) delete process.env.LVGLUI_TOOLCHAIN;
+    else process.env.LVGLUI_TOOLCHAIN = prevToolchain;
+    if (prevCc === undefined) delete process.env.LVGLUI_CC;
+    else process.env.LVGLUI_CC = prevCc;
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('package.json files ships README.en.md and excludes docs/superpowers', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '1.2.0');
+  assert.equal(pkg.private, true);
+  assert.ok(pkg.files.includes('README.en.md'));
+  assert.ok(pkg.files.includes('!docs/superpowers') || pkg.files.includes('!docs/superpowers/**'));
+});

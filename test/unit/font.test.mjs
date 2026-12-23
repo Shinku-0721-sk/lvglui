@@ -457,3 +457,71 @@ test('fontAdd ignores commented SRC_DIRS and commented font SRCS entries in CMak
     '',
   ].join('\n'));
 });
+
+test('collectUiCharacters strips comments so stray quotes in comments do not desync strings', () => {
+  const { uiDir } = fixture();
+  fs.writeFileSync(path.join(uiDir, 'screen.c'), [
+    '// 10" LCD panel comment with 注释字',
+    '/* another " quote and 废弃字 */',
+    'const char *label = "正常";',
+    '',
+  ].join('\n'), 'utf8');
+  const result = collectUiCharacters(uiDir);
+  assert.ok(result.chars.includes('正'));
+  assert.ok(result.chars.includes('常'));
+  assert.ok(!result.chars.includes('注'));
+  assert.ok(!result.chars.includes('废'));
+});
+
+test('fontAdd failure leaves existing font files, theme, CMakeLists and config intact', () => {
+  const { root, uiDir, ctx } = fixture();
+  const okRun = (args) => {
+    fs.writeFileSync(args[args.indexOf('--output') + 1], '/* U+4FDD */\n', 'utf8');
+    return { status: 0 };
+  };
+  const first = fontAdd(ctx, { preset: FONT_PRESET, size: 16, run: okRun });
+  assert.equal(first.ok, true);
+
+  const fontFile = path.join(uiDir, 'fonts', 'ui_font_noto_sc_16.c');
+  const themeFile = path.join(uiDir, 'src', 'ui_theme.c');
+  const cmakeFile = path.join(uiDir, 'CMakeLists.txt');
+  const cfgFile = path.join(root, 'lvglui.json');
+  const snap = {
+    font: fs.readFileSync(fontFile, 'utf8'),
+    theme: fs.readFileSync(themeFile, 'utf8'),
+    cmake: fs.readFileSync(cmakeFile, 'utf8'),
+    cfg: fs.readFileSync(cfgFile, 'utf8'),
+  };
+
+  const failRun = () => ({ status: 1, stderr: 'simulated failure' });
+  const second = fontAdd({ ...ctx, config: first.config }, {
+    preset: FONT_PRESET,
+    size: 20,
+    name: 'ui_font_noto_sc_20',
+    run: failRun,
+  });
+  assert.equal(second.ok, false);
+  assert.match(second.problems.join('\n'), /simulated failure/);
+  assert.equal(fs.readFileSync(fontFile, 'utf8'), snap.font);
+  assert.equal(fs.readFileSync(themeFile, 'utf8'), snap.theme);
+  assert.equal(fs.readFileSync(cmakeFile, 'utf8'), snap.cmake);
+  assert.equal(fs.readFileSync(cfgFile, 'utf8'), snap.cfg);
+  assert.equal(fs.existsSync(path.join(uiDir, 'fonts', 'ui_font_noto_sc_20.c')), false);
+});
+
+test('fontOff removes generated font from single-line multi-file SRCS without deleting sibling sources', () => {
+  const { uiDir, ctx } = fixture({ withTheme: false });
+  fs.mkdirSync(path.join(uiDir, 'fonts'), { recursive: true });
+  fs.writeFileSync(path.join(uiDir, 'fonts', 'ui_font_noto_sc_16.c'), '/* old */\n', 'utf8');
+  fs.writeFileSync(
+    path.join(uiDir, 'CMakeLists.txt'),
+    'idf_component_register(SRCS "screen.c" "extra.c" "fonts/ui_font_noto_sc_16.c" # keep comment\n    INCLUDE_DIRS ".")\n',
+    'utf8',
+  );
+  const off = fontOff(ctx);
+  assert.equal(off.ok, true);
+  assert.equal(
+    fs.readFileSync(path.join(uiDir, 'CMakeLists.txt'), 'utf8'),
+    'idf_component_register(SRCS "screen.c" "extra.c" # keep comment\n    INCLUDE_DIRS ".")\n',
+  );
+});

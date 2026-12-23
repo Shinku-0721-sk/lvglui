@@ -452,11 +452,11 @@ function checkUiPort(ctx) {
   // build links against ui_port_stub.c, while the firmware build fails much
   // later with undefined reference. Report that gap here instead.
   const declarations = declaredUiPortFunctions(readText(header) ?? '');
-  const impl = findUiPortImplementation(ctx, header);
+  const implFiles = findUiPortImplFiles(ctx, header);
   if (declarations.length === 0) {
     return makeCheck('uiPort', 'ok', `ui_port.h：${header}`, { file: header });
   }
-  if (impl === null) {
+  if (implFiles.length === 0) {
     return makeCheck(
       'uiPort',
       'warn',
@@ -465,22 +465,30 @@ function checkUiPort(ctx) {
       { file: header, declared: declarations },
     );
   }
-  const defined = definedFunctions(readText(impl) ?? '');
+  const defined = new Set();
+  for (const file of implFiles) {
+    for (const name of definedFunctions(readText(file) ?? '')) defined.add(name);
+  }
   const missing = declarations.filter((name) => !defined.has(name));
+  const relFiles = implFiles.map((file) => path.relative(ctx.root, file).replace(/\\/g, '/'));
+  const shown = relFiles.join(', ');
+  const detail = implFiles.length === 1
+    ? { file: header, impl: implFiles[0] }
+    : { file: header, impl: implFiles[0], implFiles };
   if (missing.length === 0) {
     return makeCheck(
       'uiPort',
       'ok',
-      `ui_port.h：${declarations.length} 个声明均已在 ${path.relative(ctx.root, impl).replace(/\\/g, '/')} 实现`,
-      { file: header, impl },
+      `ui_port.h：${declarations.length} 个声明均已在 ${shown} 实现`,
+      detail,
     );
   }
   return makeCheck(
     'uiPort',
     'warn',
-    `ui_port.h 声明了 ${declarations.length} 个函数，${path.relative(ctx.root, impl).replace(/\\/g, '/')} 缺定义：`
+    `ui_port.h 声明了 ${declarations.length} 个函数，${shown} 缺定义：`
       + `${missing.join(', ')}；预览由 stub 提供，固件会 undefined reference`,
-    { file: header, impl, missing },
+    { ...detail, missing },
   );
 }
 
@@ -505,6 +513,23 @@ function findUiPortImplementation(ctx, header) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+// For the separate components/ui_port/ layout, scan every .c file inside it
+// so real projects that split hardware access across multiple source files
+// are recognized. Legacy projects that keep ui_port.h inside uiDir only check
+// ui_port_impl.c so ui_port_stub.c is never mistaken for a firmware definition.
+function findUiPortImplFiles(ctx, header) {
+  if (header && typeof ctx?.portInclude === 'string' && ctx.portInclude !== '') {
+    const portDir = path.dirname(path.dirname(header));
+    const uiDir = typeof ctx?.uiDir === 'string' && ctx.uiDir !== '' ? path.resolve(ctx.uiDir) : '';
+    if (isDirectory(portDir) && (uiDir === '' || path.resolve(portDir) !== uiDir)) {
+      const files = walkSources(portDir, new Set(['.c']));
+      if (files.length > 0) return files;
+    }
+  }
+  const single = findUiPortImplementation(ctx, header);
+  return single ? [single] : [];
 }
 
 // Machine-readable version of the boundary the skill states in prose. It does

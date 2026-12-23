@@ -60,6 +60,12 @@ function blankChar(ch) {
   return ch === '\n' || ch === '\r' ? ch : ' ';
 }
 
+// Replace a leading UTF-8 BOM with an ASCII space so exact 1:1 character
+// offsets and line numbers remain aligned with `src`.
+function normalizeBom(input) {
+  return input.charCodeAt(0) === 0xfeff ? ` ${input.slice(1)}` : input;
+}
+
 /**
  * Strip C comments (`//` and `/* ... *\/`) and optionally string/character
  * literal contents while preserving all `\r` and `\n` characters and exact
@@ -76,7 +82,7 @@ function blankChar(ch) {
  * @returns {string}
  */
 export function stripCCommentsAndStrings(src, options = {}) {
-  const input = String(src ?? '');
+  const input = normalizeBom(String(src ?? ''));
   const keepStrings = options?.keepStrings === true;
   const len = input.length;
   let out = '';
@@ -220,7 +226,7 @@ export function stripCComments(src) {
  * @returns {string}
  */
 export function stripCMakeComments(src, options = {}) {
-  const input = String(src ?? '');
+  const input = normalizeBom(String(src ?? ''));
   const keepStrings = options?.keepStrings !== false;
   const len = input.length;
   let out = '';
