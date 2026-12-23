@@ -257,9 +257,9 @@ test('CMakeLists.txt selects Release before project()', () => {
 
 test('lvglui.cmake records CMAKE_BUILD_TYPE=Release', (t) => {
   const proj = makeHotProject(t);
-  const cacheText = expectedCacheScript(proj.ctx);
+  const cacheText = expectedCacheScript(proj.ctx, { platform: 'win32' });
   assert.match(cacheText, /^set\(CMAKE_BUILD_TYPE "Release" CACHE STRING ""\)$/m);
-  const { cacheScript } = writeBuildScript(proj.ctx);
+  const { cacheScript } = writeBuildScript(proj.ctx, { platform: 'win32' });
   assert.match(fs.readFileSync(cacheScript, 'utf8'), /^set\(CMAKE_BUILD_TYPE "Release" CACHE STRING ""\)$/m);
 });
 
@@ -276,7 +276,7 @@ function cacheTextFromScript(cacheScript, homeDir) {
 
 test('an old Debug CMake cache is cleared once and a Release cache is kept', (t) => {
   const proj = makeHotProject(t);
-  const first = writeBuildScript(proj.ctx);
+  const first = writeBuildScript(proj.ctx, { platform: 'win32' });
   const debugCache = cacheTextFromScript(first.cacheScript, proj.toolDir)
     .replace(/^CMAKE_BUILD_TYPE:STRING=.*$/m, 'CMAKE_BUILD_TYPE:STRING=Debug');
   fs.writeFileSync(path.join(proj.buildDir, 'CMakeCache.txt'), debugCache);
@@ -286,7 +286,7 @@ test('an old Debug CMake cache is cleared once and a Release cache is kept', (t)
   fs.writeFileSync(configureStampPath(proj.buildDir), '{"version":1}\n');
   fs.writeFileSync(path.join(proj.buildDir, 'lv_conf.h'), '/* keep */\n');
 
-  const second = writeBuildScript(proj.ctx);
+  const second = writeBuildScript(proj.ctx, { platform: 'win32' });
   assert.equal(second.cacheCleared, true);
   assert.equal(fs.existsSync(path.join(proj.buildDir, 'CMakeCache.txt')), false);
   assert.equal(fs.existsSync(path.join(proj.buildDir, 'build.ninja')), false);
@@ -299,7 +299,7 @@ test('an old Debug CMake cache is cleared once and a Release cache is kept', (t)
   const releaseCache = cacheTextFromScript(second.cacheScript, proj.toolDir);
   fs.writeFileSync(path.join(proj.buildDir, 'CMakeCache.txt'), releaseCache);
   fs.writeFileSync(path.join(proj.buildDir, 'build.ninja'), '# keep\n');
-  const third = writeBuildScript(proj.ctx);
+  const third = writeBuildScript(proj.ctx, { platform: 'win32' });
   assert.equal(third.cacheCleared, false);
   assert.equal(fs.existsSync(path.join(proj.buildDir, 'CMakeCache.txt')), true);
   assert.equal(fs.existsSync(path.join(proj.buildDir, 'build.ninja')), true);
@@ -425,10 +425,10 @@ test('vcvars snapshot cache: LVGLUI_NO_CACHE=1 skips disk reads and writes', (t)
 test('cache directory honours LVGLUI_CACHE_DIR, LOCALAPPDATA and tmpdir fallback', () => {
   assert.equal(cacheDirectory({ LVGLUI_CACHE_DIR: '/tmp/custom-cache' }), path.resolve('/tmp/custom-cache'));
   assert.equal(
-    cacheDirectory({ LOCALAPPDATA: 'C:/Users/a/AppData/Local' }),
+    cacheDirectory({ LOCALAPPDATA: 'C:/Users/a/AppData/Local' }, 'win32'),
     path.join('C:/Users/a/AppData/Local', 'lvglui', 'cache'),
   );
-  assert.equal(cacheDirectory({}), path.join(os.tmpdir(), 'lvglui-cache'));
+  assert.equal(cacheDirectory({}, 'win32'), path.join(os.tmpdir(), 'lvglui-cache'));
   assert.equal(cacheDisabled({ LVGLUI_NO_CACHE: '1' }), true);
   assert.equal(cacheDisabled({ LVGLUI_NO_CACHE: '0' }), false);
   assert.equal(cacheDisabled({}), false);
@@ -509,7 +509,7 @@ test('invalidateVcvarsEnv removes the cached snapshot for the current key', (t) 
 test('buildHost uses the cached vcvars env to spawn cmake/ninja directly with TMP/TEMP', (t) => {
   const proj = makeHotProject(t);
   const mock = makeDirectRun(proj);
-  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env });
+  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env, platform: 'win32' });
 
   assert.equal(build.ok, true, build.stderr);
   assert.equal(build.exitCode, 0);
@@ -541,7 +541,7 @@ test('buildHost uses the cached vcvars env to spawn cmake/ninja directly with TM
   // Second call hits the snapshot cache: no capture, and no configure because
   // the configure stamp matches.
   const mock2 = makeDirectRun(proj);
-  const second = buildHost(proj.ctx, { run: mock2.run, env: proj.env });
+  const second = buildHost(proj.ctx, { run: mock2.run, env: proj.env, platform: 'win32' });
   assert.equal(second.ok, true, second.stderr);
   assert.equal(mock2.captureCount, 0, 'cached snapshot must be reused');
   assert.equal(mock2.configureCalls().length, 0, 'unchanged inputs skip cmake configure');
@@ -550,7 +550,7 @@ test('buildHost uses the cached vcvars env to spawn cmake/ninja directly with TM
 
   // buildHost honours an explicit targets list.
   const mock3 = makeDirectRun(proj);
-  const third = buildHost(proj.ctx, { run: mock3.run, env: proj.env, targets: ['shot'] });
+  const third = buildHost(proj.ctx, { run: mock3.run, env: proj.env, targets: ['shot'], platform: 'win32' });
   assert.equal(third.ok, true, third.stderr);
   assert.deepEqual(mock3.ninjaCalls()[0].args, ['-C', proj.buildDir, 'shot']);
 });
@@ -558,7 +558,7 @@ test('buildHost uses the cached vcvars env to spawn cmake/ninja directly with TM
 test('buildHost falls back to build.cmd when capture fails, keeping probe noise out of errors', (t) => {
   const proj = makeHotProject(t);
   const mock = makeDirectRun(proj, { captureFails: true });
-  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env });
+  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env, platform: 'win32' });
   assert.equal(build.ok, true, build.stderr);
   assert.equal(mock.captureCount, 1);
   assert.equal(mock.configureCalls().length, 0);
@@ -586,7 +586,7 @@ test('buildHost invalidates a stale snapshot, retries through build.cmd and refr
     }),
     refreshEnv: refreshedEnv,
   });
-  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env });
+  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env, platform: 'win32' });
 
   assert.equal(build.ok, true, build.stderr);
   assert.equal(build.exitCode, 0);
@@ -614,7 +614,7 @@ test('buildHost does not retry build.cmd for a genuine compile error', (t) => {
       stderr: 'ui.c(3): error C2065: \'undeclared\': undeclared identifier\r\n',
     }),
   });
-  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env });
+  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env, platform: 'win32' });
   assert.equal(build.ok, false);
   assert.equal(build.exitCode, 1);
   assert.equal(mock.scriptCalls().length, 0, 'a real compile error must not be retried');
@@ -628,7 +628,7 @@ test('configure is re-run when inputs change or forceConfigure is set', (t) => {
   const proj = makeHotProject(t);
   const runOnce = (ctx, options = {}) => {
     const mock = makeDirectRun(proj);
-    const build = buildHost(ctx, { run: mock.run, env: proj.env, ...options });
+    const build = buildHost(ctx, { run: mock.run, env: proj.env, platform: 'win32', ...options });
     assert.equal(build.ok, true, build.stderr);
     return mock;
   };
@@ -674,7 +674,7 @@ test('configure is re-run when inputs change or forceConfigure is set', (t) => {
   fs.copyFileSync(proj.ninja, ninja2);
   const ctx2 = { ...proj.ctx, toolchain: { ...proj.ctx.toolchain, ninja: ninja2 } };
   const mock = makeDirectRun(proj, { ninjaPath: ninja2 });
-  const build = buildHost(ctx2, { run: mock.run, env: proj.env });
+  const build = buildHost(ctx2, { run: mock.run, env: proj.env, platform: 'win32' });
   assert.equal(build.ok, true, build.stderr);
   assert.equal(mock.configureCalls().length, 1);
   assert.ok(mock.configureCalls()[0].args.includes(`-DCMAKE_MAKE_PROGRAM=${ninja2}`));
@@ -713,7 +713,7 @@ test('findToolchain uses memory and disk caches and validates paths on every hit
   const env = { LVGLUI_CACHE_DIR: fx.cacheDir, PATH: '' };
   clearToolchainCache();
 
-  const first = findToolchain({ root: fx.base, config, env });
+  const first = findToolchain({ root: fx.base, config, env, platform: 'win32' });
   assert.equal(first.ok, true);
   assert.equal(first.source, 'config');
   assertPathEqual(first.cmake, fx.paths.cmake);
@@ -730,7 +730,7 @@ test('findToolchain uses memory and disk caches and validates paths on every hit
   entry.source = 'idf-tools';
   fs.writeFileSync(cacheFile, JSON.stringify(entry));
   clearToolchainCache();
-  const diskHit = findToolchain({ root: fx.base, config, env });
+  const diskHit = findToolchain({ root: fx.base, config, env, platform: 'win32' });
   assert.equal(diskHit.ok, true);
   assertPathEqual(diskHit.cmake, sentinelCmake);
   assert.equal(diskHit.source, 'idf-tools');
@@ -738,16 +738,16 @@ test('findToolchain uses memory and disk caches and validates paths on every hit
   // Deleting a cached path invalidates both memory and disk entries and
   // re-probes; the explicit config path now wins again.
   fs.rmSync(sentinelCmake);
-  const reprobed = findToolchain({ root: fx.base, config, env });
+  const reprobed = findToolchain({ root: fx.base, config, env, platform: 'win32' });
   assert.equal(reprobed.ok, true);
   assertPathEqual(reprobed.cmake, fx.paths.cmake);
   assert.equal(reprobed.source, 'config');
 
   // Memory hit that later loses its file re-probes and reports the problem.
-  const memHit = findToolchain({ root: fx.base, config, env });
+  const memHit = findToolchain({ root: fx.base, config, env, platform: 'win32' });
   assert.equal(memHit.ok, true);
   fs.rmSync(fx.paths.cmake);
-  const missing = findToolchain({ root: fx.base, config, env });
+  const missing = findToolchain({ root: fx.base, config, env, platform: 'win32' });
   assert.equal(missing.ok, false);
   assert.equal(missing.cmake, null);
   assert.match(missing.problems.join('\n'), /cmake/);
@@ -766,16 +766,16 @@ test('findToolchain cache key changes with env overrides and honours LVGLUI_NO_C
   };
   const envB = { ...envA, LVGLUI_NINJA: ninjaB };
   clearToolchainCache();
-  const a = findToolchain({ root: fx.base, config: {}, env: envA });
+  const a = findToolchain({ root: fx.base, config: {}, env: envA, platform: 'win32' });
   assert.equal(a.ok, true, a.problems.join('\n'));
   assertPathEqual(a.ninja, fx.paths.ninja);
-  const b = findToolchain({ root: fx.base, config: {}, env: envB });
+  const b = findToolchain({ root: fx.base, config: {}, env: envB, platform: 'win32' });
   assert.equal(b.ok, true, b.problems.join('\n'));
   assertPathEqual(b.ninja, ninjaB, 'changing LVGLUI_NINJA must use a different cache key');
 
   const noCacheDir = path.join(fx.base, 'cache-disabled');
   const noCacheEnv = { ...envA, LVGLUI_CACHE_DIR: noCacheDir, LVGLUI_NO_CACHE: '1' };
-  const c = findToolchain({ root: fx.base, config: {}, env: noCacheEnv });
+  const c = findToolchain({ root: fx.base, config: {}, env: noCacheEnv, platform: 'win32' });
   assert.equal(c.ok, true);
   assert.equal(fs.existsSync(noCacheDir), false, 'LVGLUI_NO_CACHE=1 must not write the disk cache');
 });
@@ -795,6 +795,7 @@ test('findToolchain prefers IDF tools directories before spawning where.exe', (t
     root: base,
     config: { build: { vcvars } },
     env: { IDF_TOOLS_PATH: toolsRoot, PATH: '' },
+    platform: 'win32',
     run: (cmd) => {
       if (cmd === 'where.exe') whereCalls += 1;
       return NOT_FOUND;
@@ -819,6 +820,7 @@ test('findToolchain prefers IDF tools directories before spawning where.exe', (t
     root: base,
     config: { build: { vcvars } },
     env: { IDF_TOOLS_PATH: idfBase, PATH: '' },
+    platform: 'win32',
     run: () => {
       whereCalls += 1;
       return NOT_FOUND;
@@ -833,7 +835,7 @@ test('findToolchain prefers IDF tools directories before spawning where.exe', (t
 test('buildHost returns script and CLI/MCP do not call writeBuildScript outside buildHost (P1-5)', (t) => {
   const proj = makeHotProject(t);
   const mock = makeDirectRun(proj);
-  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env });
+  const build = buildHost(proj.ctx, { run: mock.run, env: proj.env, platform: 'win32' });
   assert.equal(build.ok, true, build.stderr);
   assert.equal(build.script, path.join(proj.buildDir, 'build.cmd'));
   assert.equal(fs.existsSync(build.script), true);

@@ -9,10 +9,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 import { DEFAULT_WINDOWS_TOOLCHAIN, setupToolchain } from '../../core/setup.mjs';
+import { clearToolchainCache, findToolchain } from '../../core/toolchain.mjs';
 import { parseArgs, validationProblem } from '../../cli/lvglui.mjs';
 
 function makeTempDir(prefix = 'lvglui-setup-test-') {
@@ -23,28 +25,85 @@ function sha256Buffer(buf) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
-function buildTestZip(tmpDir, innerRoot = 'mingw64') {
-  const srcDir = path.join(tmpDir, 'zip-src');
+function resolveTestTar() {
+  if (process.platform === 'win32') {
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const sysTar = path.win32.join(sysRoot, 'System32', 'tar.exe');
+    if (fs.existsSync(sysTar)) return sysTar;
+  }
+  return 'tar';
+}
+
+// Pure Node ustar `.tar.gz` writer so Zip Slip entries (../, /abs, C:/) work
+// identically on Windows bsdtar, macOS bsdtar, and Ubuntu GNU tar.
+function buildTarGz(entries) {
+  const blocks = [];
+  for (const { name, content } of entries) {
+    const data = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    const header = Buffer.alloc(512, 0);
+    header.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8');
+    header.write('0000755\0', 100, 8, 'ascii');
+    header.write('0000000\0', 108, 8, 'ascii');
+    header.write('0000000\0', 116, 8, 'ascii');
+    header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+    header.write('00000000000\0', 136, 12, 'ascii');
+    header.write('        ', 148, 8, 'ascii');
+    header[156] = '0'.charCodeAt(0);
+    header.write('ustar\0', 257, 6, 'ascii');
+    header.write('00', 263, 2, 'ascii');
+    let sum = 0;
+    for (let i = 0; i < 512; i += 1) sum += header[i];
+    header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+    blocks.push(header);
+    if (data.length > 0) {
+      blocks.push(data);
+      const rem = data.length % 512;
+      if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  const bytes = zlib.gzipSync(Buffer.concat(blocks));
+  return { bytes, sha256: sha256Buffer(bytes) };
+}
+
+function buildTestArchive(tmpDir, innerRoot = 'mingw64', extraFiles = {}) {
+  const srcDir = path.join(tmpDir, `arch-src-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   const binDir = innerRoot ? path.join(srcDir, innerRoot, 'bin') : path.join(srcDir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   fs.writeFileSync(path.join(binDir, 'gcc.exe'), 'fake-gcc-binary-content');
-  const zipPath = path.join(tmpDir, 'fake-toolchain.zip');
+  for (const [rel, body] of Object.entries(extraFiles)) {
+    const dest = innerRoot ? path.join(srcDir, innerRoot, rel) : path.join(srcDir, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, body);
+  }
   const entries = innerRoot ? [innerRoot] : ['bin'];
-  const res = spawnSync('tar', ['-a', '-cf', zipPath, '-C', srcDir, ...entries], {
+  if (process.platform === 'win32') {
+    const zipPath = path.join(tmpDir, 'fake-toolchain.zip');
+    const res = spawnSync(resolveTestTar(), ['-a', '-cf', zipPath, '-C', srcDir, ...entries], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(res.status, 0, `tar -a -cf failed: ${res.stderr}`);
+    const bytes = fs.readFileSync(zipPath);
+    return { archivePath: zipPath, fileName: 'fake-toolchain.zip', bytes, sha256: sha256Buffer(bytes) };
+  }
+  const tgzPath = path.join(tmpDir, 'fake-toolchain.tar.gz');
+  const res = spawnSync(resolveTestTar(), ['-czf', tgzPath, '-C', srcDir, ...entries], {
     encoding: 'utf8',
     windowsHide: true,
   });
-  assert.equal(res.status, 0, `tar -a -cf failed: ${res.stderr}`);
-  const bytes = fs.readFileSync(zipPath);
-  return { zipPath, bytes, sha256: sha256Buffer(bytes) };
+  assert.equal(res.status, 0, `tar -czf failed: ${res.stderr}`);
+  const bytes = fs.readFileSync(tgzPath);
+  return { archivePath: tgzPath, fileName: 'fake-toolchain.tar.gz', bytes, sha256: sha256Buffer(bytes) };
 }
 
-async function startArchiveServer(bytes) {
+async function startArchiveServer(bytes, fileName = 'fake-toolchain.zip') {
   let requests = 0;
+  const contentType = fileName.endsWith('.tar.gz') ? 'application/gzip' : 'application/zip';
   const server = http.createServer((req, res) => {
     requests += 1;
     res.writeHead(200, {
-      'content-type': 'application/zip',
+      'content-type': contentType,
       'content-length': bytes.length,
     });
     res.end(bytes);
@@ -52,7 +111,7 @@ async function startArchiveServer(bytes) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return {
-    url: `http://127.0.0.1:${port}/fake-toolchain.zip`,
+    url: `http://127.0.0.1:${port}/${fileName}`,
     getRequests: () => requests,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
@@ -120,29 +179,53 @@ test('setup refuses download in non-TTY without --yes', async (t) => {
   assert.equal(fs.existsSync(targetDir), false);
 });
 
-test('setup downloads, verifies SHA-256, extracts with tar -xf, and strips single wrapper dir', async (t) => {
+test('setup downloads, verifies SHA-256, extracts with tar, and strips single wrapper dir', async (t) => {
   const tmpDir = makeTempDir();
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
-  const zip = buildTestZip(tmpDir, 'mingw64');
-  const srv = await startArchiveServer(zip.bytes);
+  const arch = buildTestArchive(tmpDir, 'mingw64');
+  const srv = await startArchiveServer(arch.bytes, arch.fileName);
   t.after(() => srv.close());
 
   const installParent = path.join(tmpDir, 'install');
   const targetDir = path.join(installParent, 'winlibs-gcc-16.2.0');
   const res = await setupToolchain({
-    platform: 'win32',
+    platform: process.platform,
+    force: true,
     yes: true,
     isTTY: false,
     url: srv.url,
-    sha256: zip.sha256,
+    sha256: arch.sha256,
     dir: targetDir,
     detectToolchain: () => ({ ok: false, problems: ['missing'] }),
   });
 
+  // On POSIX, force:true returns manual-install when detectToolchain fails;
+  // exercise the Windows extraction flow with platform: 'win32'.
+  if (process.platform !== 'win32') {
+    const winRes = await setupToolchain({
+      platform: 'win32',
+      yes: true,
+      isTTY: false,
+      url: srv.url,
+      sha256: arch.sha256,
+      dir: targetDir,
+      detectToolchain: () => ({ ok: false, problems: ['missing'] }),
+    });
+    assert.equal(winRes.ok, true, winRes.message);
+    assert.equal(winRes.action, 'installed');
+    assert.equal(srv.getRequests(), 1);
+    assert.equal(winRes.sha256, arch.sha256);
+    const installedGcc = path.join(targetDir, 'bin', 'gcc.exe');
+    assert.equal(fs.existsSync(installedGcc), true);
+    assert.equal(fs.readFileSync(installedGcc, 'utf8'), 'fake-gcc-binary-content');
+    assert.deepEqual(fs.readdirSync(installParent), ['winlibs-gcc-16.2.0']);
+    return;
+  }
+
   assert.equal(res.ok, true, res.message);
   assert.equal(res.action, 'installed');
   assert.equal(srv.getRequests(), 1);
-  assert.equal(res.sha256, zip.sha256);
+  assert.equal(res.sha256, arch.sha256);
   const installedGcc = path.join(targetDir, 'bin', 'gcc.exe');
   assert.equal(fs.existsSync(installedGcc), true);
   assert.equal(fs.readFileSync(installedGcc, 'utf8'), 'fake-gcc-binary-content');
@@ -154,8 +237,8 @@ test('setup downloads, verifies SHA-256, extracts with tar -xf, and strips singl
 test('setup rejects tampered SHA-256 and cleans up temporary files', async (t) => {
   const tmpDir = makeTempDir();
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
-  const zip = buildTestZip(tmpDir, 'mingw64');
-  const srv = await startArchiveServer(zip.bytes);
+  const arch = buildTestArchive(tmpDir, 'mingw64');
+  const srv = await startArchiveServer(arch.bytes, arch.fileName);
   t.after(() => srv.close());
 
   const installParent = path.join(tmpDir, 'install');
@@ -173,10 +256,169 @@ test('setup rejects tampered SHA-256 and cleans up temporary files', async (t) =
 
   assert.equal(res.ok, false);
   assert.equal(res.stage, 'sha256');
-  assert.equal(res.actualSha256, zip.sha256);
+  assert.equal(res.actualSha256, arch.sha256);
   assert.equal(res.expectedSha256, wrongSha);
   assert.equal(fs.existsSync(targetDir), false);
   assert.deepEqual(fs.readdirSync(installParent), []);
+});
+
+test('setup rejects Zip Slip escape entries (../, absolute, drive-letter) before extracting', async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const evilArchive = buildTarGz([
+    { name: 'mingw64/bin/gcc.exe', content: 'fake-gcc' },
+    { name: '../evil.txt', content: 'pwned' },
+  ]);
+  const srv = await startArchiveServer(evilArchive.bytes, 'evil.tar.gz');
+  t.after(() => srv.close());
+
+  const installParent = path.join(tmpDir, 'install');
+  const targetDir = path.join(installParent, 'winlibs');
+  const escaped = path.join(installParent, 'evil.txt');
+  const res = await setupToolchain({
+    platform: 'win32',
+    yes: true,
+    isTTY: false,
+    url: srv.url,
+    sha256: evilArchive.sha256,
+    dir: targetDir,
+    detectToolchain: () => ({ ok: false, problems: ['missing'] }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.stage, 'extract');
+  assert.match(res.message, /路径逃逸/);
+  assert.equal(fs.existsSync(targetDir), false);
+  assert.equal(fs.existsSync(escaped), false);
+  assert.deepEqual(fs.readdirSync(installParent), []);
+
+  // Also verify absolute POSIX and Windows drive-letter entries are rejected.
+  const goodArchive = buildTarGz([{ name: 'mingw64/bin/gcc.exe', content: 'fake-gcc' }]);
+  const goodSrv = await startArchiveServer(goodArchive.bytes, 'good.tar.gz');
+  t.after(() => goodSrv.close());
+  for (const badListing of ['/etc/evil', 'C:\\Windows\\evil.exe']) {
+    const r = await setupToolchain({
+      platform: 'win32',
+      yes: true,
+      isTTY: false,
+      url: goodSrv.url,
+      sha256: goodArchive.sha256,
+      dir: targetDir,
+      detectToolchain: () => ({ ok: false, problems: ['missing'] }),
+      run: () => ({ status: 0, stdout: `${badListing}\n`, stderr: '' }),
+    });
+    assert.equal(r.ok, false, badListing);
+    assert.equal(r.stage, 'extract', badListing);
+    assert.match(r.message, /路径逃逸/, badListing);
+  }
+});
+
+test('setup download timeout aborts cleanly and removes temp staging dir', async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const installParent = path.join(tmpDir, 'install');
+  const targetDir = path.join(installParent, 'winlibs');
+
+  const res = await setupToolchain({
+    platform: 'win32',
+    yes: true,
+    isTTY: false,
+    timeoutMs: 80,
+    url: 'http://127.0.0.1:9/stalled.zip',
+    sha256: 'e'.repeat(64),
+    dir: targetDir,
+    detectToolchain: () => ({ ok: false, problems: ['missing'] }),
+    fetch: (_url, init) => new Promise((_resolve, reject) => {
+      // AbortSignal.timeout() is unref'd in Node; keep the event loop alive
+      // like a real in-flight socket until the abort fires.
+      const keepAlive = setTimeout(() => {}, 5000);
+      if (init?.signal) {
+        init.signal.addEventListener('abort', () => {
+          clearTimeout(keepAlive);
+          const err = new Error('aborted');
+          err.name = 'TimeoutError';
+          reject(err);
+        }, { once: true });
+      }
+    }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.stage, 'download');
+  assert.match(res.message, /超时/);
+  assert.equal(fs.existsSync(targetDir), false);
+  assert.deepEqual(fs.readdirSync(installParent), []);
+});
+
+test('closed-loop: setup installs WinLibs (gcc+cmake+ninja) and findToolchain auto-discovers all three with empty PATH', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const arch = buildTestArchive(tmpDir, 'mingw64', {
+    'bin/cmake.exe': 'fake-cmake-binary',
+    'bin/ninja.exe': 'fake-ninja-binary',
+  });
+  const srv = await startArchiveServer(arch.bytes, arch.fileName);
+  t.after(() => srv.close());
+
+  const fakeLocalAppData = path.join(tmpDir, 'localappdata');
+  const env = {
+    LOCALAPPDATA: fakeLocalAppData,
+    PATH: '',
+    SystemRoot: process.env.SystemRoot || 'C:\\Windows',
+  };
+  clearToolchainCache();
+  const installed = await setupToolchain({
+    platform: 'win32',
+    yes: true,
+    isTTY: false,
+    env,
+    url: srv.url,
+    sha256: arch.sha256,
+    detectToolchain: () => ({ ok: false, problems: ['missing'] }),
+  });
+  assert.equal(installed.ok, true, installed.message);
+  assert.equal(installed.action, 'installed');
+
+  const expectedBin = path.join(fakeLocalAppData, 'lvglui', 'toolchains', DEFAULT_WINDOWS_TOOLCHAIN.id, 'bin');
+  const expectedGcc = path.join(expectedBin, 'gcc.exe');
+  const expectedCmake = path.join(expectedBin, 'cmake.exe');
+  const expectedNinja = path.join(expectedBin, 'ninja.exe');
+
+  // Simulate a clean Windows machine (empty PATH, no ESP-IDF, no VS2022) while
+  // verifying the real files written by setupToolchain exist on disk.
+  const discovered = findToolchain({
+    root: tmpDir,
+    config: {},
+    env: { LOCALAPPDATA: fakeLocalAppData, USERPROFILE: path.join(tmpDir, 'no-profile'), PATH: '' },
+    platform: 'win32',
+    exists: (p) => {
+      if (/^e:[\\/]+espressif/i.test(String(p))) return false;
+      return fs.existsSync(p);
+    },
+    run: (cmd, args) => {
+      if (cmd === expectedGcc && args[0] === '-dumpmachine') {
+        return { status: 0, stdout: 'x86_64-w64-mingw32\n', stderr: '' };
+      }
+      if (cmd === expectedGcc && args[0] === '--version') {
+        return { status: 0, stdout: 'gcc.exe (GCC) 16.2.0\n', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(discovered.ok, true, discovered.problems.join('; '));
+  assert.equal(discovered.kind, 'gcc');
+  assert.equal(discovered.cc, expectedGcc);
+  assert.equal(discovered.cmake, expectedCmake);
+  assert.equal(discovered.ninja, expectedNinja);
+  assert.equal(discovered.source, 'local-toolchain');
+});
+
+test('fetch-lvgl uses .tar.gz archive with -xzf for cross-platform extraction', () => {
+  const src = fs.readFileSync(path.resolve(import.meta.dirname, '../fixtures/fetch-lvgl.mjs'), 'utf8');
+  assert.match(src, /v9\.6\.0\.tar\.gz/);
+  assert.match(src, /'-xzf'/);
+  assert.match(src, /System32/);
+  assert.match(src, /unzip/);
 });
 
 test('setup skips download when toolchain is already ready, unless --force is passed', async (t) => {

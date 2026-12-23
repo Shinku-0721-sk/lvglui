@@ -312,7 +312,10 @@ test('doctor reports gcc, clang, zig and msvc toolchains clearly', (t) => {
     toolchain: { ok: true, kind: 'gcc', cc: gcc, vcvars: '', cmake, ninja, version: '16.2.0' },
   }).checks.find((c) => c.id === 'toolchain');
   assert.equal(checkGcc.status, 'ok');
-  assert.match(checkGcc.message, /gcc \(MinGW-w64\) 16\.2\.0/);
+  assert.match(
+    checkGcc.message,
+    process.platform === 'win32' ? /gcc \(MinGW-w64\) 16\.2\.0/ : /gcc 16\.2\.0/,
+  );
 
   const checkClang = doctor(project, {
     toolchain: { ok: true, kind: 'clang', cc: clang, vcvars: '', cmake, ninja, version: '19.1.0' },

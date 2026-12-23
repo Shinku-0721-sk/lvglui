@@ -131,7 +131,7 @@ static void json_string(FILE * f, const char * s)
  * 从当前 RGB565 帧缓冲 s_fb 中均匀采样最多 256 个像素，用 64 槽位频次表找众数
  * 作为 label 背后的真实主背景色（跳过抗锯齿笔画像素，纯色/半透明/渐变背景都稳）。
  */
-static bool sample_label_bg_rgb565(int x0, int y0, int x1, int y1,
+static bool sample_label_bg_rgb565(int x0, int y0, int x1, int y1, uint16_t fg565,
                                    uint8_t * out_r, uint8_t * out_g, uint8_t * out_b)
 {
     if(!s_fb || s_width <= 0 || s_height <= 0) return false;
@@ -146,6 +146,7 @@ static bool sample_label_bg_rgb565(int x0, int y0, int x1, int y1,
     uint16_t vals[MAX_BUCKETS];
     uint16_t counts[MAX_BUCKETS];
     int n_buckets = 0;
+    int total_samples = 0;
 
     const uint16_t * fb16 = (const uint16_t *)s_fb;
     for(int r = 0; r < rows; r++) {
@@ -158,6 +159,7 @@ static bool sample_label_bg_rgb565(int x0, int y0, int x1, int y1,
             if(x < x0) x = x0;
             if(x >= x1) x = x1 - 1;
             uint16_t px = row_ptr[x];
+            total_samples++;
             int found = -1;
             for(int b = 0; b < n_buckets; b++) {
                 if(vals[b] == px) {
@@ -176,10 +178,24 @@ static bool sample_label_bg_rgb565(int x0, int y0, int x1, int y1,
         }
     }
 
-    if(n_buckets == 0) return false;
+    if(n_buckets == 0 || total_samples == 0) return false;
     int best = 0;
     for(int b = 1; b < n_buckets; b++) {
         if(counts[b] > counts[best]) best = b;
+    }
+    /* Heavy/compact glyphs can occupy >50% of the sampled label box. When the
+     * mode equals the foreground color, prefer a non-foreground runner-up that
+     * accounts for >=15% of samples; otherwise (85%+ foreground) it is genuinely
+     * invisible same-color text and must still trigger low-contrast. */
+    if(vals[best] == fg565) {
+        int second = -1;
+        for(int b = 0; b < n_buckets; b++) {
+            if(b == best || vals[b] == fg565) continue;
+            if(second < 0 || counts[b] > counts[second]) second = b;
+        }
+        if(second >= 0 && (uint32_t)counts[second] * 100u >= (uint32_t)total_samples * 15u) {
+            best = second;
+        }
     }
     uint16_t p = vals[best];
     *out_r = (uint8_t)(((p >> 11) & 31) * 255 / 31);
@@ -252,9 +268,10 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count,
             int y0 = (int)coords.y1 < 0 ? 0 : (int)coords.y1;
             int x1 = (int)coords.x2 + 1 > s_width ? s_width : (int)coords.x2 + 1;
             int y1 = (int)coords.y2 + 1 > s_height ? s_height : (int)coords.y2 + 1;
+            lv_color_t fg = lv_obj_get_style_text_color(obj, LV_PART_MAIN);
+            uint16_t fg565 = (uint16_t)(((fg.red & 0xF8u) << 8) | ((fg.green & 0xFCu) << 3) | (fg.blue >> 3));
             uint8_t bg_r = 0, bg_g = 0, bg_b = 0;
-            if(sample_label_bg_rgb565(x0, y0, x1, y1, &bg_r, &bg_g, &bg_b)) {
-                lv_color_t fg = lv_obj_get_style_text_color(obj, LV_PART_MAIN);
+            if(sample_label_bg_rgb565(x0, y0, x1, y1, fg565, &bg_r, &bg_g, &bg_b)) {
                 fprintf(f, ",\"textColor\":\"#%02x%02x%02x\",\"bgColor\":\"#%02x%02x%02x\"",
                         (unsigned)fg.red, (unsigned)fg.green, (unsigned)fg.blue,
                         (unsigned)bg_r, (unsigned)bg_g, (unsigned)bg_b);
@@ -626,10 +643,12 @@ int ui_encoder_event(int diff, int pressed)
 {
     if(!s_attached || !s_disp) return -1;
     if(!ensure_encoder()) return -1;
+    lv_group_t * grp = lv_group_get_default();
+    if(!grp || lv_group_get_obj_count(grp) == 0) return 0;
     s_encoder_diff += (int32_t)diff;
     s_encoder_state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     lv_indev_read(s_encoder);
-    return 0;
+    return 1;
 }
 
 static void pointer_read(lv_indev_t * indev, lv_indev_data_t * data)

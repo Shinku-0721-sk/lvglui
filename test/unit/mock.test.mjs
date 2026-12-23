@@ -184,20 +184,20 @@ test('previewArgs and previewProject wire --mock-file and inline mock correctly'
   assert.equal(args[idx + 1], mockJson);
 
   // Only mockFile: passes original path straight through (no preview-mock.json created)
-  const fileOnly = previewProject(ctx, { mockFile: 'scenario.json' });
+  const fileOnly = previewProject(ctx, { mockFile: 'scenario.json', platform: 'win32' });
   assert.equal(fileOnly.error?.stage, 'spawn');
   assert.equal(fileOnly.args[fileOnly.args.indexOf('--mock-file') + 1], path.resolve(dir, 'scenario.json'));
   assert.equal(fs.existsSync(path.join(buildDir, 'preview-mock.json')), false);
 
   // Inline mock overriding mockFile: writes merged preview-mock.json
-  const merged = previewProject(ctx, { mockFile: 'scenario.json', mock: { temp: 99, online: true } });
+  const merged = previewProject(ctx, { mockFile: 'scenario.json', mock: { temp: 99, online: true }, platform: 'win32' });
   assert.equal(merged.error?.stage, 'spawn');
   const outMock = path.join(buildDir, 'preview-mock.json');
   assert.equal(merged.args[merged.args.indexOf('--mock-file') + 1], outMock);
   assert.deepEqual(JSON.parse(fs.readFileSync(outMock, 'utf8')), { temp: 99, online: true });
 
   // Invalid mock fails with stage: 'mock'
-  const bad = previewProject(ctx, { mock: { bad: { nested: true } } });
+  const bad = previewProject(ctx, { mock: { bad: { nested: true } }, platform: 'win32' });
   assert.equal(bad.ok, false);
   assert.equal(bad.error?.stage, 'mock');
 });

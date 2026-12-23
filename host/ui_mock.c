@@ -51,13 +51,13 @@ static const mock_entry_t * find_entry(const char * key)
     return NULL;
 }
 
-static mock_entry_t * get_or_alloc_entry(const char * key)
+static mock_entry_t * get_or_alloc_entry(mock_entry_t * table, int * count, const char * key)
 {
-    for(int i = 0; i < s_count; i++) {
-        if(strcmp(s_entries[i].key, key) == 0) return &s_entries[i];
+    for(int i = 0; i < *count; i++) {
+        if(strcmp(table[i].key, key) == 0) return &table[i];
     }
-    if(s_count >= UI_MOCK_MAX_ENTRIES) return NULL;
-    mock_entry_t * slot = &s_entries[s_count++];
+    if(*count >= UI_MOCK_MAX_ENTRIES) return NULL;
+    mock_entry_t * slot = &table[(*count)++];
     size_t len = strlen(key);
     memcpy(slot->key, key, len + 1);
     return slot;
@@ -232,7 +232,6 @@ static int parse_json_number(const char ** pp, double * out_num, char * out_str,
 
 int ui_mock_load_file(const char * utf8_path)
 {
-    ui_mock_clear();
     if(!utf8_path || !utf8_path[0]) return -1;
 
     FILE * f = lvglui_fopen_utf8(utf8_path, L"rb");
@@ -248,6 +247,9 @@ int ui_mock_load_file(const char * utf8_path)
     for(;;) {
         if(size == cap) {
             if(cap >= UI_MOCK_MAX_FILE_BYTES) {
+                /* Accept files of exact UI_MOCK_MAX_FILE_BYTES (1 MiB). */
+                int extra = fgetc(f);
+                if(extra == EOF && !ferror(f)) break;
                 free(buf);
                 fclose(f);
                 return -1;
@@ -282,6 +284,15 @@ int ui_mock_load_file(const char * utf8_path)
     }
     buf[size] = '\0';
 
+    /* Parse completely into a temporary table and commit atomically only on
+     * success so a broken file never wipes previously loaded mock data. */
+    mock_entry_t * next_entries = (mock_entry_t *)calloc(UI_MOCK_MAX_ENTRIES, sizeof(mock_entry_t));
+    if(!next_entries) {
+        free(buf);
+        return -1;
+    }
+    int next_count = 0;
+
     const char * p = buf;
     /* Strip optional UTF-8 BOM. */
     if(size >= 3 && (unsigned char)p[0] == 0xEFu && (unsigned char)p[1] == 0xBBu && (unsigned char)p[2] == 0xBFu) {
@@ -297,8 +308,7 @@ int ui_mock_load_file(const char * utf8_path)
         p++;
         skip_ws(&p);
         if(*p != '\0') goto fail;
-        free(buf);
-        return 0;
+        goto commit;
     }
 
     for(;;) {
@@ -338,7 +348,7 @@ int ui_mock_load_file(const char * utf8_path)
             goto fail;
         }
 
-        mock_entry_t * slot = get_or_alloc_entry(key);
+        mock_entry_t * slot = get_or_alloc_entry(next_entries, &next_count, key);
         if(!slot) goto fail;
         slot->type = temp.type;
         slot->num_val = temp.num_val;
@@ -362,11 +372,21 @@ int ui_mock_load_file(const char * utf8_path)
     skip_ws(&p);
     if(*p != '\0') goto fail;
 
+commit:
+    if(next_count > 0) {
+        memcpy(s_entries, next_entries, (size_t)next_count * sizeof(mock_entry_t));
+    }
+    if(next_count < UI_MOCK_MAX_ENTRIES) {
+        memset(s_entries + next_count, 0,
+               (size_t)(UI_MOCK_MAX_ENTRIES - next_count) * sizeof(mock_entry_t));
+    }
+    s_count = next_count;
+    free(next_entries);
     free(buf);
     return 0;
 
 fail:
-    ui_mock_clear();
+    free(next_entries);
     free(buf);
     return -1;
 }

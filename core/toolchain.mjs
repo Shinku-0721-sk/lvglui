@@ -696,8 +696,30 @@ function findInIdfTools(name, roots, exists, platform = process.platform) {
   return null;
 }
 
-function findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform = process.platform }) {
+function findBuildToolInDir(dir, name, exists, platform = process.platform) {
+  if (typeof dir !== 'string' || dir.trim() === '') return null;
+  const exe = platform === 'win32' ? `${name}.exe` : name;
+  for (const rel of [['bin', exe], [exe]]) {
+    const candidate = joinForPlatform(platform, dir, ...rel);
+    if (safeExists(exists, candidate)) return candidate;
+  }
+  return null;
+}
+
+function findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform = process.platform, compilerPath = null }) {
   const roots = idfToolsRoots(root, env);
+  const tryCompilerAndLocalDirs = () => {
+    if (typeof compilerPath === 'string' && compilerPath.trim() !== '') {
+      const exe = platform === 'win32' ? `${item}.exe` : item;
+      const sibling = joinForPlatform(platform, dirnameForPlatform(platform, compilerPath), exe);
+      if (safeExists(exists, sibling)) return { path: sibling, source: 'local-toolchain' };
+    }
+    for (const { dir } of listLocalToolchainDirs(env, platform)) {
+      const hit = findBuildToolInDir(dir, item, exists, platform);
+      if (hit) return { path: hit, source: 'local-toolchain' };
+    }
+    return null;
+  };
   if (platform !== 'win32') {
     const onPath = findOnPath(item, exists, run, env, platform);
     if (onPath) return { path: onPath, source: 'path' };
@@ -706,7 +728,8 @@ function findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform =
       if (safeExists(exists, candidate)) return { path: candidate, source: 'common' };
     }
     const fromIdf = findInIdfTools(item, roots, exists, platform);
-    return fromIdf ? { path: fromIdf, source: 'idf-tools' } : null;
+    if (fromIdf) return { path: fromIdf, source: 'idf-tools' };
+    return tryCompilerAndLocalDirs();
   }
   const idfFirst = preferIdf === true
     || (typeof env?.IDF_TOOLS_PATH === 'string' && env.IDF_TOOLS_PATH.trim() !== '');
@@ -715,7 +738,8 @@ function findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform =
   const onPath = findOnPath(item, exists, run, env, platform);
   if (onPath) return { path: onPath, source: 'path' };
   if (!idfFirst) fromIdf = findInIdfTools(item, roots, exists, platform);
-  return fromIdf ? { path: fromIdf, source: 'idf-tools' } : null;
+  if (fromIdf) return { path: fromIdf, source: 'idf-tools' };
+  return tryCompilerAndLocalDirs();
 }
 
 function normalizedCachePath(value) {
@@ -1088,7 +1112,7 @@ export function findToolchain(options = {}) {
         }
         continue;
       }
-      const auto = findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform });
+      const auto = findBuildToolAuto(item, { root, env, exists, run, preferIdf, platform, compilerPath: cc });
       if (auto) {
         found[item] = auto.path;
         origins[item] = auto.source;

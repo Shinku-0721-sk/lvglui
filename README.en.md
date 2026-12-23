@@ -144,6 +144,7 @@ Once every assertion passes, call `render_ui({ allPages: true })` once to inspec
 
 | Command | Purpose |
 | --- | --- |
+| `setup` | One-command portable WinLibs MinGW-w64 GCC install on Windows (bundles CMake/Ninja), or detect tools on Linux/macOS |
 | `init` | Inject UI skeleton and `lvglui.json` (keeps existing `components/ui_port/` untouched) |
 | `render` | Build + advance frames + write PNG / `tree.json` / `meta.json` (default command) |
 | `preview` | Open live window (rebuild on save; left-click/long-press/drag sliders & lists, wheel scroll; `Enter`/`Tab`/`Shift+Tab`/`Backspace`/`Delete`/`Alt+Arrows` keypad, `Shift+Wheel`/`Shift+Left` encoder; drag title bar/RMB/MMB/`Alt+Left` to move; `PgUp/PgDn`, `←/→`, `1-9` for pages; `--shape round` bezel mask; `--topmost`; `--stop`) |
@@ -178,7 +179,7 @@ Once every assertion passes, call `render_ui({ allPages: true })` once to inspec
 
 **Environment variables &amp; shared cache**
 
-Shared build caches live under `%LOCALAPPDATA%\lvglui\cache\` by default (toolchain discovery cache, MSVC env snapshot, and cross-project precompiled `lvgl` static libraries keyed by content SHA-256, capped at 4 entries / 160 MB LRU):
+Shared build caches live under `%LOCALAPPDATA%\lvglui\cache\` on Windows, `~/.cache/lvglui/cache/` on Linux (respects `$XDG_CACHE_HOME`), and `~/Library/Caches/lvglui/cache/` on macOS by default (toolchain discovery cache, MSVC env snapshot, and cross-project precompiled `lvgl` static libraries keyed by content SHA-256, capped at 4 entries / 160 MB LRU):
 
 | Env var | Effect |
 | --- | --- |
@@ -221,7 +222,7 @@ You can also configure `toolchain`, `cc`, `vcvars`, `cmake`, and `ninja` under `
 
 | Symptom | Fix |
 | --- | --- |
-| Compiler / `cmake` / `ninja` not found | Extract portable `w64devkit` to `%LOCALAPPDATA%\lvglui\toolchains\w64devkit`, or set `LVGLUI_TOOLCHAIN` / `LVGLUI_CC` / `LVGLUI_CMAKE` |
+| Compiler / `cmake` / `ninja` not found | Run `node cli/lvglui.mjs setup` (add `--yes` on Windows to install WinLibs GCC automatically; Linux/macOS prints package-manager commands), or set `LVGLUI_TOOLCHAIN` / `LVGLUI_CC` / `LVGLUI_CMAKE` |
 | ESP-IDF not found or unsupported version | Check `idfPath` in `lvglui.json`, `.vscode/settings.json`, or `IDF_PATH`; requires ESP-IDF **5.x (≥ 5.0) or 6.x** |
 | `cannot determine display resolution` | Pass `--width/--height` or set `display` in `lvglui.json` |
 | Compile error or `undefined reference` | Check `<project>/.lvglui/build/build.log` and `diagnostics` from `render --json`; keep `ui_port_impl.c` in its own `components/ui_port/` component |
@@ -251,7 +252,7 @@ Architecture notes, module map, invariants, and maintainer guidelines are in [`d
 
 1. **Isolate hardware behind `ui_port`:** declare business APIs in `components/ui_port/include/ui_port.h`, implement firmware logic in `components/ui_port/ui_port_impl.c`, and put PC preview stubs inside `#ifdef LVGLUI_HOST` in `<uiDir>/src/ui_port_stub.c`. **Never** put `ui_port_impl.c` under `main/` (single-pass static-lib linking causes `undefined reference`).
 2. **Keep UI sources pure:** `.c` files under `<uiDir>` include only LVGL and UI headers (no `driver/`, `esp_`, or `freertos/`). Give interactive widgets names with `lv_obj_set_name()` so tree checks and `@name` gestures work reliably.
-3. **Current scope:** Windows 10/11 + ESP-IDF 5.x/6.x + LVGL 9.x + **16-bit RGB565**. It does not pull LVGL components or build display/touch BSPs. The live `preview` window supports left-click, long-press, slider/list dragging, and wheel scrolling (drag the title bar, right/middle button, or `Alt+Left` to move the window); scripted multi-step gestures and `@name` assertions run in headless `render`.
+3. **Current scope:** ESP-IDF 5.x/6.x + LVGL 9.x + **16-bit RGB565**. Headless build, render, gesture assertions, MCP, and browser live reload (`serve`) support Windows 10/11, Linux, and macOS; the native Win32 preview window (`preview.exe`) is Windows-only (use `lvglui serve` on Linux/macOS). It does not pull LVGL components or build display/touch BSPs. The live `preview` window supports left-click, long-press, slider/list dragging, and wheel scrolling (drag the title bar, right/middle button, or `Alt+Left` to move the window); scripted multi-step gestures and `@name` assertions run in headless `render`.
 4. **No flashing, no serial ports:** there is no `flash` command and no access to serial ports, eFuse, or partition tables — flashing firmware is always a manual step (`idf.py -p <PORT> flash`).
 
 ---

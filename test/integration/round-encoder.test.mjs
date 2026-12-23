@@ -161,11 +161,11 @@ int wmain(int argc, wchar_t **argv)
     int s0 = read_swatch(pixels);
 
     /* Encoder +1 focuses btn_two, press clicks it -> green (2). */
-    if(enc_ev(1, 0) != 0) return 7;
+    if(enc_ev(1, 0) != 1) return 7;
     tick(16);
-    if(enc_ev(0, 1) != 0) return 8;
+    if(enc_ev(0, 1) != 1) return 8;
     tick(33);
-    if(enc_ev(0, 0) != 0) return 9;
+    if(enc_ev(0, 0) != 1) return 9;
     tick(33);
     int s1 = read_swatch(pixels);
 
@@ -179,9 +179,9 @@ int wmain(int argc, wchar_t **argv)
     int s2 = read_swatch(pixels);
 
     /* Encoder long press on btn_one -> yellow (3). */
-    if(enc_ev(0, 1) != 0) return 13;
+    if(enc_ev(0, 1) != 1) return 13;
     for(int elapsed = 0; elapsed < 660; elapsed += 33) tick(33);
-    if(enc_ev(0, 0) != 0) return 14;
+    if(enc_ev(0, 0) != 1) return 14;
     tick(33);
     int s3 = read_swatch(pixels);
 

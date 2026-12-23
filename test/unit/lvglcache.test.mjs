@@ -439,7 +439,7 @@ test('LVGLUI_NO_CACHE=1 disables reading and writing the LVGL cache', (t) => {
   assert.equal(storeLvglCache('b'.repeat(64), sourceLib, {}, { env: noCacheEnv }).ok, false);
 
   const mock = makeMockRun(fx);
-  const build = buildHost(fx.ctx, { run: mock.run, env: noCacheEnv });
+  const build = buildHost(fx.ctx, { run: mock.run, env: noCacheEnv, platform: 'win32' });
   assert.equal(build.ok, true, build.stderr);
   assert.equal(build.lvglCache.status, 'disabled');
   assert.equal(readConfiguredPrebuiltLvgl(fx.buildDir), '');
@@ -457,7 +457,7 @@ test('CMakeEntries includes LVGLUI_PREBUILT_LVGL and changing it clears stale CM
   );
 
   // Configure with prebuilt path in CMakeCache.txt.
-  const first = writeBuildScript(fx.ctx, { prebuiltLvgl: fakeLib });
+  const first = writeBuildScript(fx.ctx, { prebuiltLvgl: fakeLib, platform: 'win32' });
   const cacheEntries = fs.readFileSync(first.cacheScript, 'utf8').trim().split('\n').map((line) => {
     const match = line.match(/^set\((\w+) "(.*)" CACHE (\w+) ""\)$/);
     return `${match[1]}:${match[3]}=${match[2]}`;
@@ -468,12 +468,12 @@ test('CMakeEntries includes LVGLUI_PREBUILT_LVGL and changing it clears stale CM
 
   // Legacy writeBuildScript(ctx) preserves an existing valid prebuilt path so
   // CLI `build` / MCP `build_ui` do not wipe a warm prebuilt cache.
-  const preserved = writeBuildScript(fx.ctx);
+  const preserved = writeBuildScript(fx.ctx, { platform: 'win32' });
   assert.equal(preserved.cacheCleared, false);
   assert.equal(fs.existsSync(path.join(fx.buildDir, 'CMakeCache.txt')), true);
 
   // Explicitly switching LVGLUI_PREBUILT_LVGL to "" clears the stale cache.
-  const cleared = writeBuildScript(fx.ctx, { prebuiltLvgl: '' });
+  const cleared = writeBuildScript(fx.ctx, { prebuiltLvgl: '', platform: 'win32' });
   assert.equal(cleared.cacheCleared, true);
   assert.equal(fs.existsSync(path.join(fx.buildDir, 'CMakeCache.txt')), false);
   assert.equal(fs.existsSync(path.join(fx.buildDir, 'build.ninja')), false);
@@ -484,7 +484,7 @@ test('buildHost publishes on miss, hits on project B, keeps warm local builds, a
 
   // 1. Project A cold build (miss) publishes lvgl.lib into the shared cache.
   const mockA = makeMockRun(fx, { libBytes: 'compiled-lvgl-v1' });
-  const buildA = buildHost(fx.ctx, { run: mockA.run, env: fx.env });
+  const buildA = buildHost(fx.ctx, { run: mockA.run, env: fx.env, platform: 'win32' });
   assert.equal(buildA.ok, true, buildA.stderr);
   assert.equal(buildA.lvglCache.status, 'miss');
   assert.ok(buildA.lvglCache.key);
@@ -492,7 +492,7 @@ test('buildHost publishes on miss, hits on project B, keeps warm local builds, a
 
   // 2. Project A warm local rebuild skips cache lookup and does not reconfigure.
   const mockAWarm = makeMockRun(fx);
-  const buildAWarm = buildHost(fx.ctx, { run: mockAWarm.run, env: fx.env });
+  const buildAWarm = buildHost(fx.ctx, { run: mockAWarm.run, env: fx.env, platform: 'win32' });
   assert.equal(buildAWarm.ok, true, buildAWarm.stderr);
   assert.equal(buildAWarm.lvglCache.status, 'warm-local');
   assert.equal(mockAWarm.configureCalls().length, 0);
@@ -518,7 +518,7 @@ test('buildHost publishes on miss, hits on project B, keeps warm local builds, a
   };
 
   const mockB = makeMockRun(fx);
-  const buildB = buildHost(ctxB, { run: mockB.run, env: fx.env });
+  const buildB = buildHost(ctxB, { run: mockB.run, env: fx.env, platform: 'win32' });
   assert.equal(buildB.ok, true, buildB.stderr);
   assert.equal(buildB.lvglCache.status, 'hit');
   assert.equal(buildB.lvglCache.key, buildA.lvglCache.key);
@@ -583,7 +583,7 @@ test('buildHost publishes on miss, hits on project B, keeps warm local builds, a
       return null;
     },
   });
-  const buildC = buildHost(ctxC, { run: mockC.run, env: fx.env });
+  const buildC = buildHost(ctxC, { run: mockC.run, env: fx.env, platform: 'win32' });
   assert.equal(buildC.ok, true, buildC.stderr);
   assert.equal(buildC.lvglCache.status, 'fallback');
   assert.equal(buildC.lvglCache.path, null);
@@ -627,7 +627,7 @@ test('LVGL cache key matches across directories and rewritten mtimeMs, hitting s
   assert.equal(keyB.payload.lvglSourcesCount, keyA.payload.lvglSourcesCount);
 
   const mockA = makeMockRun(fx, { libBytes: 'compiled-lvgl-copy-a' });
-  const buildA = buildHost(fx.ctx, { run: mockA.run, env: fx.env });
+  const buildA = buildHost(fx.ctx, { run: mockA.run, env: fx.env, platform: 'win32' });
   assert.equal(buildA.ok, true, buildA.stderr);
   assert.equal(buildA.lvglCache.status, 'miss');
 
@@ -652,7 +652,7 @@ test('LVGL cache key matches across directories and rewritten mtimeMs, hitting s
   };
 
   const mockB = makeMockRun(fx);
-  const buildB = buildHost(ctxB, { run: mockB.run, env: fx.env });
+  const buildB = buildHost(ctxB, { run: mockB.run, env: fx.env, platform: 'win32' });
   assert.equal(buildB.ok, true, buildB.stderr);
   assert.equal(buildB.lvglCache.status, 'hit');
   assert.equal(buildB.lvglCache.key, buildA.lvglCache.key);
@@ -733,4 +733,24 @@ test('materializeLvglCacheLib creates a stable local file immune to global delet
   fs.rmSync(src, { force: true });
   assert.equal(fs.existsSync(first.path), true);
   assert.equal(fs.readFileSync(first.path, 'utf8'), '!<arch>\nhello-lvgl-a');
+});
+
+test('LVGL cache key separates architectures (x64 vs arm64) and build.mjs passes host arch for non-MSVC', (t) => {
+  const fx = makeFixture(t);
+  const opts = { env: fx.env, compilerEnv: fx.compilerEnv };
+  const fakeCc = path.join(fx.base, 'gcc');
+  fs.writeFileSync(fakeCc, 'fake-gcc');
+  const keyX64 = computeLvglCacheKey(keyInputs(fx, {
+    toolchainKind: 'gcc', cc: fakeCc, ccVersion: '16.2.0', vcvars: '', arch: 'x64',
+  }), opts);
+  const keyArm64 = computeLvglCacheKey(keyInputs(fx, {
+    toolchainKind: 'gcc', cc: fakeCc, ccVersion: '16.2.0', vcvars: '', arch: 'arm64',
+  }), opts);
+  assert.ok(keyX64 && keyArm64);
+  assert.notEqual(keyX64.key, keyArm64.key);
+  assert.equal(keyX64.payload.compiler.arch, 'x64');
+  assert.equal(keyArm64.payload.compiler.arch, 'arm64');
+
+  const buildSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../../core/build.mjs'), 'utf8');
+  assert.match(buildSrc, /arch:\s*isMsvc\s*\?\s*'x64'\s*:\s*process\.arch/);
 });

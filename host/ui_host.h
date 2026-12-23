@@ -98,7 +98,9 @@ enum {
 
 /* Live preview keypad and encoder events (lazily created on first use, bound
  * to lv_group_get_default() before dispatch). Edge transitions read immediately
- * so fast taps/turns are never dropped. Return 0 on success, -1 on failure. */
+ * so fast taps/turns are never dropped. ui_key_event returns 0 on success, -1
+ * on failure. ui_encoder_event returns 1 when consumed by a non-empty default
+ * group, 0 when no focusable group exists, or -1 on failure. */
 UI_EXPORT int         ui_key_event(uint32_t key, int pressed);
 UI_EXPORT int         ui_encoder_event(int diff, int pressed);
 

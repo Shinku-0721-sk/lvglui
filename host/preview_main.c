@@ -92,7 +92,10 @@ static int     g_watch_count;
 static wchar_t g_mock_file[PATH_CAP];  /* --mock-file: JSON KV overrides   */
 static char    g_mock_file_utf8[PATH_CAP];
 static unsigned long long g_mock_stamp;
+static unsigned long long g_mock_pending_stamp;
 static int     g_mock_stamp_valid;
+static int     g_mock_change_pending;
+static DWORD   g_mock_change_tick;
 static unsigned g_live_seq;
 
 /* rebuild acceleration: one captured VS environment, then plain cmake */
@@ -1090,6 +1093,7 @@ static int load_ui(void)
     if(g_mock_file[0]) {
         g_mock_stamp = mock_stamp();
         g_mock_stamp_valid = 1;
+        g_mock_change_pending = 0;
     }
     InvalidateRect(g_hwnd, NULL, FALSE);
     return 0;
@@ -1352,25 +1356,30 @@ static void finish_build(void)
     }
 }
 
-static void reload_mock(void)
+static int reload_mock(void)
 {
-    if(!g_mock_file_utf8[0] || !g_dll || !p_mock_load || !p_attach || !p_detach) return;
+    if(!g_mock_file_utf8[0] || !g_dll || !p_mock_load || !p_attach || !p_detach) return -1;
     printf("[host] mock file changed, reloading data (no rebuild)\n");
+    /* Parse into ui_mock's temporary table before tearing down the live UI:
+     * a partial/locked save keeps both existing mock data and the visible UI
+     * intact and lets poll_files retry on the next tick. */
+    if(p_mock_load(g_mock_file_utf8) != 0) {
+        printf("[host] mock reload failed; keeping previous data (will retry)\n");
+        return -1;
+    }
     release_pointer();
     release_inputs();
     p_detach();
-    if(p_mock_load(g_mock_file_utf8) != 0) {
-        printf("[host] mock reload failed; keeping defaults\n");
-    }
     if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
     if(p_attach(g_w, g_h) != 0) {
         printf("[host] ui_attach failed after mock reload\n");
         set_title(L"mock reload failed");
-        return;
+        return -1;
     }
     log_memory();
     refresh_now(g_hwnd);
     set_title(L"ready");
+    return 0;
 }
 
 static void poll_files(void)
@@ -1428,10 +1437,24 @@ static void poll_files(void)
         if(!g_mock_stamp_valid) {
             g_mock_stamp = mstamp;
             g_mock_stamp_valid = 1;
+            g_mock_change_pending = 0;
         }
         else if(mstamp != g_mock_stamp) {
-            g_mock_stamp = mstamp;
-            reload_mock();
+            DWORD mtick = GetTickCount();
+            if(!g_mock_change_pending || mstamp != g_mock_pending_stamp) {
+                g_mock_change_pending = 1;
+                g_mock_pending_stamp = mstamp;
+                g_mock_change_tick = mtick;
+            }
+            else if(mtick - g_mock_change_tick >= DEBOUNCE_MS) {
+                g_mock_change_pending = 0;
+                if(reload_mock() == 0) {
+                    g_mock_stamp = mstamp;
+                }
+            }
+        }
+        else {
+            g_mock_change_pending = 0;
         }
     }
 }
@@ -1705,9 +1728,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if((wp & MK_SHIFT) && p_encoder) {
                 int step_dir = notches > 0 ? 1 : -1;
                 int count = notches > 0 ? notches : -notches;
-                for(int i = 0; i < count; i++) p_encoder(step_dir, 0);
-                refresh_now(hwnd);
-                return 0;
+                int consumed = 0;
+                for(int i = 0; i < count; i++) {
+                    if(p_encoder(step_dir, 0) > 0) consumed = 1;
+                }
+                if(consumed) {
+                    refresh_now(hwnd);
+                    return 0;
+                }
             }
             pt.x = (short)LOWORD(lp);
             pt.y = (short)HIWORD(lp);

@@ -19,10 +19,13 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 import { defaultToolchainsDir } from './platform.mjs';
 import { clearToolchainCache, findToolchain } from './toolchain.mjs';
+
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
 
 // Pinned official release verified from GitHub Releases API digest and official
 // `.sha256` sidecar asset:
@@ -140,8 +143,59 @@ function defaultConfirm(promptText) {
   });
 }
 
-async function downloadAndHash(url, destFile, fetchImpl) {
-  const response = await fetchImpl(url, { redirect: 'follow' });
+function resolveTarCommand(platform, env) {
+  if (platform === 'win32') {
+    const sysRoot = nonEmpty(env?.SystemRoot) || 'C:\\Windows';
+    const sysTar = path.win32.join(sysRoot, 'System32', 'tar.exe');
+    try {
+      if (fs.existsSync(sysTar)) return sysTar;
+    } catch {
+      // Fall back to tar on PATH.
+    }
+  }
+  return 'tar';
+}
+
+function isTarGzArchive(filePath) {
+  const lower = String(filePath ?? '').toLowerCase();
+  return lower.endsWith('.tar.gz') || lower.endsWith('.tgz');
+}
+
+function validateArchiveEntries(stdout) {
+  const lines = String(stdout ?? '').split(/\r?\n/);
+  const entries = [];
+  for (const raw of lines) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    entries.push(entry);
+    if (entry.startsWith('/') || entry.startsWith('\\')) {
+      return { ok: false, reason: `不安全的绝对路径条目: ${entry}` };
+    }
+    if (/^[A-Za-z]:/.test(entry)) {
+      return { ok: false, reason: `不安全的盘符路径条目: ${entry}` };
+    }
+    if (entry.split(/[\\/]+/).includes('..')) {
+      return { ok: false, reason: `不安全的上级目录逃逸条目: ${entry}` };
+    }
+  }
+  if (entries.length === 0) {
+    return { ok: false, reason: '归档内容为空或无法列出条目' };
+  }
+  return { ok: true, entries };
+}
+
+async function downloadAndHash(url, destFile, fetchImpl, timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS) {
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_DOWNLOAD_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(ms);
+  let response;
+  try {
+    response = await fetchImpl(url, { redirect: 'follow', signal });
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.code === 'ABORT_ERR') {
+      throw new Error(`下载超时（${ms}ms）: ${url}`);
+    }
+    throw error;
+  }
   if (!response || !response.ok) {
     const status = response ? `${response.status} ${response.statusText ?? ''}`.trim() : 'no response';
     throw new Error(`下载失败（HTTP ${status}）: ${url}`);
@@ -152,28 +206,27 @@ async function downloadAndHash(url, destFile, fetchImpl) {
 
   const hash = createHash('sha256');
   let bytes = 0;
-
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(destFile);
-    const body = typeof response.body.getReader === 'function'
-      ? Readable.fromWeb(response.body)
-      : response.body;
-
-    const fail = (err) => {
-      out.destroy();
-      reject(err);
-    };
-
-    body.on('data', (chunk) => {
+  const hasher = new Transform({
+    transform(chunk, _enc, cb) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       hash.update(buf);
       bytes += buf.length;
-    });
-    body.on('error', fail);
-    out.on('error', fail);
-    out.on('finish', resolve);
-    body.pipe(out);
+      cb(null, buf);
+    },
   });
+  const body = typeof response.body.getReader === 'function'
+    ? Readable.fromWeb(response.body)
+    : response.body;
+  const out = fs.createWriteStream(destFile);
+
+  try {
+    await pipeline(body, hasher, out, { signal });
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.code === 'ABORT_ERR') {
+      throw new Error(`下载超时（${ms}ms）: ${url}`);
+    }
+    throw error;
+  }
 
   return { sha256: hash.digest('hex').toLowerCase(), bytes };
 }
@@ -413,8 +466,11 @@ export async function setupToolchain(options = {}) {
     fs.mkdirSync(extractDir, { recursive: true });
 
     let downloaded;
+    const downloadTimeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_DOWNLOAD_TIMEOUT_MS;
     try {
-      downloaded = await downloadAndHash(spec.url, archiveFile, fetchImpl);
+      downloaded = await downloadAndHash(spec.url, archiveFile, fetchImpl, downloadTimeoutMs);
     } catch (e) {
       return {
         ok: false,
@@ -440,7 +496,42 @@ export async function setupToolchain(options = {}) {
       };
     }
 
-    const tarRes = run('tar', ['-xf', archiveFile, '-C', extractDir], {
+    const tarCmd = resolveTarCommand(platform, env);
+    const isTgz = isTarGzArchive(archiveFile);
+    const listArgs = isTgz ? ['-tzf', archiveFile] : ['-tf', archiveFile];
+    const listRes = run(tarCmd, listArgs, {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    if (listRes?.error || listRes?.status !== 0) {
+      const detail = listRes?.error
+        ? listRes.error.message
+        : (String(listRes?.stderr ?? '').trim() || `exit ${listRes?.status ?? '?'}`);
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'extract',
+        platform,
+        plan: spec,
+        message: `归档校验失败（${tarCmd} ${listArgs[0]}）：${detail}`,
+      };
+    }
+    const validatedEntries = validateArchiveEntries(listRes.stdout);
+    if (!validatedEntries.ok) {
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'extract',
+        platform,
+        plan: spec,
+        message: `拒绝解压（检测到路径逃逸风险）：${validatedEntries.reason}`,
+      };
+    }
+
+    const extractArgs = isTgz
+      ? ['-xzf', archiveFile, '-C', extractDir]
+      : ['-xf', archiveFile, '-C', extractDir];
+    const tarRes = run(tarCmd, extractArgs, {
       encoding: 'utf8',
       windowsHide: true,
     });
@@ -454,7 +545,7 @@ export async function setupToolchain(options = {}) {
         stage: 'extract',
         platform,
         plan: spec,
-        message: `解压失败（tar -xf）：${detail}`,
+        message: `解压失败（${tarCmd} ${extractArgs[0]}）：${detail}`,
       };
     }
 
@@ -467,6 +558,33 @@ export async function setupToolchain(options = {}) {
         platform,
         plan: spec,
         message: `解压完成但未找到预期的编译器二进制：${spec.verifyBin}`,
+      };
+    }
+
+    let realExtract;
+    let realRoot;
+    try {
+      realExtract = fs.realpathSync(extractDir);
+      realRoot = fs.realpathSync(extractedRoot);
+    } catch (e) {
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'verify',
+        platform,
+        plan: spec,
+        message: `校验解压路径失败：${e.message}`,
+      };
+    }
+    const relToExtract = path.relative(realExtract, realRoot);
+    if (relToExtract.startsWith('..') || path.isAbsolute(relToExtract)) {
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'verify',
+        platform,
+        plan: spec,
+        message: `解压目录越界，已拒绝安装：${extractedRoot}`,
       };
     }
 

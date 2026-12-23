@@ -80,7 +80,7 @@ function validToolchain(value) {
   };
 }
 
-function resolveToolchain(ctx) {
+function resolveToolchain(ctx, platform = process.platform) {
   const current = validToolchain(ctx.toolchain);
   if (current) return { ok: true, toolchain: current };
 
@@ -91,6 +91,7 @@ function resolveToolchain(ctx) {
       config: ctx.config,
       idf: ctx.idf,
       env: process.env,
+      platform,
     });
   } catch (e) {
     return { ok: false, message: `toolchain discovery failed: ${e.message}` };
@@ -304,7 +305,7 @@ export function previewProject(ctx, options = {}) {
     );
   }
 
-  const resolved = resolveToolchain(ctx);
+  const resolved = resolveToolchain(ctx, platform);
   const toolchain = resolved.ok ? resolved.toolchain : null;
 
   const buildDir = path.resolve(ctx.buildDir);
@@ -362,7 +363,7 @@ export function previewProject(ctx, options = {}) {
     if (!toolchain) {
       if (!hadExe || !hadDll) return failure('toolchain', resolved.message, args);
     } else {
-      const build = buildHost({ ...ctx, buildDir, toolchain }, { targets });
+      const build = buildHost({ ...ctx, buildDir, toolchain }, { targets, platform });
       if (!build.ok) {
         const detail = text(build.stderr).trim();
         const label = needExe ? 'preview.exe' : 'ui.dll';

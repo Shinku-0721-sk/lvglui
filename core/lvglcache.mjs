@@ -214,8 +214,8 @@ export function resolveClPath(options = {}) {
   }
   const pathValue = getEnvValue(options.compilerEnv, 'PATH') || getEnvValue(options.env, 'PATH');
   if (!pathValue) return null;
-  const sep = process.platform === 'win32' ? ';' : path.delimiter;
-  const exe = process.platform === 'win32' ? 'cl.exe' : 'cl';
+  const sep = ';';
+  const exe = 'cl.exe';
   for (const rawEntry of pathValue.split(sep)) {
     const dir = rawEntry.trim().replace(/^"(.*)"$/, '$1');
     if (!dir) continue;

@@ -209,7 +209,7 @@ test('previewArgs passes the toolchain fast-rebuild flags per backend', () => {
   assert.equal(partial.includes('--fast-build'), false);
 });
 
-test('previewProject reports a failed spawn without an unhandled error', async () => {
+test('previewProject reports a failed spawn without an unhandled error', { skip: process.platform !== 'win32' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-preview-spawn-'));
   const buildDir = path.join(dir, 'build');
   const uiDir = path.join(dir, 'ui');
@@ -225,7 +225,7 @@ test('previewProject reports a failed spawn without an unhandled error', async (
   const originalError = console.error;
   console.error = (...parts) => logged.push(parts.join(' '));
   try {
-    const result = previewProject(ctx);
+    const result = previewProject(ctx, { platform: 'win32' });
 
     assert.equal(result.ok, false);
     assert.equal(result.pid, null);
@@ -283,7 +283,7 @@ test('previewProject triggers ui.dll rebuild when ui.dll is missing or stale (P0
 
   try {
     // 1. Missing ui.dll must attempt to build ui.dll (not skip to spawn).
-    const missing = previewProject(baseCtx);
+    const missing = previewProject(baseCtx, { platform: 'win32' });
     assert.equal(missing.ok, false);
     assert.equal(missing.error.stage, 'build');
     assert.match(missing.error.message, /ui\.dll build failed/);
@@ -296,7 +296,7 @@ test('previewProject triggers ui.dll rebuild when ui.dll is missing or stale (P0
     const origError = console.error;
     console.error = (...parts) => logged.push(parts.join(' '));
     try {
-      const stale = previewProject(baseCtx);
+      const stale = previewProject(baseCtx, { platform: 'win32' });
       // Falls back to spawn after warning when old ui.dll exists on disk.
       assert.ok(logged.some((line) => line.includes('ui.dll 重建失败')), JSON.stringify(logged));
       assert.equal(stale.error?.stage, 'spawn');
@@ -307,7 +307,7 @@ test('previewProject triggers ui.dll rebuild when ui.dll is missing or stale (P0
     // 3. Fresh ui.dll + fresh preview.exe must skip buildHost completely.
     fs.rmSync(path.join(buildDir, 'build.log'), { force: true });
     fs.utimesSync(dllPath, newTime, newTime);
-    const fresh = previewProject(baseCtx);
+    const fresh = previewProject(baseCtx, { platform: 'win32' });
     assert.equal(fresh.error?.stage, 'spawn');
     assert.equal(fs.existsSync(path.join(buildDir, 'build.log')), false);
   } finally {

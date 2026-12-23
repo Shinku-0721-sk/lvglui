@@ -49,7 +49,7 @@ function planCtx(buildDir) {
 
 const NOT_FOUND = { status: 1, stdout: '', stderr: '' };
 
-test('uses explicit config paths first', () => {
+test('uses explicit config paths first', { skip: process.platform !== 'win32' }, () => {
   const r = findToolchain({
     root: 'D:/p',
     config: {
@@ -72,7 +72,7 @@ test('uses explicit config paths first', () => {
   assert.deepEqual(r.problems, []);
 });
 
-test('an explicitly configured missing path is a problem and does not fall back', (t) => {
+test('an explicitly configured missing path is a problem and does not fall back', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const tools = fakeTools(base);
   const missing = path.join(base, 'missing', 'cmake.exe');
@@ -94,7 +94,7 @@ test('an explicitly configured missing path is a problem and does not fall back'
   assert.match(r.problems[0], /does not exist/);
 });
 
-test('env overrides explicit config paths for vcvars, cmake, and ninja (P1-6a)', (t) => {
+test('env overrides explicit config paths for vcvars, cmake, and ninja (P1-6a)', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const cfgTools = fakeTools(path.join(base, 'cfg'));
   const envTools = fakeTools(path.join(base, 'env'));
@@ -119,7 +119,7 @@ test('env overrides explicit config paths for vcvars, cmake, and ninja (P1-6a)',
   assert.deepEqual([r.vcvars, r.cmake, r.ninja], [envTools.vcvars, envTools.cmake, envTools.ninja]);
 });
 
-test('env paths win when config has no build paths', (t) => {
+test('env paths win when config has no build paths', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const tools = fakeTools(base);
   const r = findToolchain({
@@ -137,7 +137,7 @@ test('env paths win when config has no build paths', (t) => {
   assert.deepEqual([r.vcvars, r.cmake, r.ninja], [tools.vcvars, tools.cmake, tools.ninja]);
 });
 
-test('relative config paths are resolved against root', (t) => {
+test('relative config paths are resolved against root', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   touch(path.join(base, 'tools', 'vcvars64.bat'));
   touch(path.join(base, 'tools', 'cmake.exe'));
@@ -156,7 +156,7 @@ test('relative config paths are resolved against root', (t) => {
   assert.equal(r.ninja, path.join(base, 'tools', 'ninja.exe'));
 });
 
-test('relative env paths are resolved against root', (t) => {
+test('relative env paths are resolved against root', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   touch(path.join(base, 'bin', 'vcvars64.bat'));
   touch(path.join(base, 'bin', 'cmake.exe'));
@@ -176,7 +176,7 @@ test('relative env paths are resolved against root', (t) => {
   assert.equal(r.source, 'env');
 });
 
-test('discovers cmake and ninja through where.exe', (t) => {
+test('discovers cmake and ninja through where.exe', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const tools = fakeTools(base);
   const calls = [];
@@ -199,7 +199,7 @@ test('discovers cmake and ninja through where.exe', (t) => {
   assert.deepEqual(calls, [['where.exe', 'cmake'], ['where.exe', 'ninja']]);
 });
 
-test('discovers vcvars through vswhere', (t) => {
+test('discovers vcvars through vswhere', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const programFiles = path.join(base, 'Program Files');
   const vswhere = touch(path.join(programFiles, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe'));
@@ -234,7 +234,7 @@ test('discovers vcvars through vswhere', (t) => {
   ]);
 });
 
-test('discovers vcvars through VCINSTALLDIR before vswhere', (t) => {
+test('discovers vcvars through VCINSTALLDIR before vswhere', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const vcInstall = path.join(base, 'VC');
   const vcvars = touch(path.join(vcInstall, 'Auxiliary', 'Build', 'vcvars64.bat'));
@@ -255,7 +255,7 @@ test('discovers vcvars through VCINSTALLDIR before vswhere', (t) => {
   assert.equal(ran, false, 'vswhere must not run when VCINSTALLDIR already works');
 });
 
-test('discovers the newest cmake and ninja under IDF tools roots', (t) => {
+test('discovers the newest cmake and ninja under IDF tools roots', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const toolsRoot = path.join(base, 'tools');
   const cmakeNew = touch(path.join(toolsRoot, 'cmake', '4.0.3', 'bin', 'cmake.exe'));
@@ -275,7 +275,7 @@ test('discovers the newest cmake and ninja under IDF tools roots', (t) => {
   assert.equal(r.source, 'mixed');
 });
 
-test('reports mixed when the three tools come from different origins', (t) => {
+test('reports mixed when the three tools come from different origins', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const tools = fakeTools(base);
   const r = findToolchain({
@@ -294,6 +294,7 @@ test('missing every tool yields ok:false with one problem per item', (t) => {
     root: base,
     config: {},
     env: {},
+    platform: 'win32',
     exists: () => false,
     run: () => NOT_FOUND,
   });
@@ -322,9 +323,9 @@ test('never throws when exists/run throw', (t) => {
   assert.equal(r.problems.length, 3);
 });
 
-test('writes a quoted build script and cache for plan-style paths', (t) => {
+test('writes a quoted build script and cache for plan-style paths', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-build-');
-  const r = writeBuildScript(planCtx(buildDir));
+  const r = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
   const script = fs.readFileSync(r.script, 'utf8');
   const cache = fs.readFileSync(r.cacheScript, 'utf8');
 
@@ -354,7 +355,7 @@ test('writes the port include dir into the cache when the project has one', (t) 
 
 test('cache sets all seventeen variables with the exact values', (t) => {
   const buildDir = tempDir(t, 'lvglui-cache-');
-  const r = writeBuildScript(planCtx(buildDir));
+  const r = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
   const cache = fs.readFileSync(r.cacheScript, 'utf8');
   const confDir = buildDir.replace(/\\/g, '/');
   const expected = `${[
@@ -379,9 +380,9 @@ test('cache sets all seventeen variables with the exact values', (t) => {
   assert.equal(cache, expected);
 });
 
-test('build.cmd has the exact command sequence with backslash paths', (t) => {
+test('build.cmd has the exact command sequence with backslash paths', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-script-');
-  const r = writeBuildScript(planCtx(buildDir));
+  const r = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
   const script = fs.readFileSync(r.script, 'utf8');
   const winBuild = buildDir.replace(/\//g, '\\');
   const winCache = path.join(buildDir, 'lvglui.cmake').replace(/\//g, '\\');
@@ -404,7 +405,7 @@ test('build.cmd has the exact command sequence with backslash paths', (t) => {
   assert.equal(script, expected);
 });
 
-test('build.cmd keeps vcvars probe noise out of stderr unless vcvars fails', (t) => {
+test('build.cmd keeps vcvars probe noise out of stderr unless vcvars fails', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-script-noise-');
   const script = fs.readFileSync(writeBuildScript(planCtx(buildDir)).script, 'utf8');
 
@@ -420,7 +421,7 @@ test('build.cmd keeps vcvars probe noise out of stderr unless vcvars fails', (t)
   assert.match(script, /  type ".*\\tmp\\vcvars\.log"\r\n  exit \/b 1/);
 });
 
-test('quotes paths that contain spaces', (t) => {
+test('quotes paths that contain spaces', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui space ');
   const ctx = {
     ...planCtx(buildDir),
@@ -475,9 +476,9 @@ test('writeBuildScript names each missing required field', (t) => {
   }
 });
 
-test('returns absolute, existing script paths', (t) => {
+test('returns absolute, existing script paths', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-paths-');
-  const r = writeBuildScript(planCtx(buildDir));
+  const r = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
   assert.equal(r.script, path.join(buildDir, 'build.cmd'));
   assert.equal(r.cacheScript, path.join(buildDir, 'lvglui.cmake'));
   assert.equal(fs.existsSync(r.script), true);
@@ -502,7 +503,7 @@ test('writeBuildScript throws on missing lvgl directory and toolchain tool', (t)
   assert.throws(() => writeBuildScript(noVcvars), /vcvars/i);
 });
 
-test('buildHost runs the generated script and writes build.log', (t) => {
+test('buildHost runs the generated script and writes build.log', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-host-');
   const ctx = planCtx(buildDir);
   const calls = [];
@@ -530,7 +531,7 @@ test('buildHost runs the generated script and writes build.log', (t) => {
   assert.match(log, /building/);
 });
 
-test('buildHost returns ok:false for a failed build and still logs stdout and stderr', (t) => {
+test('buildHost returns ok:false for a failed build and still logs stdout and stderr', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-host-');
   const r = buildHost(planCtx(buildDir), {
     run: () => ({ status: 1, stdout: 'compiling\n', stderr: 'error C2065\n' }),
@@ -549,6 +550,7 @@ test('buildHost returns ok:false for a failed build and still logs stdout and st
 test('buildHost separates stdout and stderr in build.log', (t) => {
   const buildDir = tempDir(t, 'lvglui-host-');
   const r = buildHost(planCtx(buildDir), {
+    platform: 'win32',
     run: () => ({ status: 1, stdout: 'out', stderr: 'err' }),
   });
   assert.equal(r.ok, false);
@@ -560,6 +562,7 @@ test('buildHost returns logPath:null when build.log cannot be written', (t) => {
   const buildDir = tempDir(t, 'lvglui-host-');
   fs.mkdirSync(path.join(buildDir, 'build.log'));
   const r = buildHost(planCtx(buildDir), {
+    platform: 'win32',
     run: () => ({ status: 0, stdout: 'built', stderr: '' }),
   });
   assert.equal(r.ok, true);
@@ -572,6 +575,7 @@ test('buildHost reports a deliberately missing cmake as a failed build with a lo
   const ctx = planCtx(buildDir);
   ctx.toolchain.cmake = path.join(buildDir, 'missing', 'cmake.exe');
   const r = buildHost(ctx, {
+    platform: 'win32',
     run: () => ({ status: 1, stdout: '', stderr: "'cmake' is not recognized\n" }),
   });
   assert.equal(r.ok, false);
@@ -605,6 +609,7 @@ test('buildHost generates lv_conf.h on a cold start before running the script', 
 
   let existedWhenScriptRan = false;
   const r = buildHost(ctx, {
+    platform: 'win32',
     run: () => {
       existedWhenScriptRan = fs.existsSync(ctx.lvConfPath);
       // A real vcvars probe can still write non-fatal noise on stderr.
@@ -663,6 +668,7 @@ test('buildErrors only reports stderr for a failed build', () => {
 test('buildHost never throws on a spawn error and logs the message', (t) => {
   const buildDir = tempDir(t, 'lvglui-host-');
   const r = buildHost(planCtx(buildDir), {
+    platform: 'win32',
     run: () => ({ error: new Error('spawn cmd.exe ENOENT'), status: null, stdout: '', stderr: '' }),
   });
   assert.equal(r.ok, false);
@@ -672,7 +678,7 @@ test('buildHost never throws on a spawn error and logs the message', (t) => {
   assert.match(log, /ENOENT/);
 });
 
-test('falls back to ProgramFiles when ProgramFiles(x86) has no vswhere', (t) => {
+test('falls back to ProgramFiles when ProgramFiles(x86) has no vswhere', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t);
   const pf86 = path.join(base, 'PF86');
   fs.mkdirSync(pf86);
@@ -720,7 +726,7 @@ test('clears a CMake cache produced by a different tool checkout', (t) => {
   );
   fs.writeFileSync(path.join(buildDir, 'lv_conf.h'), '/* keep */\n');
 
-  const r = writeBuildScript(planCtx(buildDir));
+  const r = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
 
   assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), false);
   assert.equal(fs.readFileSync(path.join(buildDir, 'lv_conf.h'), 'utf8'), '/* keep */\n');
@@ -756,11 +762,11 @@ function cacheTextFromScript(cacheScript) {
 
 test('keeps a CMake cache whose values all match the current context', (t) => {
   const buildDir = tempDir(t, 'lvglui-cache-fresh-');
-  const first = writeBuildScript(planCtx(buildDir));
+  const first = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
   fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cacheTextFromScript(first.cacheScript));
   fs.writeFileSync(path.join(buildDir, 'build.ninja'), '# keep\n');
 
-  writeBuildScript(planCtx(buildDir));
+  writeBuildScript(planCtx(buildDir), { platform: 'win32' });
 
   assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), true);
   assert.equal(fs.existsSync(path.join(buildDir, 'build.ninja')), true);
@@ -769,12 +775,12 @@ test('keeps a CMake cache whose values all match the current context', (t) => {
 test('clears a CMake cache when the resolution changed (LVGLUI_WIDTH/LVGLUI_HEIGHT)', (t) => {
   for (const [field, value] of [['width', 480], ['height', 240]]) {
     const buildDir = tempDir(t, `lvglui-stale-${field}-`);
-    const first = writeBuildScript(planCtx(buildDir));
+    const first = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
     fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cacheTextFromScript(first.cacheScript));
 
     const ctx = planCtx(buildDir);
     ctx.display = { ...ctx.display, [field]: value };
-    writeBuildScript(ctx);
+    writeBuildScript(ctx, { platform: 'win32' });
 
     assert.equal(
       fs.existsSync(path.join(buildDir, 'CMakeCache.txt')),
@@ -786,17 +792,17 @@ test('clears a CMake cache when the resolution changed (LVGLUI_WIDTH/LVGLUI_HEIG
 
 test('clears a CMake cache when LVGLUI_CONF_DIR (the build dir) changed', (t) => {
   const buildDir = tempDir(t, 'lvglui-stale-confd-');
-  const first = writeBuildScript(planCtx(buildDir));
+  const first = writeBuildScript(planCtx(buildDir), { platform: 'win32' });
   const cache = cacheTextFromScript(first.cacheScript)
     .replace(/^LVGLUI_CONF_DIR:PATH=.*$/m, 'LVGLUI_CONF_DIR:PATH=D:/old/build');
   fs.writeFileSync(path.join(buildDir, 'CMakeCache.txt'), cache);
 
-  writeBuildScript(planCtx(buildDir));
+  writeBuildScript(planCtx(buildDir), { platform: 'win32' });
 
   assert.equal(fs.existsSync(path.join(buildDir, 'CMakeCache.txt')), false);
 });
 
-test('build.cmd is UTF-8 without BOM and switches cmd.exe to code page 65001', (t) => {
+test('build.cmd is UTF-8 without BOM and switches cmd.exe to code page 65001', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-cn-');
   const ctx = {
     ...planCtx(buildDir),
@@ -833,7 +839,7 @@ test('build.cmd is UTF-8 without BOM and switches cmd.exe to code page 65001', (
   assert.ok(fs.statSync(r.script).mtimeMs < 2000, 'a repeat call must not rewrite build.cmd');
 });
 
-test('auto priority prefers gcc > clang > zig > msvc', (t) => {
+test('auto priority prefers gcc > clang > zig > msvc', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t, 'lvglui-prio-');
   const localAppData = path.join(base, 'local');
   const gcc = touch(path.join(localAppData, 'lvglui', 'toolchains', 'w64devkit', 'bin', 'gcc.exe'));
@@ -908,7 +914,7 @@ test('auto priority prefers gcc > clang > zig > msvc', (t) => {
   assert.equal(r4.vcvars, vcvars);
 });
 
-test('rejects xtensa/riscv cross-compilers, ESP-IDF esp-clang, and MSVC-target clang', (t) => {
+test('rejects xtensa/riscv cross-compilers, ESP-IDF esp-clang, and MSVC-target clang', { skip: process.platform !== 'win32' }, (t) => {
   const base = tempDir(t, 'lvglui-cross-');
   const xtensaGcc = touch(path.join(base, 'xtensa', 'bin', 'gcc.exe'));
   const riscvGcc = touch(path.join(base, 'riscv', 'bin', 'gcc.exe'));
@@ -963,7 +969,7 @@ test('rejects xtensa/riscv cross-compilers, ESP-IDF esp-clang, and MSVC-target c
   assert.equal(fallback.vcvars, vcvars);
 });
 
-test('non-MSVC writeBuildScript omits vcvars, writes zig wrappers, and clears stale cache on switch', (t) => {
+test('non-MSVC writeBuildScript omits vcvars, writes zig wrappers, and clears stale cache on switch', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-gcc-build-');
   const gccCtx = {
     ...planCtx(buildDir),
@@ -1031,7 +1037,7 @@ test('non-MSVC writeBuildScript omits vcvars, writes zig wrappers, and clears st
   assert.equal(zigArBuf.toString('utf8'), '@echo off\r\n@chcp 65001 >nul\r\n"C:\\zig\\zig.exe" ar %*\r\n');
 });
 
-test('non-MSVC buildHost spawns cmake and ninja directly without vcvars or cmd.exe', (t) => {
+test('non-MSVC buildHost spawns cmake and ninja directly without vcvars or cmd.exe', { skip: process.platform !== 'win32' }, (t) => {
   const buildDir = tempDir(t, 'lvglui-gcc-host-');
   const calls = [];
   const ctx = {

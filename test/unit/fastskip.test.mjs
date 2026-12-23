@@ -20,6 +20,7 @@ import {
 } from '../../core/buildstamp.mjs';
 import { renderProject } from '../../core/render.mjs';
 import { LAUNCHER_SOURCES } from '../../core/hostsources.mjs';
+import { shotExeName } from '../../core/platform.mjs';
 
 const OLD_MTIME = new Date(Date.now() - 60_000);
 
@@ -153,7 +154,7 @@ function prime(proj) {
   const cacheText = expectedCacheScript(proj.ctx);
   const cacheScript = path.join(proj.buildDir, 'lvglui.cmake');
   fs.writeFileSync(cacheScript, cacheText);
-  fs.writeFileSync(path.join(proj.buildDir, 'shot.exe'), 'fake-shot-binary');
+  fs.writeFileSync(path.join(proj.buildDir, shotExeName()), 'fake-shot-binary');
   freezeMtimes(proj.base);
   const startedAt = Date.now() - 10_000;
   writeBuildStamp(proj.ctx, proj.ctx, startedAt, { cacheText, cacheScriptPath: cacheScript });
@@ -200,8 +201,8 @@ const STALE_CASES = [
   }],
   ['edit sdkconfig', (p) => fs.appendFileSync(p.sdkconfig, 'CONFIG_LV_USE_GRID=y\n')],
   ['delete sdkconfig', (p) => fs.rmSync(p.sdkconfig)],
-  ['delete shot.exe', (p) => fs.rmSync(path.join(p.buildDir, 'shot.exe'))],
-  ['replace shot.exe', (p) => fs.writeFileSync(path.join(p.buildDir, 'shot.exe'), 'a different longer shot binary')],
+  ['delete shot binary', (p) => fs.rmSync(path.join(p.buildDir, shotExeName()))],
+  ['replace shot binary', (p) => fs.writeFileSync(path.join(p.buildDir, shotExeName()), 'a different longer shot binary')],
   ['modify lvglui.cmake on disk', (p) => fs.writeFileSync(p.cacheScript, 'set(WRONG "x")\n')],
   ['delete lvglui.cmake', (p) => fs.rmSync(p.cacheScript)],
   ['edit toolDir CMakeLists.txt', (p) => fs.appendFileSync(path.join(p.toolDir, 'CMakeLists.txt'), '# changed\n')],
@@ -267,8 +268,9 @@ test('renderProject skips buildHost on a fresh stamp, but forceRebuild/stale inp
   const stale = renderProject(project.ctx, { frames: 1 });
   assert.equal(stale.ok, false);
   assert.equal(stale.error?.stage, 'build', JSON.stringify(stale.error));
-  assert.ok(stale.buildMs > 0);
+  assert.ok(stale.buildMs >= 0);
   assert.equal(fs.existsSync(logPath), true, 'stale fingerprint must reach buildHost');
+  assert.ok(fs.readFileSync(logPath, 'utf8').length > 0, 'stale build must write build.log');
 
   // Re-prime, then forceRebuild:true must build even with a fresh fingerprint.
   const project2 = prime(makeSkipProject(t, tempDir(t), 'force-proj'));
@@ -277,8 +279,9 @@ test('renderProject skips buildHost on a fresh stamp, but forceRebuild/stale inp
   const forced = renderProject(project2.ctx, { frames: 1, forceRebuild: true });
   assert.equal(forced.ok, false);
   assert.equal(forced.error?.stage, 'build', JSON.stringify(forced.error));
-  assert.ok(forced.buildMs > 0, 'forceRebuild must run buildHost');
+  assert.ok(forced.buildMs >= 0, 'forceRebuild must run buildHost');
   assert.equal(fs.existsSync(log2), true);
+  assert.ok(fs.readFileSync(log2, 'utf8').length > 0, 'forceRebuild must write build.log');
 
   // rebuild:false never touches buildHost for an existing shot.exe.
   const project3 = prime(makeSkipProject(t, tempDir(t), 'nobuild-proj'));

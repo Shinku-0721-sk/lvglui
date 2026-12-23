@@ -306,7 +306,7 @@ const TOOLS = [
       '编译并渲染界面为 PNG 图片，同时返回控件树（含可滚动容器的 scrollX/scrollY 偏移）和元数据。' +
       '改完 .c 再调一次，看图再改。同一份源码、同一配置下像素确定。' +
       '默认按源码/配置指纹智能增量编译（零改动直接复用已有 shot.exe）；' +
-      '可用 taps 点击，或用 gestures 执行 5 种手势：tap、longpress、swipe、drag、wait。',
+      '可用 taps 点击，或用 gestures 执行 7 种手势：tap、longpress、swipe、drag、wait、key、enc。',
     inputSchema: {
       type: 'object',
       properties: {

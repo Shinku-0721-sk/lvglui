@@ -59,6 +59,7 @@ typedef int (*fn_attach)(int, int);
 typedef int (*fn_tick)(uint32_t);
 typedef const void *(*fn_pixels)(int *, int *, uint32_t *);
 typedef void (*fn_detach)(void);
+typedef int (*fn_enc)(int, int);
 typedef int (*fn_mock_load)(const char *);
 typedef void (*fn_mock_clear)(void);
 
@@ -82,7 +83,7 @@ static int swatch_class(fn_pixels pixels, int x, int y)
 
 int wmain(int argc, wchar_t **argv)
 {
-    if(argc < 3) return 2;
+    if(argc < 6) return 2;
     HMODULE dll = LoadLibraryW(argv[1]);
     if(!dll) return 3;
 
@@ -105,12 +106,18 @@ int wmain(int argc, wchar_t **argv)
     fn_tick tick = (fn_tick)GetProcAddress(dll, "ui_tick");
     fn_pixels pixels = (fn_pixels)GetProcAddress(dll, "ui_pixels");
     fn_detach detach = (fn_detach)GetProcAddress(dll, "ui_detach");
+    fn_enc enc_ev = (fn_enc)GetProcAddress(dll, "ui_encoder_event");
     fn_mock_load mock_load = (fn_mock_load)GetProcAddress(dll, "ui_mock_load_file");
     fn_mock_clear mock_clear = (fn_mock_clear)GetProcAddress(dll, "ui_mock_clear");
 
     char utf8_path[4096];
-    int n = WideCharToMultiByte(CP_UTF8, 0, argv[2], -1, utf8_path, sizeof(utf8_path), NULL, NULL);
-    if(n <= 0) return 5;
+    char bad_path[4096];
+    char exact_1m_path[4096];
+    char over_1m_path[4096];
+    if(WideCharToMultiByte(CP_UTF8, 0, argv[2], -1, utf8_path, sizeof(utf8_path), NULL, NULL) <= 0) return 5;
+    if(WideCharToMultiByte(CP_UTF8, 0, argv[3], -1, bad_path, sizeof(bad_path), NULL, NULL) <= 0) return 5;
+    if(WideCharToMultiByte(CP_UTF8, 0, argv[4], -1, exact_1m_path, sizeof(exact_1m_path), NULL, NULL) <= 0) return 5;
+    if(WideCharToMultiByte(CP_UTF8, 0, argv[5], -1, over_1m_path, sizeof(over_1m_path), NULL, NULL) <= 0) return 5;
 
     /* 1. Load UTF-8/Chinese mock file before ui_attach -> ALARM, offline, -40.5C. */
     if(mock_load(utf8_path) != 0) {
@@ -122,9 +129,24 @@ int wmain(int argc, wchar_t **argv)
     int m_online = swatch_class(pixels, 24, 300);
     int m_temp = swatch_class(pixels, 48, 300);
     int m_status = swatch_class(pixels, 72, 300);
+    /* No default group in mock-data UI -> encoder must return 0 (unconsumed). */
+    int enc_nogrp = enc_ev(1, 0);
     detach();
 
-    /* 2. Clear mock -> re-attach reads defaults (online=green, temp=green, status=green). */
+    /* 2. Atomic rollback: broken JSON must fail AND preserve prior mock table. */
+    if(mock_load(bad_path) == 0) return 10;
+    if(attach(240, 320) != 0) return 11;
+    tick(33);
+    int r_online = swatch_class(pixels, 24, 300);
+    int r_temp = swatch_class(pixels, 48, 300);
+    int r_status = swatch_class(pixels, 72, 300);
+    detach();
+
+    /* 3. Exact 1 MiB valid JSON must succeed; 1 MiB + 1 byte must be rejected. */
+    if(mock_load(exact_1m_path) != 0) return 12;
+    if(mock_load(over_1m_path) == 0) return 13;
+
+    /* 4. Clear mock -> re-attach reads defaults (online=green, temp=green, status=green). */
     mock_clear();
     if(attach(240, 320) != 0) return 8;
     tick(33);
@@ -134,9 +156,12 @@ int wmain(int argc, wchar_t **argv)
     detach();
 
     FreeLibrary(dll);
-    printf("OK exports=17 mock=%d,%d,%d default=%d,%d,%d\\n",
-           m_online, m_temp, m_status, d_online, d_temp, d_status);
+    printf("OK exports=17 mock=%d,%d,%d rollback=%d,%d,%d enc0=%d default=%d,%d,%d\\n",
+           m_online, m_temp, m_status, r_online, r_temp, r_status, enc_nogrp,
+           d_online, d_temp, d_status);
     return (m_online == 1 && m_temp == 3 && m_status == 1
+         && r_online == 1 && r_temp == 3 && r_status == 1
+         && enc_nogrp == 0
          && d_online == 2 && d_temp == 2 && d_status == 2) ? 0 : 9;
 }
 `;
@@ -300,12 +325,18 @@ test('runtime mock data switches UI states with zero rebuild (buildMs === 0) and
     const previewExe = path.join(ctx.buildDir, 'preview.exe');
     checkNoMinGwDllDeps(tc, [dllPath, previewExe, shotExe]);
 
+    const exact1mPath = path.join(tmpDir, 'exact-1m.json');
+    const over1mPath = path.join(tmpDir, 'over-1m.json');
+    const baseJson = '{"temp":10}';
+    fs.writeFileSync(exact1mPath, `${baseJson}${' '.repeat(1048576 - baseJson.length)}`, 'ascii');
+    fs.writeFileSync(over1mPath, `${baseJson}${' '.repeat(1048577 - baseJson.length)}`, 'ascii');
+
     const probeC = path.join(tmpDir, 'probe.c');
     const probeExe = path.join(tmpDir, 'probe.exe');
     fs.writeFileSync(probeC, PROBE_C, 'ascii');
     compileProbe(tc, probeC, probeExe, tmpDir);
 
-    const probeRun = spawnSync(probeExe, [dllPath, chineseMockPath], {
+    const probeRun = spawnSync(probeExe, [dllPath, chineseMockPath, badMockPath, exact1mPath, over1mPath], {
       cwd: tmpDir,
       env: cleanEnv,
       encoding: 'utf8',
@@ -314,7 +345,7 @@ test('runtime mock data switches UI states with zero rebuild (buildMs === 0) and
     });
     assert.equal(probeRun.status, 0, `mock probe failed:\nstdout: ${probeRun.stdout}\nstderr: ${probeRun.stderr}`);
     const lastLine = String(probeRun.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
-    assert.equal(lastLine, 'OK exports=17 mock=1,3,1 default=2,2,2');
+    assert.equal(lastLine, 'OK exports=17 mock=1,3,1 rollback=1,3,1 enc0=0 default=2,2,2');
   }
 
   const defExports = fs.readFileSync(path.resolve(import.meta.dirname, '../../host/ui.def'), 'utf8')

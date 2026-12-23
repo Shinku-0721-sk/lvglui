@@ -751,7 +751,7 @@ export function buildHost(ctx, options = {}) {
 
   const isMsvc = baseValues.toolchainKind === 'msvc';
   let snapshot = null;
-  if (isMsvc && process.platform === 'win32') {
+  if (isMsvc && platform === 'win32') {
     snapshot = resolveVcvarsEnv(baseValues.vcvars, {
       env,
       run: injectedRun ?? undefined,
@@ -803,7 +803,7 @@ export function buildHost(ctx, options = {}) {
         ccVersion: baseValues.ccVersion,
         vcvars: baseValues.vcvars,
         buildType: baseValues.buildType,
-        arch: 'x64',
+        arch: isMsvc ? 'x64' : process.arch,
         freetype: baseValues.freetype,
         freetypeDir: baseValues.freetypeDir,
       }, {
