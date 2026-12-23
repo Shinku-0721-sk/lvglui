@@ -74,7 +74,7 @@ description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面
    - `tree` 的 `name/cls/x/y/w/h/text/value` 用来核对布局和文字；`absX/absY` 是相对屏幕的绝对坐标（`x/y` 相对父容器）；可滚动容器另有 `scrollX`/`scrollY` 偏移，用来确认拖拽/滑动是否真的滚动了容器；
    - 图片用来看溢出、对齐、颜色、中文是否正确；
    - 有编译错误先按 `diagnostics` 第一条修，不要猜 LVGL API；
-   - `warnings` 里的 `[clip] ...` 表示内容超出自身盒子或落在不滚动/不 overflow 的父容器外，先调布局再交付；`artifact.sha256` 是本次截图的指纹，比较时只认它，不要拿 out 目录里旧文件猜；
+   - `warnings` 里的自动静态诊断会直接在无图模式下一次报出五类问题：`[clip]`（越界/裁剪）、`[low-contrast]`（基于 RGB565 帧缓冲采样的低对比度隐形文字，WCAG < 2.5）、`[overlap]`（同级语义/交互控件意外重叠）、`[tiny-target]`（可点击热区 < 20×20px）与 `[duplicate-name]`（同屏可见控件重复 `@name`），并在 `meta.json.warnings` 与 `render_ui` 返回中稳定透传（即使 `includeImage: false` + `treeMode: "none"`）；先修完告警再交付；`artifact.sha256` 是本次截图的指纹，比较时只认它，不要拿 out 目录里旧文件猜；
    - 同时看 `memory.lvgl`（`usedPct`/`maxUsed`）和 `budget`，别为了观感把堆吃超；
    - `--frames` 每帧推进 33 ms：70 帧≈2.3 s，足以看到 1 s 定时器的第二次触发；验证周期刷新就多跑几帧，不要只看默认 12 帧的首屏。
 8. 改完再 render，直到截图合理；最后报告改了哪些文件、截图路径、剩余 warning。

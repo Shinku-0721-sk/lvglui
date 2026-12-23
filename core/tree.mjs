@@ -151,6 +151,227 @@ export function clipWarnings(compact, { tolerance = 1, limit = 20 } = {}) {
   return out;
 }
 
+const HEX_COLOR_RE = /^#([0-9a-fA-F]{6})$/;
+const COMPOSITE_PARENTS = new Set([
+  'tabview', 'tileview', 'dropdown', 'roller', 'spinner',
+  'bar', 'slider', 'arc', 'switch', 'chart', 'scale',
+  'keyboard', 'calendar', 'msgbox',
+]);
+const OVERLAP_SEMANTIC_TYPES = new Set([
+  'button', 'btn', 'switch', 'slider', 'checkbox', 'dropdown',
+  'textarea', 'roller', 'arc', 'bar', 'image', 'img', 'led',
+]);
+const TINY_TARGET_TYPES = new Set([
+  'button', 'btn', 'imagebutton', 'imgbtn', 'checkbox', 'dropdown', 'obj',
+]);
+
+function parseHexRgb(hex) {
+  if (typeof hex !== 'string') return null;
+  const match = HEX_COLOR_RE.exec(hex);
+  if (!match) return null;
+  const value = Number.parseInt(match[1], 16);
+  return [(value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff];
+}
+
+function relativeLuminance(rgb) {
+  const lin = (channel) => {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+}
+
+/**
+ * WCAG 2.x contrast ratio between two `#rrggbb` colors (1.0 to 21.0).
+ * @returns {number|null} null when either input is not a valid `#rrggbb` color
+ */
+export function contrastRatio(fgHex, bgHex) {
+  const fg = parseHexRgb(fgHex);
+  const bg = parseHexRgb(bgHex);
+  if (!fg || !bg) return null;
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function nodeClassName(node) {
+  if (typeof node.cls === 'string' && node.cls.length > 0) return node.cls;
+  if (typeof node.type === 'string' && node.type.length > 0) return node.type;
+  return '';
+}
+
+function normalizedType(node) {
+  const raw = nodeClassName(node).toLowerCase();
+  return raw.startsWith('lv_') ? raw.slice(3) : raw;
+}
+
+function formatNodeRef(node, maxText = 24) {
+  const cls = nodeClassName(node) || 'widget';
+  if (typeof node.name === 'string' && node.name.length > 0) {
+    return `${cls} "@${node.name}"`;
+  }
+  if (typeof node.text === 'string' && node.text.length > 0) {
+    return `${cls} "${truncateText(node.text, maxText)}"`;
+  }
+  return cls;
+}
+
+function nodeBox(node) {
+  const x0 = Number(node.absX);
+  const y0 = Number(node.absY);
+  const w = Number(node.w);
+  const h = Number(node.h);
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(w) || !Number.isFinite(h)) {
+    return null;
+  }
+  if (w <= 0 || h <= 0) return null;
+  return { x0, y0, x1: x0 + w, y1: y0 + h, w, h, area: w * h };
+}
+
+function isBoxOnScreen(box, rootBox) {
+  if (!rootBox) return true;
+  return Math.min(box.x1, rootBox.x1) > Math.max(box.x0, rootBox.x0)
+    && Math.min(box.y1, rootBox.y1) > Math.max(box.y0, rootBox.y0);
+}
+
+function isOverlapParticipant(node) {
+  if (typeof node.text === 'string' && node.text.length > 0) return true;
+  if (node.clickable === true) return true;
+  return OVERLAP_SEMANTIC_TYPES.has(normalizedType(node));
+}
+
+/**
+ * Full static visual & layout diagnostics over the raw widget tree.
+ *
+ * Runs five deterministic checks (each bounded to `limit` warnings):
+ *   - `[clip]`           content larger than box or outside a non-scrolling parent
+ *   - `[low-contrast]`   visible non-empty label with WCAG ratio < `contrastThreshold`
+ *   - `[overlap]`        overlapping visible semantic/interactive sibling widgets
+ *   - `[tiny-target]`    clickable target smaller than `minTarget`x`minTarget`px
+ *   - `[duplicate-name]` duplicate `@name` across visible widgets on the same screen
+ *
+ * @returns {string[]} human-readable warnings
+ */
+export function treeWarnings(tree, {
+  tolerance = 1,
+  limit = 20,
+  contrastThreshold = 2.5,
+  minTarget = 20,
+  minOverlapArea = 16,
+  minOverlapRatio = 0.2,
+} = {}) {
+  const root = sourceRoot(tree);
+  if (!isObject(root)) return [];
+
+  const out = clipWarnings(root, { tolerance, limit });
+  const lowContrast = [];
+  const overlaps = [];
+  const tinyTargets = [];
+  const nameCounts = new Map();
+  const rootBox = nodeBox(root);
+
+  const pushBounded = (bucket, message) => {
+    if (bucket.length < limit) bucket.push(message);
+  };
+
+  const walk = (node, ancestorHidden) => {
+    if (!isObject(node)) return;
+    const isHidden = ancestorHidden || node.hidden === true;
+    if (isHidden) return;
+
+    const kind = normalizedType(node);
+    const hasName = typeof node.name === 'string' && node.name.length > 0;
+    const hasText = typeof node.text === 'string' && node.text.length > 0;
+    const box = nodeBox(node);
+
+    if (hasName) {
+      nameCounts.set(node.name, (nameCounts.get(node.name) ?? 0) + 1);
+    }
+
+    if (kind === 'label' && hasText && typeof node.textColor === 'string' && typeof node.bgColor === 'string') {
+      const ratio = contrastRatio(node.textColor, node.bgColor);
+      if (ratio !== null && ratio < contrastThreshold) {
+        pushBounded(
+          lowContrast,
+          `[low-contrast] ${formatNodeRef(node)}: ${node.textColor.toLowerCase()} on ${node.bgColor.toLowerCase()} `
+            + `(contrast ${ratio.toFixed(2)} < ${contrastThreshold})`,
+        );
+      }
+    }
+
+    if (node.clickable === true && TINY_TARGET_TYPES.has(kind) && box
+        && (box.w < minTarget || box.h < minTarget)) {
+      pushBounded(
+        tinyTargets,
+        `[tiny-target] ${formatNodeRef(node)}: clickable target is ${box.w}x${box.h}px (min ${minTarget}x${minTarget}px)`,
+      );
+    }
+
+    const children = Array.isArray(node.children) ? node.children : [];
+    if (!COMPOSITE_PARENTS.has(kind) && children.length > 1) {
+      const candidates = [];
+      for (const child of children) {
+        if (!isObject(child) || child.hidden === true) continue;
+        if (!isOverlapParticipant(child)) continue;
+        const cbox = nodeBox(child);
+        if (!cbox || !isBoxOnScreen(cbox, rootBox)) continue;
+        candidates.push({ node: child, box: cbox });
+      }
+      for (let i = 0; i < candidates.length; i++) {
+        for (let j = i + 1; j < candidates.length; j++) {
+          const a = candidates[i];
+          const b = candidates[j];
+          const ix0 = Math.max(a.box.x0, b.box.x0);
+          const iy0 = Math.max(a.box.y0, b.box.y0);
+          const ix1 = Math.min(a.box.x1, b.box.x1);
+          const iy1 = Math.min(a.box.y1, b.box.y1);
+          if (ix1 <= ix0 || iy1 <= iy0) continue;
+          const interArea = (ix1 - ix0) * (iy1 - iy0);
+          const minArea = Math.min(a.box.area, b.box.area);
+          const ratio = minArea > 0 ? interArea / minArea : 0;
+          if (interArea >= minOverlapArea && ratio > minOverlapRatio) {
+            pushBounded(
+              overlaps,
+              `[overlap] ${formatNodeRef(a.node)} and ${formatNodeRef(b.node)} overlap by `
+                + `${Math.round(ratio * 100)}% (${interArea}px²)`,
+            );
+          }
+        }
+      }
+    }
+
+    for (const child of children) walk(child, false);
+  };
+
+  walk(root, false);
+
+  const duplicates = [];
+  for (const name of [...nameCounts.keys()].sort()) {
+    const count = nameCounts.get(name);
+    if (count >= 2) {
+      pushBounded(
+        duplicates,
+        `[duplicate-name] "@${name}" appears ${count} times on screen; @name gestures may target the wrong widget`,
+      );
+    }
+  }
+
+  if (lowContrast.length >= limit) {
+    lowContrast.push(`[low-contrast] ... more low-contrast labels were not listed (limit ${limit})`);
+  }
+  if (overlaps.length >= limit) {
+    overlaps.push(`[overlap] ... more overlapping sibling pairs were not listed (limit ${limit})`);
+  }
+  if (tinyTargets.length >= limit) {
+    tinyTargets.push(`[tiny-target] ... more tiny clickable targets were not listed (limit ${limit})`);
+  }
+  if (duplicates.length >= limit) {
+    duplicates.push(`[duplicate-name] ... more duplicate names were not listed (limit ${limit})`);
+  }
+
+  return [...out, ...lowContrast, ...overlaps, ...tinyTargets, ...duplicates];
+}
+
 /**
  * Slim flat view of semantically meaningful widgets for low-token MCP replies.
  *

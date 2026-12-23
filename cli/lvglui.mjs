@@ -578,6 +578,9 @@ async function runRender(flags) {
     if (result.budget?.exceeded) {
       console.warn(`[lvglui] heap budget exceeded: ${result.memory.lvgl.usedPct}% > ${result.budget.heapPct}%`);
     }
+    for (const warning of result.diagnostics?.warnings ?? []) {
+      console.warn(`[lvglui] warning: ${warning}`);
+    }
   } else {
     reportRenderFailure(result);
   }

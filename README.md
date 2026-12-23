@@ -199,6 +199,7 @@ node cli/lvglui.mjs preview --project D:/my_project
   - `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `swipe:@<name>,<dir>[,<dur>][,<wait>]`（`dir`: `up|down|left|right`，`dur` 默认 200ms，保留惯性）
   - `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `drag:@<name>,<dir|pct%>[,<dur>][,<wait>]`（`dur` 默认 330ms，到达后按住 132ms 消惯性）
   - `wait:<dur>`（仅推进虚拟时钟，不碰虚拟指针）
+- **无图静态视觉/布局诊断**：`render` 与 MCP `render_ui` 会在完整 `tree.json` 上自动检查五类问题并写入 `meta.json.warnings`（即便 `includeImage: false`、`treeMode: "none"` 也照常返回）：越界裁剪（`[clip]`）、低对比度隐形文字（`[low-contrast]`，基于真实 RGB565 帧缓冲众数背景采样，WCAG < 2.5）、同级语义/交互控件重叠（`[overlap]`）、过小点击热区（`[tiny-target]`，< 20×20px）与同屏重复 `@name`（`[duplicate-name]`）。
 - **LVGL 堆监控**：`render` 与 `preview` 直接报告固件同一套 LVGL builtin 堆（`memory.lvgl` 的 `total`/`free`/`maxUsed`/`usedPct`/`fragPct`），不拿误导性的进程 RSS 充数；`allPages` 时取最坏页并附带 `perPage`。
 - **产物与一致性**：只写入 `<project>/.lvglui/build/` 和 `<project>/.lvglui/out/`；手势/点击产物通过私有 `.stage-*` 原子发布（`meta.json` 最后落盘），失败时保留上一版成功产物。更多内部架构细节见 [`docs/HANDOVER.md`](docs/HANDOVER.md)。
 

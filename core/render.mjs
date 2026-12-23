@@ -16,7 +16,7 @@ import { isBuildFresh } from './buildstamp.mjs';
 import { ensureLvConf } from './lvconf.mjs';
 import { findToolchain } from './toolchain.mjs';
 import { parseDiagnostics } from './diagnostics.mjs';
-import { readTree, compactTree, collectNames, clipWarnings } from './tree.mjs';
+import { readTree, compactTree, collectNames, treeWarnings } from './tree.mjs';
 import { buildStepDiffs } from './stepdiff.mjs';
 import { writeIfChanged, sha256File, readText } from './fsutil.mjs';
 import { encodeRgb565Png } from './png.mjs';
@@ -870,7 +870,7 @@ export function renderProject(ctx, options = {}) {
       const truncated = compact.truncated === true || rawTree.truncated === true;
       if (truncated) compact.truncated = true;
       const totalNodes = Number.isInteger(rawTree.nodes) ? rawTree.nodes : compact.nodes;
-      for (const warning of clipWarnings(compact)) {
+      for (const warning of treeWarnings(rawTree)) {
         warnings.push(`page ${JSON.stringify(name)}: ${warning}`);
       }
 
@@ -992,6 +992,7 @@ export function renderProject(ctx, options = {}) {
         errors: diagnostics.summary.errors,
         warnings: diagnostics.summary.warnings,
       },
+      warnings: diagnostics.warnings,
       at: new Date().toISOString(),
     };
     if (builtBecauseMissing) meta.builtBecauseMissing = true;
@@ -1133,7 +1134,7 @@ export function renderProject(ctx, options = {}) {
   // truncated (depth/node caps), and that fact must survive into the result.
   const treeTruncated = compact.truncated === true || rawTree.truncated === true;
   if (treeTruncated) compact.truncated = true;
-  for (const warning of clipWarnings(compact)) warnings.push(warning);
+  for (const warning of treeWarnings(rawTree)) warnings.push(warning);
   const names = collectNames(rawTree);
   const diagnostics = mergeWarnings(result.diagnostics, warnings);
   const totalNodes = Number.isInteger(rawTree.nodes) ? rawTree.nodes : compact.nodes;
@@ -1207,6 +1208,7 @@ export function renderProject(ctx, options = {}) {
       errors: diagnostics.summary.errors,
       warnings: diagnostics.summary.warnings,
     },
+    warnings: diagnostics.warnings,
     at: new Date().toISOString(),
   };
   if (builtBecauseMissing) meta.builtBecauseMissing = true;

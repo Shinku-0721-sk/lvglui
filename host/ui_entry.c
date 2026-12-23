@@ -128,13 +128,75 @@ static void json_string(FILE * f, const char * s)
 }
 
 /*
+ * 从当前 RGB565 帧缓冲 s_fb 中均匀采样最多 256 个像素，用 64 槽位频次表找众数
+ * 作为 label 背后的真实主背景色（跳过抗锯齿笔画像素，纯色/半透明/渐变背景都稳）。
+ */
+static bool sample_label_bg_rgb565(int x0, int y0, int x1, int y1,
+                                   uint8_t * out_r, uint8_t * out_g, uint8_t * out_b)
+{
+    if(!s_fb || s_width <= 0 || s_height <= 0) return false;
+    int cw = x1 - x0;
+    int ch = y1 - y0;
+    if(cw < 2 || ch < 2) return false;
+
+    int cols = cw < 16 ? cw : 16;
+    int rows = ch < 16 ? ch : 16;
+
+    enum { MAX_BUCKETS = 64 };
+    uint16_t vals[MAX_BUCKETS];
+    uint16_t counts[MAX_BUCKETS];
+    int n_buckets = 0;
+
+    const uint16_t * fb16 = (const uint16_t *)s_fb;
+    for(int r = 0; r < rows; r++) {
+        int y = y0 + ((2 * r + 1) * ch) / (2 * rows);
+        if(y < y0) y = y0;
+        if(y >= y1) y = y1 - 1;
+        const uint16_t * row_ptr = fb16 + (size_t)y * (size_t)s_width;
+        for(int c = 0; c < cols; c++) {
+            int x = x0 + ((2 * c + 1) * cw) / (2 * cols);
+            if(x < x0) x = x0;
+            if(x >= x1) x = x1 - 1;
+            uint16_t px = row_ptr[x];
+            int found = -1;
+            for(int b = 0; b < n_buckets; b++) {
+                if(vals[b] == px) {
+                    found = b;
+                    break;
+                }
+            }
+            if(found >= 0) {
+                counts[found]++;
+            }
+            else if(n_buckets < MAX_BUCKETS) {
+                vals[n_buckets] = px;
+                counts[n_buckets] = 1;
+                n_buckets++;
+            }
+        }
+    }
+
+    if(n_buckets == 0) return false;
+    int best = 0;
+    for(int b = 1; b < n_buckets; b++) {
+        if(counts[b] > counts[best]) best = b;
+    }
+    uint16_t p = vals[best];
+    *out_r = (uint8_t)(((p >> 11) & 31) * 255 / 31);
+    *out_g = (uint8_t)(((p >> 5) & 63) * 255 / 63);
+    *out_b = (uint8_t)((p & 31) * 255 / 31);
+    return true;
+}
+
+/*
  * 递归写一个节点。返回是否写入了内容：调用方只在实际写入的兄弟节点之间
  * 写逗号，这样深度/数量上限触发时不会留下悬空逗号。
  *
  * `truncated` 在任何一个子节点因为深度或数量上限被丢弃时置 true：宿主静默
  * 截断会让 core/render.mjs 误以为拿到的是完整树。
  */
-static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count, bool * truncated)
+static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count,
+                      bool * truncated, bool ancestor_hidden)
 {
     if(!obj) return false;
     if(depth > MAX_TREE_DEPTH || *count >= MAX_TREE_NODES) {
@@ -150,6 +212,8 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count, bool * t
     const char * obj_name = lv_obj_get_name(obj);
     if(obj_name) name = obj_name;
 #endif
+    bool self_hidden = lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    bool is_hidden = ancestor_hidden || self_hidden;
 
     fputs("{\"name\":", f);
     json_string(f, name);
@@ -165,7 +229,7 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count, bool * t
             (int)lv_obj_get_self_width(obj), (int)lv_obj_get_self_height(obj),
             lv_obj_has_flag(obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE) ? "true" : "false",
             lv_obj_has_flag(obj, LV_OBJ_FLAG_SCROLLABLE) ? "true" : "false",
-            lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) ? "true" : "false");
+            self_hidden ? "true" : "false");
     if(lv_obj_has_flag(obj, LV_OBJ_FLAG_CLICKABLE)) {
         fputs(",\"clickable\":true", f);
     }
@@ -181,6 +245,22 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count, bool * t
         if(!text) text = "";
         fputs(",\"text\":", f);
         json_string_n(f, text, utf8_limit(text, MAX_TEXT_BYTES));
+#if LV_USE_LABEL
+        if(!is_hidden && lv_obj_check_type(obj, &lv_label_class) && text[0] != '\0'
+           && s_fb != NULL && lv_obj_get_style_text_opa(obj, LV_PART_MAIN) >= 128) {
+            int x0 = (int)coords.x1 < 0 ? 0 : (int)coords.x1;
+            int y0 = (int)coords.y1 < 0 ? 0 : (int)coords.y1;
+            int x1 = (int)coords.x2 + 1 > s_width ? s_width : (int)coords.x2 + 1;
+            int y1 = (int)coords.y2 + 1 > s_height ? s_height : (int)coords.y2 + 1;
+            uint8_t bg_r = 0, bg_g = 0, bg_b = 0;
+            if(sample_label_bg_rgb565(x0, y0, x1, y1, &bg_r, &bg_g, &bg_b)) {
+                lv_color_t fg = lv_obj_get_style_text_color(obj, LV_PART_MAIN);
+                fprintf(f, ",\"textColor\":\"#%02x%02x%02x\",\"bgColor\":\"#%02x%02x%02x\"",
+                        (unsigned)fg.red, (unsigned)fg.green, (unsigned)fg.blue,
+                        (unsigned)bg_r, (unsigned)bg_g, (unsigned)bg_b);
+            }
+        }
+#endif
     }
     else if(strcmp(cls_name, "lv_slider") == 0 || strcmp(cls_name, "lv_bar") == 0) {
         fprintf(f, ",\"value\":%d", (int)lv_bar_get_value(obj));
@@ -208,7 +288,7 @@ static bool dump_node(FILE * f, lv_obj_t * obj, int depth, int * count, bool * t
         }
         if(!first) fputc(',', f);
         first = false;
-        dump_node(f, child, depth + 1, count, truncated);
+        dump_node(f, child, depth + 1, count, truncated, is_hidden);
     }
     fputs("]}", f);
     return true;
@@ -224,7 +304,7 @@ void ui_dump_tree(const char * path)
     bool truncated = false;
     fputs("{\"root\":", f);
     lv_obj_t * root = lv_screen_active();
-    if(root) dump_node(f, root, 0, &count, &truncated);
+    if(root) dump_node(f, root, 0, &count, &truncated, false);
     else fputs("null", f);
     fprintf(f, ",\"nodes\":%d,\"truncated\":%s}", count, truncated ? "true" : "false");
     fclose(f);
