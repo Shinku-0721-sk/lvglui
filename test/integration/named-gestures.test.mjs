@@ -12,14 +12,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 import { findToolchain } from '../../core/toolchain.mjs';
 import { ensureFixture, runCli } from './helpers/fixture.mjs';
 
 const fx = ensureFixture('named-gestures');
 const SKIP = fx.skip ?? false;
+const SERVER = path.resolve(import.meta.dirname, '../../cli/lvglui-mcp.mjs');
+const ROOT = path.resolve(import.meta.dirname, '../..');
 
 const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const readTree = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -290,4 +293,185 @@ test('named gestures: compiles and fails cleanly at runtime when LV_USE_OBJ_NAME
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+function startMcpServer() {
+  const child = spawn(process.execPath, [SERVER], {
+    cwd: ROOT,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const pending = new Map();
+  let nextId = 1;
+  let stderr = '';
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (msg && Object.prototype.hasOwnProperty.call(msg, 'id') && pending.has(msg.id)) {
+      const resolve = pending.get(msg.id);
+      pending.delete(msg.id);
+      resolve(msg);
+    }
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  return {
+    get stderr() {
+      return stderr;
+    },
+    request(method, params) {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`timeout waiting for ${method}; stderr=${stderr}`));
+        }, 180_000);
+        pending.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    },
+    close() {
+      child.stdin.end();
+      return new Promise((resolve) => child.once('exit', resolve));
+    },
+  };
+}
+
+test('MCP render_ui slim mode: includeImage=false, treeMode=interactive|none, stepDiffs and expect', {
+  skip: SKIP,
+  timeout: 15 * 60 * 1000,
+}, async () => {
+  const outDir = path.join(fx.outDir, 'named-mcp-slim');
+  const srv = startMcpServer();
+  try {
+    await srv.request('initialize', { protocolVersion: '2025-03-26', capabilities: {} });
+
+    // Single-call 5-step cross-page combo with no image, interactive tree, and full assertions.
+    const slim = await srv.request('tools/call', {
+      name: 'render_ui',
+      arguments: {
+        project: fx.projectDir,
+        outDir,
+        frames: 1,
+        rebuild: false,
+        includeImage: false,
+        treeMode: 'interactive',
+        gestures: [
+          { type: 'tap', target: '@btn_count' },
+          { type: 'tap', target: '@btn_goto_page2' },
+          { type: 'longpress', target: '@btn_reset', holdMs: 600 },
+          { type: 'drag', target: '@slider_val', percent: 20 },
+          { type: 'swipe', target: '@list_items', dir: 'up' },
+        ],
+        expect: [
+          { step: 1, target: '@lbl_count', text: '1', shaChanged: true },
+          { step: 2, target: '@btn_reset', exists: true },
+          { step: 3, target: '@lbl_reset', text: 'reset' },
+          { step: 4, target: '@slider_val', valueMin: 18, valueMax: 22 },
+          { step: 5, target: '@list_items', scrollYMin: 1 },
+        ],
+      },
+    });
+    assert.equal(slim.error, undefined, JSON.stringify(slim));
+    assert.equal(slim.result.isError, false, JSON.stringify(slim.result));
+    assert.equal(
+      slim.result.content.filter((part) => part.type === 'image').length,
+      0,
+      'includeImage=false must omit base64 image blocks',
+    );
+    const body = JSON.parse(slim.result.content.find((part) => part.type === 'text').text);
+    assert.equal(body.ok, true);
+    assert.ok(fs.existsSync(body.pngPath), 'PNG must still be written to disk');
+    assert.ok(fs.existsSync(body.treePath), 'tree.json must still be written to disk');
+    assert.equal(body.tree.mode, 'interactive');
+    assert.ok(Array.isArray(body.tree.nodes) && body.tree.nodes.length > 0);
+    // Disk tree.json keeps standard nested format.
+    const diskTree = readTree(body.treePath);
+    assert.ok(diskTree.root && Array.isArray(diskTree.root.children));
+
+    // Verify all 5 stepDiffs (including step 1 vs step 0 baseline).
+    assert.equal(body.stepDiffs.length, 5);
+    assert.deepEqual(body.meta.interaction.stepDiffs, body.stepDiffs);
+    assert.equal(body.stepDiffs[0].shaChanged, true);
+    assert.deepEqual(body.stepDiffs[0].changes, [
+      { target: '@lbl_count', field: 'text', from: '0', to: '1' },
+    ]);
+    assert.equal(body.stepDiffs[1].screenChanged, true);
+    assert.ok(body.stepDiffs[1].visibleTargets.includes('@btn_reset'));
+    assert.ok(body.stepDiffs[1].visibleTargets.includes('@slider_val'));
+    assert.deepEqual(body.stepDiffs[2].changes, [
+      { target: '@lbl_reset', field: 'text', from: 'ready', to: 'reset' },
+    ]);
+    assert.ok(
+      body.stepDiffs[3].changes.some((c) => c.target === '@slider_val' && c.field === 'value' && c.from === 80 && c.to <= 22 && c.to >= 18),
+      `expected slider_val value change in step 4: ${JSON.stringify(body.stepDiffs[3])}`,
+    );
+    assert.ok(
+      body.stepDiffs[4].changes.some((c) => c.target === '@list_items' && c.field === 'scrollY' && c.from === 0 && c.to > 0),
+      `expected list_items scrollY change in step 5: ${JSON.stringify(body.stepDiffs[4])}`,
+    );
+
+    assert.equal(body.assertions.ok, true);
+    assert.equal(body.assertions.passed, 5);
+    assert.equal(body.assertions.failed, 0);
+
+    // Intentionally failing assertion keeps render output intact and reports expected vs actual.
+    const failedAssert = await srv.request('tools/call', {
+      name: 'render_ui',
+      arguments: {
+        project: fx.projectDir,
+        outDir,
+        frames: 1,
+        rebuild: false,
+        includeImage: false,
+        treeMode: 'none',
+        gestures: [{ type: 'tap', target: '@btn_count' }],
+        expect: [{ step: 1, target: '@lbl_count', text: '999' }],
+      },
+    });
+    assert.equal(failedAssert.error, undefined);
+    assert.equal(failedAssert.result.isError, false);
+    const failBody = JSON.parse(failedAssert.result.content.find((part) => part.type === 'text').text);
+    assert.equal(failBody.ok, true);
+    assert.equal('tree' in failBody, false, 'treeMode=none must omit tree field');
+    assert.ok(failBody.treePath);
+    assert.equal(failBody.assertions.ok, false);
+    assert.equal(failBody.assertions.failed, 1);
+    assert.deepEqual(failBody.assertions.results[0].failures, [
+      { field: 'text', expected: '999', actual: '1' },
+    ]);
+
+    // Default includeImage (omitted) still returns an image block and compact tree.
+    const compat = await srv.request('tools/call', {
+      name: 'render_ui',
+      arguments: {
+        project: fx.projectDir,
+        outDir,
+        frames: 1,
+        rebuild: false,
+      },
+    });
+    assert.equal(compat.error, undefined);
+    assert.equal(compat.result.isError, false);
+    assert.equal(compat.result.content.filter((part) => part.type === 'image').length, 1);
+    const compatBody = JSON.parse(compat.result.content.find((part) => part.type === 'text').text);
+    assert.ok(compatBody.tree.root && Array.isArray(compatBody.tree.root.children));
+    // Record interactive vs compact JSON size savings in test output.
+    const compactBytes = Buffer.byteLength(JSON.stringify(compatBody.tree));
+    const interactiveBytes = Buffer.byteLength(JSON.stringify(body.tree));
+    assert.ok(interactiveBytes < compactBytes, `expected interactive (${interactiveBytes}) < compact (${compactBytes})`);
+  } finally {
+    await srv.close();
+  }
+  assert.equal(srv.stderr, '', `MCP server wrote to stderr:\n${srv.stderr}`);
 });

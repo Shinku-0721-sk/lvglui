@@ -47,7 +47,7 @@ test('top-level skills/lvglui/SKILL.md is the generic single source of truth', (
   for (const token of ['project', '--project', 'LVGLUI_PROJECT']) {
     assert.ok(body.includes(token), `cross-directory guidance token ${token} is missing`);
   }
-  for (const phrase of ['手势', 'longpress', 'ui_port', '业务边界']) {
+  for (const phrase of ['手势', 'longpress', 'ui_port', '业务边界', 'AI 极速调试三步法', 'includeImage', 'treeMode', 'stepDiffs', 'expect']) {
     assert.ok(body.includes(phrase), `core guidance section ${phrase} is missing`);
   }
 });
@@ -315,4 +315,34 @@ test('render_ui rebuild mapping: omitted = smart skip, true = force, false = no 
   const skipped = renderToolOptions({ project: 'D:/p', rebuild: false });
   assert.equal(skipped.rebuild, false);
   assert.equal(skipped.forceRebuild, false);
+});
+
+test('render_ui validates includeImage, treeMode and expect options', async () => {
+  for (const includeImage of ['false', 0, null]) {
+    const r = await callTool('render_ui', { includeImage });
+    assert.equal(r.isError, true, `includeImage=${JSON.stringify(includeImage)}`);
+    assert.match(toolBody(r).message, /includeImage/);
+  }
+  for (const treeMode of ['full', '', 123, null]) {
+    const r = await callTool('render_ui', { treeMode });
+    assert.equal(r.isError, true, `treeMode=${JSON.stringify(treeMode)}`);
+    assert.match(toolBody(r).message, /treeMode/);
+  }
+
+  // Empty expect array, empty condition, oversized list, step without gestures, out-of-range step.
+  const badCases = [
+    { expect: [] },
+    { expect: [{ target: '@btn_count' }] },
+    { expect: Array.from({ length: 65 }, () => ({ target: '@a', exists: true })) },
+    { expect: [{ step: 1, target: '@btn_count', exists: true }] },
+    {
+      gestures: [{ type: 'tap', target: '@btn_count' }],
+      expect: [{ step: 2, target: '@lbl_count', text: '1' }],
+    },
+  ];
+  for (const args of badCases) {
+    const r = await callTool('render_ui', args);
+    assert.equal(r.isError, true, `expected rejection for ${JSON.stringify(args)}`);
+    assert.match(toolBody(r).message, /expect/);
+  }
 });

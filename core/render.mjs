@@ -17,6 +17,7 @@ import { ensureLvConf } from './lvconf.mjs';
 import { findToolchain } from './toolchain.mjs';
 import { parseDiagnostics } from './diagnostics.mjs';
 import { readTree, compactTree, collectNames, clipWarnings } from './tree.mjs';
+import { buildStepDiffs } from './stepdiff.mjs';
 import { writeIfChanged, sha256File, readText } from './fsutil.mjs';
 import { encodeRgb565Png } from './png.mjs';
 import { fontStatus } from './font.mjs';
@@ -148,26 +149,46 @@ function stepRecord(step, number, atMs, artifacts, resolved = null) {
 function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
   const stepDir = path.join(outDir, 'taps');
   fs.mkdirSync(stepDir, { recursive: true });
+
+  // Read the optional step 0 baseline captured by shot.exe before step 1.
+  // Reusing an older shot.exe with --no-build simply leaves it null so Step 1
+  // falls back to shaChanged: null and an empty diff instead of failing.
+  let initialSnapshot = null;
+  const baselineTreeFile = path.join(scratch, '0.json');
+  const baselineRawFile = path.join(scratch, '0.bin');
+  const baselineTree = readTree(baselineTreeFile);
+  if (baselineTree && fs.existsSync(baselineRawFile)) {
+    const baselineRawSha = createHash('sha256').update(fs.readFileSync(baselineRawFile)).digest('hex');
+    initialSnapshot = { tree: baselineTree, rawSha256: baselineRawSha };
+  }
+
+  const stepSnapshots = [];
   let atMs = initialFrames * FRAME_MS;
   const stepsOut = steps.map((step, i) => {
     const stepNumber = i + 1;
     const png = `taps/step-${stepNumber}.png`;
     const tree = `taps/step-${stepNumber}.json`;
     const rawTree = path.join(scratch, `${stepNumber}.json`);
-    if (!readTree(rawTree)) {
+    const parsedTree = readTree(rawTree);
+    if (!parsedTree) {
       throw new Error(`step ${stepNumber} (${step.type}): widget tree missing or unreadable`);
     }
-    const frame = encodeRgb565Png(
-      fs.readFileSync(path.join(scratch, `${stepNumber}.bin`)),
-      geometry.width,
-      geometry.height,
-    );
+    const rawBuf = fs.readFileSync(path.join(scratch, `${stepNumber}.bin`));
+    const rawSha256 = createHash('sha256').update(rawBuf).digest('hex');
+    const frame = encodeRgb565Png(rawBuf, geometry.width, geometry.height);
     writePng(path.join(outDir, png), frame);
     fs.copyFileSync(rawTree, path.join(outDir, tree));
     const resolved = step.target !== undefined
       ? readStepCoords(path.join(scratch, `${stepNumber}.coord`))
       : null;
     const sha256 = createHash('sha256').update(frame).digest('hex');
+    stepSnapshots.push({
+      step: stepNumber,
+      gesture: step.type,
+      ...(step.target !== undefined ? { target: step.target } : {}),
+      tree: parsedTree,
+      rawSha256,
+    });
     const record = stepRecord(step, stepNumber, atMs, { png, tree, sha256 }, resolved);
     atMs = record.captureMs;
     return record;
@@ -176,7 +197,8 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
     const match = /^step-(\d+)\.(?:png|json)$/.exec(file);
     if (match && Number(match[1]) > steps.length) fs.rmSync(path.join(stepDir, file));
   }
-  return { initialFrames, frameMs: FRAME_MS, steps: stepsOut };
+  const stepDiffs = buildStepDiffs(initialSnapshot, stepSnapshots);
+  return { initialFrames, frameMs: FRAME_MS, steps: stepsOut, stepDiffs };
 }
 
 function emptyDiagnostics() {

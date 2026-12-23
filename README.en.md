@@ -366,41 +366,64 @@ Each step writes `taps/step-N.png` and `taps/step-N.json`. The normal `shot.png`
 
 A sequence is limited to 32 taps and 330000 ms of total wait. It cannot be combined with `--all-pages`. Recorded input doesn't guarantee a widget was hit or a callback ran; LVGL can also block input during screen transitions. The live `preview` window still does not accept mouse clicks or gestures, and `ui_port` state injection is not supported. If your cached `shot.exe` predates tap/gesture support, rebuild without `--no-build` (tap-only sequences still use the original protocol).
 
-#### Five high-level gestures (`--gesture` / MCP `gestures`)
+#### Five high-level gestures (`--gesture` / MCP `gestures`, with `@name` cross-page targeting)
 
 ```powershell
+lvglui render --gesture tap:@btn_count --gesture tap:@btn_goto_page2 `
+  --gesture longpress:@btn_reset,600ms --gesture drag:@slider_val,20% `
+  --gesture swipe:@list_items,up --json
 lvglui render --gesture longpress:185,80,600ms,200ms --json
 lvglui render --gesture drag:145,28,225,28,330ms
 lvglui render --gesture swipe:70,190,70,50 --gesture wait:300ms
 lvglui render --tap 70,302 --gesture wait:200ms
 ```
 
-Parsing and time-budget validation live in `core/gestures.mjs`. Coordinates are absolute screen
-pixels; every duration is written as `<N>f` (N × 33 ms) or `<N>ms`:
+Parsing and time-budget validation live in `core/gestures.mjs`. Steps accept either absolute screen
+pixels or runtime `@<name>` widget targets resolved across pages against the active screen (then
+`lv_layer_top()`, requiring `LV_USE_OBJ_NAME=1`; missing, hidden or off-screen targets fail
+atomically and keep the previous bundle). Every duration is written as `<N>f` (N × 33 ms) or `<N>ms`:
 
-- `tap:<x>,<y>[,<wait>]`: click; `wait` defaults to 0.
-- `longpress:<x>,<y>[,<hold>][,<wait>]`: hold to fire `LV_EVENT_LONG_PRESSED`; `hold` defaults to
-  600 ms (must be > 0 when given), `wait` defaults to 0.
-- `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`: fast flick, `dur` defaults to 200 ms; release at
-  the endpoint keeps velocity, for `LV_EVENT_GESTURE` direction gestures or scrollable inertia.
-- `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`: precise drag, `dur` defaults to 330 ms; after reaching
-  the endpoint the pointer stays pressed in place for 132 ms (4 frames, `settleMs`) so LVGL's scroll
-  throw decays to zero before release — use it to drag a slider or scroll to a stable offset.
+- `tap:<x>,<y>[,<wait>]` / `tap:@<name>[,<wait>]`: click; `wait` defaults to 0.
+- `longpress:<x>,<y>[,<hold>][,<wait>]` / `longpress:@<name>[,<hold>][,<wait>]`: hold to fire
+  `LV_EVENT_LONG_PRESSED`; `hold` defaults to 600 ms (must be > 0 when given), `wait` defaults to 0.
+- `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `swipe:@<name>,<dir>[,<dur>][,<wait>]`: fast flick
+  (`dir` is `up|down|left|right`), `dur` defaults to 200 ms; release at the endpoint keeps velocity,
+  for `LV_EVENT_GESTURE` direction gestures or scrollable inertia.
+- `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `drag:@<name>,<dir|pct%>[,<dur>][,<wait>]`: precise
+  drag (`pct%` is an integer `0%..100%` for slider positioning), `dur` defaults to 330 ms; after
+  reaching the endpoint the pointer stays pressed in place for 132 ms (4 frames, `settleMs`) so
+  LVGL's scroll throw decays to zero before release.
 - `wait:<dur>`: advances virtual time only and captures; `dur` is required and must be > 0. It never
   creates or touches the virtual pointer.
 
-Endpoints must differ. `--tap` and `--gesture` may be interleaved in exact argv order (1..32 total
-steps); total virtual-time increment must be <= 330000 ms (`drag` includes its 132 ms settle); it
-cannot be combined with `--all-pages`. Each step writes `taps/step-N.png` + `taps/step-N.json`
-after its post-step wait; `meta.interaction.steps[]` records `type`, coordinates, duration fields
-(`holdFrames?`/`holdMs`, `durationFrames?`/`durationMs`, `waitFrames?`/`waitMs`, plus
+Pixel endpoints must differ. `--tap` and `--gesture` may be interleaved in exact argv order (1..32
+total steps); total virtual-time increment must be <= 330000 ms (`drag` includes its 132 ms settle);
+it cannot be combined with `--all-pages`. Each step writes `taps/step-N.png` + `taps/step-N.json`
+after its post-step wait, and a private step 0 baseline lets the renderer compute
+`meta.interaction.stepDiffs[]` (`step`/`gesture`/`target?`/`shaChanged`/same-screen
+`changes: [{ target, field, from, to }]` or cross-page `screenChanged: true` + `visibleTargets`).
+`meta.interaction.steps[]` records `type`, resolved coordinates plus `target`/`dir`/`percent`,
+duration fields (`holdFrames?`/`holdMs`, `durationFrames?`/`durationMs`, `waitFrames?`/`waitMs`, plus
 `settleMs: 132` for `drag`), `atMs`, `releaseMs` for gestures, `captureMs`, `png`/`tree` and
 `sha256`.
 
 MCP `render_ui` takes the same five shapes in `gestures` (for example
-`{type:"longpress",x:120,y:80,holdMs:600}`, `{type:"swipe",x1:70,y1:190,x2:70,y2:50,durationFrames:6}`,
-`{type:"drag",...}`, `{type:"wait",waitMs:200}`); each `*Frames`/`*Ms` pair is mutually exclusive,
-and `taps` + `gestures` together are rejected with `stage: "taps"`.
+`{type:"tap",target:"@btn_ok"}`, `{type:"longpress",target:"@btn_reset",holdMs:600}`,
+`{type:"drag",target:"@slider_val",percent:20}`, `{type:"swipe",target:"@list_items",dir:"up"}`,
+`{type:"wait",waitMs:200}`), plus low-token and assertion options:
+
+- `includeImage` (default `true`): when `false`, PNGs are still written to disk, `pngPath`/`sheetPath`
+  stay in JSON, and the base64 `image` content block is omitted;
+- `treeMode` (default `"compact"`): `"compact"` keeps the standard compact tree, `"interactive"`
+  returns a flat semantic/interactive/state/warning view, and `"none"` omits `tree` while keeping
+  `treePath`;
+- `expect` (optional array, up to 64 items): built-in assertions (`step?`/`target?` plus
+  `exists`/`hidden`/`text`/`textContains`/`checked`/`value`/`valueMin`/`valueMax`/`scrollYMin`/`scrollYMax`/`scrollXMin`/`scrollXMax`/`shaChanged`),
+  reported in `assertions: { ok, passed, failed, results }` without hiding render artifacts on mismatch;
+- `stepDiffs` is also returned at the top level alongside `meta.interaction.stepDiffs`.
+
+Each `*Frames`/`*Ms` pair is mutually exclusive, and `taps` + `gestures` together are rejected with
+`stage: "taps"`.
 
 Scrollable widgets in `tree.json` include `scrollX`/`scrollY` (LVGL's current scroll offset), so
 `drag` + `wait:300ms` should keep the offset stable while `swipe` + `wait:300ms` keeps increasing
@@ -576,10 +599,11 @@ tools appear under the DSH-added prefix (`detect_project`, `init_ui`, `render_ui
 ## Limitations
 
 - **Static** rendering + widget tree. Headless interaction covers `render --tap` click sequences
-  and `render --gesture` high-level gestures (`tap`/`longpress`/`swipe`/`drag`/`wait`, see
-  "Headless tap and gesture sequences"), with MCP `taps`/`gestures`. Widget-level addressing
-  (derive coordinates from `tree`'s `absX`/`absY`) and `ui_port` state injection remain out of
-  scope; the live `preview` window still ignores mouse clicks and gestures. Tap/gesture support is
+  and `render --gesture` high-level gestures (`tap`/`longpress`/`swipe`/`drag`/`wait`, supporting
+  both absolute pixels and `@name` cross-page widget targeting — see "Headless tap and gesture
+  sequences"), with MCP `taps`/`gestures`, `includeImage`, `treeMode`, `stepDiffs` and `expect`.
+  `ui_port` state injection remains out of scope; the live `preview` window still ignores mouse
+  clicks and gestures. Tap/gesture support is
   compiled into `shot.exe`: with a binary that predates it, `render`/CLI/MCP find no per-step
   artifacts and fail with `stage: taps` and a rebuild hint — they never report success
 - **16-bit** color depth only

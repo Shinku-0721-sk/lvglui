@@ -474,6 +474,16 @@ int main(int argc, char ** argv)
         return 2;
     }
     for(int i = 0; i < frames; ++i) ui_tick(FRAME_MS);
+    if(step_count > 0) {
+        /* Baseline snapshot (step 0) lives only in the private scratch dir so
+           the renderer can compute an accurate Step 1 diff without polluting
+           out/taps/ with an extra PNG. */
+        if(capture_tap(step_out, 0, NULL, NULL) != 0) {
+            fprintf(stderr, "cannot write initial baseline framebuffer\n");
+            ui_detach();
+            return 1;
+        }
+    }
     for(int i = 0; i < step_count; ++i) {
         const step_t *step = &steps[i];
         ui_gesture_coords_t coords = { step->x1, step->y1, step->x2, step->y2 };

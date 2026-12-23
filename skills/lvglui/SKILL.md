@@ -26,6 +26,35 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
    - 缺分辨率：让用户给 `--width/--height` 或在 `lvglui.json` 写 `display`。
 3. 工程还没有 UI 骨架时，调 `init_ui`（显式传 width/height，除非已有 `lvglui.json`/sdkconfig）。它只新增 `uiDir`、`lvglui.json` 和独立的 `components/ui_port/`（`include/ui_port.h` + `ui_port_impl.c`），返回接入片段；把片段交给用户粘到 `main`，**不要**自己改 `main/`。若工程已有 `components/ui_port/`（真实硬件工程的业务代码），`init_ui` 会原样保留、零字节修改，在 `skipped` 里报告并跳过该组件，只补缺失的 `app_ui`/`lvglui.json`；`uiDir` 里已有冲突源码时仍会被拒绝。
 
+## AI 极速调试三步法（省轮次 + 省 Token）
+
+改逻辑、调布局、验多步交互时**不要**每步都传 base64 大图或手动翻 `taps/step-N.json`，按这三步跑最省轮次和 Token：
+
+1. **开发 / 调逻辑与手势连招阶段**：单次 `render_ui` 一次带齐 `includeImage: false`、`treeMode: "interactive"`、`gestures`（用 `@name` 跨页免算坐标）和 `expect` 自动断言：
+   ```json
+   {
+     "includeImage": false,
+     "treeMode": "interactive",
+     "gestures": [
+       { "type": "tap", "target": "@btn_count" },
+       { "type": "tap", "target": "@btn_goto_page2" },
+       { "type": "longpress", "target": "@btn_reset", "holdMs": 600 },
+       { "type": "drag", "target": "@slider_val", "percent": 20 },
+       { "type": "swipe", "target": "@list_items", "dir": "up" }
+     ],
+     "expect": [
+       { "step": 1, "target": "@lbl_count", "text": "1", "shaChanged": true },
+       { "step": 2, "target": "@btn_reset", "exists": true },
+       { "step": 3, "target": "@lbl_reset", "text": "reset" },
+       { "step": 4, "target": "@slider_val", "valueMin": 18, "valueMax": 22 },
+       { "step": 5, "target": "@list_items", "scrollYMin": 1 }
+     ]
+   }
+   ```
+   这一步返回 **0 个 `image` 块**、精简扁平交互树、每步自动计算的 `stepDiffs`（含 Step 1 相对初始帧 Step 0 的变化，以及整页切换的 `screenChanged: true` + `visibleTargets`）和结构化 `assertions`。磁盘上仍照常生成 `shot.png` / `tree.json` / `taps/step-N.*`。
+2. **看 `stepDiffs` 与 `assertions` 精准修复**：直接依据 `assertions.results[].failures`（`expected` vs `actual`）和 `stepDiffs[].changes` 定位问题改 C 代码，重复第 1 步直到 `assertions.ok === true`（仅做纯断言回归时甚至可用 `treeMode: "none"`）。
+3. **终检视觉阶段**：交互与断言全部通过后，再调 1 次 `render_ui({ allPages: true })`（默认 `includeImage: true`、`treeMode: "compact"`）抽查 `shot-sheet.png` 总览图，确认对齐、颜色、裁剪与中文字体渲染。
+
 ## 写页面的流程
 
 1. 读 `uiDir` 里现有的 `ui.c`、`ui.h`、`ui_theme.h` 和 `pages/`，以及同级的 `ui_port` 组件（`ui_port.h` 在那），沿用既有命名和风格。
@@ -38,7 +67,10 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
 4. 布局用 flex/grid；尺寸用 `lv_pct` 或相对常量；不要写死与屏幕分辨率无关的像素；屏幕尺寸以 `ctx.display`/`lvglui.json` 为准。
 5. 每个业务要读/改的控件用 `lv_obj_set_name()` 起名（契约）；名字用英文 snake_case，如 `val_temp`、`btn_save`。
 6. 中文文本不要依赖 LVGL 自带的 CJK 子集；用 MCP 的 `font` 工具生成工程字体（`action:"add"`，参数同 `lvglui font add`，默认 `--preset noto-sans-sc --size 16`；工程默认 `font.mode=off`）。动态中文（设备名/用户输入）用 `dynamic:"common"`；任意中文/大字符集用 `dynamic:"freetype"`（用户需自带 `esp_freetype` 与文件系统，TTF 走 `fsPath`）。工具会返回 `created/updated/removed`，报告里说明改了哪些文件；字号是全局的，改完重新 render 看布局。缺字看 `font` 的 `status`。不要在 UI 里 include 字体源文件。
-7. 调 `render_ui`（默认不传 `rebuild` 即可：按源码/配置指纹智能增量编译，零改动直接复用 `shot.exe`；`rebuild:true` 强制重编，`rebuild:false` 跳过编译），看返回的 `image` 和 `tree`：
+7. 调 `render_ui`（默认不传 `rebuild` 即可：按源码/配置指纹智能增量编译，零改动直接复用 `shot.exe`；`rebuild:true` 强制重编，`rebuild:false` 跳过编译），按需使用瘦身与断言参数：
+   - `includeImage`（默认 `true`）：设为 `false` 时磁盘照常生成 PNG，但 MCP 响应不附带 base64 `image` 块（保留 `pngPath` / 多页 `sheetPath`），省掉多模态图片 Token；
+   - `treeMode`（默认 `"compact"`）：`"compact"` 返回标准紧凑树；`"interactive"` 仅保留有 `name`、非空 `text`、交互/状态字段（`clickable`/`checked`/`value`/`scrollX`/`scrollY`）或 `clip`/`overflow` 告警的精简扁平节点；`"none"` 省略 `tree` 字段仅保留 `treePath`；
+   - `expect`（可选数组，最多 64 条）：每条可指定 `step`（1-based 手势步号；省略时有手势取最后一步、静态帧取当前帧）、`target`（控件名，兼容 `"@btn_ok"` 与 `"btn_ok"`；仅断言 `shaChanged` 时可省略），以及 `exists` / `hidden` / `text` / `textContains` / `checked` / `value` / `valueMin` / `valueMax` / `scrollYMin` / `scrollYMax` / `scrollXMin` / `scrollXMax` / `shaChanged`。断言失败时渲染产物与诊断照常返回，结果放在 `assertions: { ok, passed, failed, results }`；
    - `tree` 的 `name/cls/x/y/w/h/text/value` 用来核对布局和文字；`absX/absY` 是相对屏幕的绝对坐标（`x/y` 相对父容器）；可滚动容器另有 `scrollX`/`scrollY` 偏移，用来确认拖拽/滑动是否真的滚动了容器；
    - 图片用来看溢出、对齐、颜色、中文是否正确；
    - 有编译错误先按 `diagnostics` 第一条修，不要猜 LVGL API；
@@ -68,13 +100,14 @@ description: 在 ESP-IDF 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用
 - 只认 `memory.lvgl`；进程内存、设备端 `esp_get_free_heap_size` 都混了别的子系统，不能拿来说“UI 用了多少”。工程换成 clib/外部分配器时 `memory` 缺失，如实说无法测量，不要编数字。
 - `ui_port_stub.c` 是 host 预览用的桩，全部包在 `#ifdef LVGLUI_HOST` 里；固件里是空 TU。真正的实现在 `components/ui_port/ui_port_impl.c`（独立组件，app_ui 依赖它）。**不要**把它放进 `main/`：链接顺序会导致 `undefined reference to ui_port_*`。
 - 不改 `main/`、BSP、`sdkconfig`、工程级 `CMakeLists.txt`、`managed_components/`。
-- 无头交互支持点击与 5 种高层手势：`render_ui` 的 `taps: [{"x":120,"y":80,"waitFrames":2}]`（即 `render --tap x,y[,Nf|Nms]`）保持原样；`render_ui` 的 `gestures`（即 `render --gesture <spec>`）在同一个 LVGL 进程里按顺序执行，每步做完后执行该步的 `wait` 再落一套 `taps/step-N.png` + `taps/step-N.json`，`shot.png`/`tree.json` 是最后一步。验证“点了/拖了之后变成什么”就靠它：既看中间截图，也读中间树与 `scrollX`/`scrollY`。5 种手势语法、默认值与惯性区别：
-  - `tap:<x>,<y>[,<wait>]`：点击，`wait` 默认 0；MCP `{type:"tap",x,y,waitFrames?|waitMs?}`。
-  - `longpress:<x>,<y>[,<hold>][,<wait>]`：按住触发 `LV_EVENT_LONG_PRESSED`，`hold` 默认 600ms（传值必须 >0），`wait` 默认 0；MCP `{type:"longpress",x,y,holdFrames?|holdMs?,waitFrames?|waitMs?}`。
-  - `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`：快速滑动/甩动，`dur` 默认 200ms（必须 >0），到达终点直接松手保留速度，可触发 `LV_EVENT_GESTURE` 方向手势或可滚动容器惯性；MCP `{type:"swipe",x1,y1,x2,y2,durationFrames?|durationMs?,waitFrames?|waitMs?}`。
-  - `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`：精准拖拽，`dur` 默认 330ms（必须 >0），线性插值到达终点后原地按住 132ms（4 帧 settle）让 LVGL 惯性归零再松手，适合拖滑块或把容器滚到固定偏移；MCP `{type:"drag",x1,y1,x2,y2,durationFrames?|durationMs?,waitFrames?|waitMs?}`。
+- 无头交互支持点击与 5 种高层手势（**同时支持绝对像素与运行时控件名 `@<name>` 跨页定位**）：`render_ui` 的 `taps: [{"x":120,"y":80,"waitFrames":2}]`（即 `render --tap x,y[,Nf|Nms]`）保持原样；`render_ui` 的 `gestures`（即 `render --gesture <spec>`）在同一个 LVGL 进程里按顺序执行，每步做完后执行该步的 `wait` 再落一套 `taps/step-N.png` + `taps/step-N.json`，`shot.png`/`tree.json` 是最后一步。同时自动采集初始帧 Step 0 基线（仅留在私有 scratch 目录），为每步计算 `stepDiffs`（写入 `meta.json.interaction.stepDiffs` 并在 MCP 返回顶层 `stepDiffs`）：含 `shaChanged`、同屏状态变化 `changes: [{ target, field, from, to }]`（覆盖 `text`/`checked`/`value`/`scrollX`/`scrollY`/`hidden`，单步上限 30 条）、以及跨页切换摘要 `screenChanged: true` + `visibleTargets`。5 种手势语法（CLI / MCP）、默认值与惯性区别：
+  - `tap:<x>,<y>[,<wait>]` 或 `tap:@<name>[,<wait>]`：点击，`wait` 默认 0；MCP `{type:"tap",x,y|target,waitFrames?|waitMs?}`。
+  - `longpress:<x>,<y>[,<hold>][,<wait>]` 或 `longpress:@<name>[,<hold>][,<wait>]`：按住触发 `LV_EVENT_LONG_PRESSED`，`hold` 默认 600ms（传值必须 >0），`wait` 默认 0；MCP `{type:"longpress",x,y|target,holdFrames?|holdMs?,waitFrames?|waitMs?}`。
+  - `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` 或 `swipe:@<name>,<dir>[,<dur>][,<wait>]`（`dir` 为 `up|down|left|right`）：快速滑动/甩动，`dur` 默认 200ms（必须 >0），到达终点直接松手保留速度，可触发 `LV_EVENT_GESTURE` 方向手势或可滚动容器惯性；MCP `{type:"swipe",x1,y1,x2,y2|target+dir,durationFrames?|durationMs?,waitFrames?|waitMs?}`。
+  - `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` 或 `drag:@<name>,<pct%|dir>[,<dur>][,<wait>]`（`pct%` 为 `0%..100%` 整数专为滑块定位）：精准拖拽，`dur` 默认 330ms（必须 >0），线性插值到达终点后原地按住 132ms（4 帧 settle）让 LVGL 惯性归零再松手，适合拖滑块或把容器滚到固定偏移；MCP `{type:"drag",x1,y1,x2,y2|target+(dir|percent),durationFrames?|durationMs?,waitFrames?|waitMs?}`。
   - `wait:<dur>`：只推进虚拟时钟并截图，不创建/触碰虚拟指针；`dur` 必填且必须 >0；MCP `{type:"wait",waitMs|waitFrames}`。
-  - 时长统一用 `<N>f`（N×33ms）或 `<N>ms`；起终点不能重合。`--tap` 与 `--gesture` 可按 argv 顺序交错混排；MCP 单次只能用 `taps` 或 `gestures` 之一，同时传会报 `stage: "taps"`。`meta.interaction.steps` 记录每步 `type`、坐标、时长（含 `*Frames`/`*Ms`）、`drag` 的 `settleMs: 132`、`atMs`、`releaseMs`（手势）、`captureMs`、相对 `png`/`tree` 与 `sha256`；`tree.json` 的可滚动控件带 `scrollX`/`scrollY`，`swipe` 后接 `wait` 可看到 `scrollY` 继续增大（惯性），`drag` 后接 `wait` 应保持不变（已消惯性）。限制：一轮最多 32 步（`--tap` 与 `--gesture` 合计）、总虚拟时间增量最多 330000ms（`drag` 计入 132ms settle）、坐标越界/起点终点重合/`hold` 或 `dur` ≤ 0 报错、不能与 `--all-pages` 同用；记录只表示输入已送入 LVGL，**不保证**命中控件或回调跑完（页面切换动画期间输入可能被屏蔽）。**没有**控件名定位（要自己从 `tree` 的 `absX`/`absY` 换算坐标）与 `ui_port` 状态注入；实时 `preview` 窗口不接收鼠标/手势输入。点击与手势能力都编进 `shot.exe`：默认智能增量会自动感知 host 源码变化；只有复用旧二进制（`rebuild:false` 且产物不支持 gestures）才会在本次新建 scratch 里缺少每步产物，此时返回 **`stage: "taps"` 失败**并提示重编——不会静默成功（显式传 `rebuild:true` 可强制重编）；纯 `--tap` 序列仍用旧的 `--tap`/`--tap-out` 协议兼容老二进制。产物一致性：`render --tap/--gesture` 先把所有产物准备在输出目录内的私有 `.stage-*`，再一次性发布（`meta.json` 最后，且在被取代的旧 `step-N.*` 处理之后），所以本次调用失败（`stage: taps`/`encode`/`tree`/`publish` 等）时，输出目录里上一次成功的 `shot.png`/`tree.json`/`meta.json`/`taps/step-N.*` 逐字节不变，不会被误当成本次结果；序列变短时超出的旧 `step-N.*` 在发布阶段清理。不跟随链接：`taps/` 必须是普通目录，受管路径上是目录/symlink/junction 或其他非普通文件时会在读取或覆盖前拒绝。发布失败会回滚已发布文件，恢复不了的部分会连同备份位置一起报告，且该备份目录会被保留而不是清掉。该保证只覆盖单次调用正常结束或失败后可恢复的情况，不是崩溃、断电或并发写入下的事务保证。
+  - `@<name>` 目标仅允许 `[A-Za-z0-9_.-]{1,64}`，需开启 `LV_USE_OBJ_NAME=1`，在当前活动屏（其次 `lv_layer_top()`）运行时解析；目标不存在、自身/祖先隐藏或完全位于屏外时会原子报错并保留上一版输出。
+  - 时长统一用 `<N>f`（N×33ms）或 `<N>ms`；像素模式起终点不能重合。`--tap` 与 `--gesture` 可按 argv 顺序交错混排；MCP 单次只能用 `taps` 或 `gestures` 之一，同时传会报 `stage: "taps"`。`meta.interaction.steps` 记录每步 `type`、解析后的坐标与 `target`/`dir`/`percent`、时长（含 `*Frames`/`*Ms`）、`drag` 的 `settleMs: 132`、`atMs`、`releaseMs`（手势）、`captureMs`、相对 `png`/`tree` 与 `sha256`；`tree.json` 的可滚动控件带 `scrollX`/`scrollY`，`swipe` 后接 `wait` 可看到 `scrollY` 继续增大（惯性），`drag` 后接 `wait` 应保持不变（已消惯性）。限制：一轮最多 32 步（`--tap` 与 `--gesture` 合计）、总虚拟时间增量最多 330000ms（`drag` 计入 132ms settle）、坐标越界/起点终点重合/`hold` 或 `dur` ≤ 0 报错、不能与 `--all-pages` 同用；记录只表示输入已送入 LVGL，**不保证**命中控件或回调跑完（页面切换动画期间输入可能被屏蔽）。`ui_port` 桩状态注入仍不在范围内；实时 `preview` 窗口不接收鼠标/手势输入。点击与手势能力都编进 `shot.exe`：默认智能增量会自动感知 host 源码变化；只有复用旧二进制（`rebuild:false` 且产物不支持 gestures）才会在本次新建 scratch 里缺少每步产物，此时返回 **`stage: "taps"` 失败**并提示重编——不会静默成功（显式传 `rebuild:true` 可强制重编）；纯 `--tap` 序列仍用旧的 `--tap`/`--tap-out` 协议兼容老二进制。产物一致性：`render --tap/--gesture` 先把所有产物准备在输出目录内的私有 `.stage-*`，再一次性发布（`meta.json` 最后，且在被取代的旧 `step-N.*` 处理之后），所以本次调用失败（`stage: taps`/`encode`/`tree`/`publish` 等）时，输出目录里上一次成功的 `shot.png`/`tree.json`/`meta.json`/`taps/step-N.*` 逐字节不变，不会被误当成本次结果；序列变短时超出的旧 `step-N.*` 在发布阶段清理。不跟随链接：`taps/` 必须是普通目录，受管路径上是目录/symlink/junction 或其他非普通文件时会在读取或覆盖前拒绝。发布失败会回滚已发布文件，恢复不了的部分会连同备份位置一起报告，且该备份目录会被保留而不是清掉。该保证只覆盖单次调用正常结束或失败后可恢复的情况，不是崩溃、断电或并发写入下的事务保证。
 - 不拉 LVGL 组件、不搭显示/触摸 bridge；这些是用户的前置工作。
 - **不烧录、不碰串口**：禁止运行 `idf.py flash/monitor/erase-flash`、`esptool`、任何串口读写或 eFuse/分区表/bootloader 操作；工具本身也没有 `flash` 命令。用户要求烧板时，说明这是人工步骤：给出编译产物和 `idf.py -p <PORT> flash` 命令，由用户自己执行。原因：烧录本身可恢复，但未验证的业务逻辑可能驱动执行器（电机/加热/继电器），风险由固件内容决定，须由人把关。
 

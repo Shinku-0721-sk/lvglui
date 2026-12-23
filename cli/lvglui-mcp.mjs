@@ -18,6 +18,8 @@ import { previewProject, stopPreview } from '../core/preview.mjs';
 import { renderProject } from '../core/render.mjs';
 import { FRAME_MS, MAX_TAPS, MAX_WAIT_MS } from '../core/taps.mjs';
 import { MAX_STEPS, MAX_TOTAL_MS } from '../core/gestures.mjs';
+import { buildInteractiveTree, readTree } from '../core/tree.mjs';
+import { MAX_EXPECTATIONS, evaluateExpectations, validateExpectations } from '../core/stepdiff.mjs';
 import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 
@@ -124,6 +126,39 @@ const WIDTH_ARG = { type: 'number', description: '屏幕宽；缺省用 lvglui.j
 const HEIGHT_ARG = { type: 'number', description: '屏幕高；缺省用 lvglui.json/sdkconfig' };
 
 const GESTURE_DURATION_MAX_FRAMES = MAX_TOTAL_MS / FRAME_MS;
+const TREE_MODES = ['compact', 'interactive', 'none'];
+
+const EXPECT_ARG = {
+  type: 'array',
+  minItems: 1,
+  maxItems: MAX_EXPECTATIONS,
+  description:
+    '可选内置断言列表（最多 64 条）。每条可指定 step（1-based 手势步号；省略时若有手势取最后一步，否则取静态帧）、' +
+    'target（控件名，兼容 "@btn_ok" 与 "btn_ok"；仅断言 shaChanged 时可省略），以及至少一个断言条件：' +
+    'exists/hidden/text/textContains/checked/value/valueMin/valueMax/scrollYMin/scrollYMax/scrollXMin/scrollXMax/shaChanged。' +
+    '断言失败时渲染产物与诊断仍照常返回，结果在 assertions: { ok, passed, failed, results } 中',
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      step: { type: 'integer', minimum: 1 },
+      target: { type: 'string', minLength: 1 },
+      exists: { type: 'boolean' },
+      hidden: { type: 'boolean' },
+      text: { type: 'string' },
+      textContains: { type: 'string' },
+      checked: { type: 'boolean' },
+      value: { type: 'number' },
+      valueMin: { type: 'number' },
+      valueMax: { type: 'number' },
+      scrollYMin: { type: 'number' },
+      scrollYMax: { type: 'number' },
+      scrollXMin: { type: 'number' },
+      scrollXMax: { type: 'number' },
+      shaChanged: { type: 'boolean' },
+    },
+  },
+};
 
 // Flat gesture objects mirror core/gestures.mjs: the frame/ms pair for each
 // duration is mutually exclusive, and targets are either absolute screen pixels
@@ -271,6 +306,16 @@ const TOOLS = [
           },
         },
         gestures: GESTURES_ARG,
+        includeImage: {
+          type: 'boolean',
+          description: '是否在 MCP 响应中附带 base64 PNG 图片块（默认 true）。设为 false 时磁盘照常生成 PNG，JSON 中保留 pngPath/sheetPath，大幅省掉图片 Token 与思考延迟',
+        },
+        treeMode: {
+          type: 'string',
+          enum: TREE_MODES,
+          description: '控件树返回模式（默认 "compact"）："compact" 返回标准紧凑树；"interactive" 仅保留语义/交互/状态/告警节点；"none" 省略 tree 字段仅保留 treePath',
+        },
+        expect: EXPECT_ARG,
         maxHeapPct: {
           type: 'number',
           description: 'LVGL 堆使用率上限（1-100）；超过时返回 budget.exceeded=true，应先优化界面',
@@ -459,6 +504,12 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         || args.maxHeapPct > 100)) {
       return errorResult('maxHeapPct 必须是 1..100 的整数');
     }
+    if (args.includeImage !== undefined && typeof args.includeImage !== 'boolean') {
+      return errorResult('includeImage 必须是 boolean（true 或 false）');
+    }
+    if (args.treeMode !== undefined && !TREE_MODES.includes(args.treeMode)) {
+      return errorResult(`treeMode 必须是 ${TREE_MODES.join(' | ')} 之一`);
+    }
     if (args.taps !== undefined && args.gestures !== undefined) {
       return toolResult(
         {
@@ -475,6 +526,18 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         },
         true,
       );
+    }
+    if (args.expect !== undefined) {
+      const stepCount = Array.isArray(args.gestures)
+        ? args.gestures.length
+        : (Array.isArray(args.taps)
+          ? args.taps.length
+          : (args.gestures === undefined && args.taps === undefined ? 0 : null));
+      try {
+        validateExpectations(args.expect, { stepCount });
+      } catch (e) {
+        return errorResult(e.message);
+      }
     }
     const ctx = load(project, true, args);
     if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
@@ -496,33 +559,62 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         true,
       );
     }
-    const image = readFileSync(r.pngPath).toString('base64');
-    return {
-      content: [
-        { type: 'image', data: image, mimeType: 'image/png' },
-        jsonText({
-          ok: true,
-          width: r.meta?.display?.width ?? ctx.display?.width,
-          height: r.meta?.display?.height ?? ctx.display?.height,
-          entry: ctx.entry,
-          uiDir: ctx.uiDir,
-          pngPath: r.pngPath,
-          treePath: r.treePath,
-          metaPath: r.metaPath,
-          names: r.names,
-          page: r.page ?? null,
-          pages: r.pages ?? [],
-          sheet: r.meta?.sheet ?? null,
-          ...(r.interaction ? { interaction: r.interaction } : {}),
-          memory: r.meta?.memory ?? null,
-          budget: r.meta?.budget ?? null,
-          meta: r.meta,
-          tree: r.tree,
-          diagnostics: r.diagnostics,
-        }),
-      ],
-      isError: false,
+    const includeImage = args.includeImage !== false;
+    const treeMode = args.treeMode ?? 'compact';
+    const rawTree = (treeMode === 'interactive' || args.expect !== undefined)
+      ? (readTree(r.treePath) ?? r.tree)
+      : null;
+
+    let treeField = {};
+    if (treeMode === 'compact') {
+      treeField = { tree: r.tree };
+    } else if (treeMode === 'interactive') {
+      treeField = { tree: buildInteractiveTree(rawTree) };
+    }
+
+    const stepDiffs = r.interaction?.stepDiffs;
+    let assertions;
+    if (args.expect !== undefined) {
+      const outDir = path.dirname(r.metaPath);
+      const stepTrees = (r.interaction?.steps ?? []).map((step) => readTree(path.join(outDir, step.tree)));
+      assertions = evaluateExpectations(args.expect, {
+        finalTree: rawTree,
+        stepTrees,
+        stepDiffs: stepDiffs ?? [],
+      });
+    }
+
+    const payload = {
+      ok: true,
+      width: r.meta?.display?.width ?? ctx.display?.width,
+      height: r.meta?.display?.height ?? ctx.display?.height,
+      entry: ctx.entry,
+      uiDir: ctx.uiDir,
+      pngPath: r.pngPath,
+      ...(r.meta?.sheet ? { sheetPath: r.pngPath } : {}),
+      treePath: r.treePath,
+      metaPath: r.metaPath,
+      names: r.names,
+      page: r.page ?? null,
+      pages: r.pages ?? [],
+      sheet: r.meta?.sheet ?? null,
+      ...(r.interaction ? { interaction: r.interaction } : {}),
+      ...(stepDiffs ? { stepDiffs } : {}),
+      ...(assertions ? { assertions } : {}),
+      memory: r.meta?.memory ?? null,
+      budget: r.meta?.budget ?? null,
+      meta: r.meta,
+      ...treeField,
+      diagnostics: r.diagnostics,
     };
+
+    const content = [];
+    if (includeImage) {
+      const image = readFileSync(r.pngPath).toString('base64');
+      content.push({ type: 'image', data: image, mimeType: 'image/png' });
+    }
+    content.push(jsonText(payload));
+    return { content, isError: false };
   }
 
   if (name === 'build_ui') {

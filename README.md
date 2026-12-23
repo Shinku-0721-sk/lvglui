@@ -282,26 +282,36 @@ lvglui render --tap 120,80,2f --tap 40,200,100ms --json
 
 一轮最多 32 次点击，总等待最多 330000 ms；不能与 `--all-pages` 同用。记录表示输入已送入 LVGL，不保证命中可点击控件或触发业务动作；页面切换动画也可能暂时屏蔽输入。实时预览窗口仍不接收鼠标点击/手势，也不支持 `ui_port` 状态注入。若复用的 `shot.exe` 无点击/手势支持，去掉 `--no-build` 重编（纯 `--tap` 序列仍兼容旧的 `--tap` 协议）。
 
-#### 5 种高层手势（`--gesture` / MCP `gestures`）
+#### 5 种高层手势（`--gesture` / MCP `gestures`，支持 `@name` 跨页定位）
 
 ```powershell
+lvglui render --gesture tap:@btn_count --gesture tap:@btn_goto_page2 `
+  --gesture longpress:@btn_reset,600ms --gesture drag:@slider_val,20% `
+  --gesture swipe:@list_items,up --json
 lvglui render --gesture longpress:185,80,600ms,200ms --json
 lvglui render --gesture drag:145,28,225,28,330ms
 lvglui render --gesture swipe:70,190,70,50 --gesture wait:300ms
 lvglui render --tap 70,302 --gesture wait:200ms
 ```
 
-手势解析与时间预算校验在 `core/gestures.mjs`；坐标仍是屏幕绝对像素，时长统一写成 `<N>f`（N×33 ms）或 `<N>ms`：
+手势解析与时间预算校验在 `core/gestures.mjs`；除屏幕绝对像素外，也支持运行时控件名 `@<name>` 跨页定位（需开启 `LV_USE_OBJ_NAME=1`，在当前活动屏或 `lv_layer_top()` 查找，目标缺失/隐藏/屏外时原子报错并保留上一版产物），时长统一写成 `<N>f`（N×33 ms）或 `<N>ms`：
 
-- `tap:<x>,<y>[,<wait>]`：点击；`wait` 默认 0。
-- `longpress:<x>,<y>[,<hold>][,<wait>]`：按住触发 `LV_EVENT_LONG_PRESSED`；`hold` 默认 600 ms（传值必须 >0），`wait` 默认 0。
-- `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`：快速滑动/甩动，`dur` 默认 200 ms；到达终点直接松手保留速度，用于 `LV_EVENT_GESTURE` 方向手势或可滚动容器惯性。
-- `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]`：精准拖拽，`dur` 默认 330 ms；线性插值到达终点后原地按住 132 ms（4 帧 `settleMs`）让 LVGL 的 scroll throw 归零再松手，适合拖滑块或把容器稳定滚到固定偏移。
+- `tap:<x>,<y>[,<wait>]` / `tap:@<name>[,<wait>]`：点击；`wait` 默认 0。
+- `longpress:<x>,<y>[,<hold>][,<wait>]` / `longpress:@<name>[,<hold>][,<wait>]`：按住触发 `LV_EVENT_LONG_PRESSED`；`hold` 默认 600 ms（传值必须 >0），`wait` 默认 0。
+- `swipe:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `swipe:@<name>,<dir>[,<dur>][,<wait>]`：快速滑动/甩动（`dir` 为 `up|down|left|right`），`dur` 默认 200 ms；到达终点直接松手保留速度，用于 `LV_EVENT_GESTURE` 方向手势或可滚动容器惯性。
+- `drag:<x1>,<y1>,<x2>,<y2>[,<dur>][,<wait>]` / `drag:@<name>,<dir|pct%>[,<dur>][,<wait>]`：精准拖拽（`pct%` 为 `0%..100%` 整数专为滑块定位），`dur` 默认 330 ms；线性插值到达终点后原地按住 132 ms（4 帧 `settleMs`）让 LVGL 的 scroll throw 归零再松手，适合拖滑块或把容器稳定滚到固定偏移。
 - `wait:<dur>`：仅推进虚拟时钟并截图，`dur` 必填且必须 >0，不创建/触碰虚拟指针。
 
-起终点不能重合；`--tap` 与 `--gesture` 按 argv 顺序交错混排（单次合计 1..32 步）；整条序列总虚拟时间增量 ≤ 330000 ms（`drag` 计入 132 ms settle）；不能与 `--all-pages` 同用。每步在 `wait` 结束后输出 `taps/step-N.png` + `taps/step-N.json`，`meta.interaction.steps[]` 带 `type`、坐标、时长字段（`holdFrames?`/`holdMs`、`durationFrames?`/`durationMs`、`waitFrames?`/`waitMs`、`drag` 的 `settleMs: 132`）、`atMs`、手势的 `releaseMs`、`captureMs`、`png`/`tree` 与 `sha256`。
+起终点不能重合；`--tap` 与 `--gesture` 按 argv 顺序交错混排（单次合计 1..32 步）；整条序列总虚拟时间增量 ≤ 330000 ms（`drag` 计入 132 ms settle）；不能与 `--all-pages` 同用。每步在 `wait` 结束后输出 `taps/step-N.png` + `taps/step-N.json`，并在私有 scratch 目录采集初始帧 Step 0 基线，自动计算 `meta.interaction.stepDiffs[]`（每步含 `step`/`gesture`/`target?`/`shaChanged`/同屏 `changes: [{ target, field, from, to }]` 或跨页 `screenChanged: true` + `visibleTargets`）。`meta.interaction.steps[]` 带 `type`、解析后坐标与 `target`/`dir`/`percent`、时长字段（`holdFrames?`/`holdMs`、`durationFrames?`/`durationMs`、`waitFrames?`/`waitMs`、`drag` 的 `settleMs: 132`）、`atMs`、手势的 `releaseMs`、`captureMs`、`png`/`tree` 与 `sha256`。
 
-MCP `render_ui` 用 `gestures` 数组传同构的扁平对象（`{type:"longpress",x:120,y:80,holdMs:600}`、`{type:"swipe",x1:70,y1:190,x2:70,y2:50,durationFrames:6}`、`{type:"drag",...}`、`{type:"wait",waitMs:200}`），同一时长对（如 `waitFrames`/`waitMs`）互斥；`taps` 与 `gestures` 不能同时传（同时传返回 `stage: "taps"`）。
+MCP `render_ui` 用 `gestures` 数组传同构的扁平对象（如 `{type:"tap",target:"@btn_ok"}`、`{type:"longpress",target:"@btn_reset",holdMs:600}`、`{type:"drag",target:"@slider_val",percent:20}`、`{type:"swipe",target:"@list_items",dir:"up"}`、`{type:"wait",waitMs:200}`），并新增三项低 Token / 闭环参数：
+
+- `includeImage`（默认 `true`）：设为 `false` 时磁盘照常生成 PNG，MCP 响应不包含 base64 `image` 块（JSON 中保留 `pngPath`/`sheetPath`）；
+- `treeMode`（默认 `"compact"`）：`"compact"` 返回标准紧凑树，`"interactive"` 返回精简扁平交互/语义/告警节点，`"none"` 省略 `tree` 仅保留 `treePath`；
+- `expect`（可选数组，最多 64 条）：内置断言（`step?`/`target?` + `exists`/`hidden`/`text`/`textContains`/`checked`/`value`/`valueMin`/`valueMax`/`scrollYMin`/`scrollYMax`/`scrollXMin`/`scrollXMax`/`shaChanged`），结果放在 `assertions: { ok, passed, failed, results }`，断言失败时渲染产物与诊断仍完整返回；
+- 响应顶层与 `meta.interaction.stepDiffs` 直接携带每步状态变化摘要 `stepDiffs`。
+
+同一时长对（如 `waitFrames`/`waitMs`）互斥；`taps` 与 `gestures` 不能同时传（同时传返回 `stage: "taps"`）。
 
 `tree.json` 里可滚动控件会导出整数 `scrollX`/`scrollY`（LVGL 当前滚动偏移）。配合 `swipe`/`drag` 与 `wait` 可独立验证输入效果：`drag` 后接 `wait:300ms` 偏移保持不变（已消惯性），`swipe` 后接 `wait:300ms` 偏移通常继续增大（惯性）；长按/滑动方向看命名控件的 `text` 是否变化。手势能力编进 `shot.exe`：沿用旧二进制时 `rebuild:false` 会以 `stage: "taps"` 失败并提示重编；纯 `--tap` 序列仍走原 `--tap`/`--tap-out` 协议兼容老二进制。
 
@@ -414,7 +424,7 @@ node cli/lvglui.mjs dsh install
 
 ## 限制
 
-- **静态**渲染 + 控件树；交互支持无头 `render --tap` 点击序列与 `render --gesture` 高层手势（`tap`/`longpress`/`swipe`/`drag`/`wait`，见“无头点击与手势序列”），MCP 对应 `taps`/`gestures`。控件级定位（需自己从 `tree` 的 `absX`/`absY` 换算坐标）与 `ui_port` 状态注入仍不在范围内；实时 `preview` 窗口不接收鼠标点击/手势。点击与手势能力编进 `shot.exe`：沿用未支持 gestures 的旧二进制时，`render`/CLI/MCP 拿不到每步产物，会以 `stage: taps` 失败并提示重编——不会报成功
+- **静态**渲染 + 控件树；交互支持无头 `render --tap` 点击序列与 `render --gesture` 高层手势（`tap`/`longpress`/`swipe`/`drag`/`wait`，同时支持绝对像素与 `@name` 跨页控件定位，见“无头点击与手势序列”），MCP 对应 `taps`/`gestures` 并支持 `includeImage`/`treeMode`/`stepDiffs`/`expect`。`ui_port` 状态注入仍不在范围内；实时 `preview` 窗口不接收鼠标点击/手势。点击与手势能力编进 `shot.exe`：沿用未支持 gestures 的旧二进制时，`render`/CLI/MCP 拿不到每步产物，会以 `stage: taps` 失败并提示重编——不会报成功
 - 只支持 **16bit** 色深
 - Windows + ESP-IDF 6.x + LVGL 9.x
 - 不拉 LVGL 组件、不配 component manager、不搭显示/触摸 BSP
