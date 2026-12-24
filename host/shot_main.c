@@ -613,7 +613,8 @@ int main(int argc, char ** argv)
                         "longpress,x,y,holdMs,waitMs | longpress,@name,holdMs,waitMs | "
                         "swipe,x1,y1,x2,y2,durationMs,waitMs | swipe,@name,dir,durationMs,waitMs | "
                         "drag,x1,y1,x2,y2,durationMs,waitMs | drag,@name,dir|pct%%,durationMs,waitMs | "
-                        "wait,waitMs | key,name,waitMs | enc,+N|-N,waitMs | enc,press|longpress,holdMs,waitMs\n", step_count + 1);
+                        "wait,waitMs | key,name,waitMs | enc,+N|-N,waitMs | enc,press|longpress,holdMs,waitMs | "
+                        "mock:<path> | mock_clear\n", step_count + 1);
                 return 2;
             }
             total_wait += step_advance_ms(&steps[step_count]);

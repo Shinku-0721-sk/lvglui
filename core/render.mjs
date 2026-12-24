@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 import { buildHost, expectedCacheScript, readConfiguredPrebuiltLvgl } from './build.mjs';
-import { isBuildFresh } from './buildstamp.mjs';
+import { buildStampPath, isBuildFresh } from './buildstamp.mjs';
 import { ensureLvConf } from './lvconf.mjs';
 import { findToolchain } from './toolchain.mjs';
 import { parseDiagnostics } from './diagnostics.mjs';
@@ -83,6 +83,7 @@ function parseLabeledUint(stdout, label) {
   const line = String(stdout ?? '')
     .split(/\r?\n/)
     .map((value) => value.trim())
+    .reverse()
     .find((value) => re.test(value));
   if (!line) return null;
   const n = Number(line.split(/\s+/)[1]);
@@ -795,6 +796,7 @@ export function renderProject(ctx, options = {}) {
   const shotExisted = fs.existsSync(shotPath);
   const needsBuild = rebuild || !shotExisted;
   let builtBecauseMissing = false;
+  let activeToolchainKind = ctx.toolchain?.kind ?? null;
 
   // One build attempt: records buildMs and turns a busy/failed result into the
   // structured render error used by CLI and MCP.
@@ -859,6 +861,7 @@ export function renderProject(ctx, options = {}) {
       }
       const resolved = resolveToolchain(ctx);
       if (!resolved.ok) return fail('toolchain', resolved.message);
+      activeToolchainKind = resolved.toolchain?.kind ?? activeToolchainKind;
       const buildCtx = { ...ctx, toolchain: resolved.toolchain };
       let fresh = false;
       try {
@@ -878,6 +881,7 @@ export function renderProject(ctx, options = {}) {
     } else {
       const resolved = resolveToolchain(ctx);
       if (!resolved.ok) return fail('toolchain', resolved.message);
+      activeToolchainKind = resolved.toolchain?.kind ?? activeToolchainKind;
       const buildCtx = { ...ctx, toolchain: resolved.toolchain };
       try {
         ensureLvConf(ctx, warnings);
@@ -887,6 +891,15 @@ export function renderProject(ctx, options = {}) {
       const failure = runBuild(buildCtx);
       if (failure) return failure;
       builtBecauseMissing = !rebuild;
+    }
+  } else if (!activeToolchainKind) {
+    try {
+      const stamp = JSON.parse(fs.readFileSync(buildStampPath(ctx.buildDir), 'utf8'));
+      if (typeof stamp?.fingerprint?.toolchain?.kind === 'string' && stamp.fingerprint.toolchain.kind !== '') {
+        activeToolchainKind = stamp.fingerprint.toolchain.kind;
+      }
+    } catch {
+      // Optional metadata only.
     }
   }
 
@@ -1157,6 +1170,7 @@ export function renderProject(ctx, options = {}) {
       lvgl: ctx.lvgl.version ?? null,
       idf: ctx.idf?.version ?? null,
       frames: frameCount,
+      seed: effectiveSeed,
       allPages: true,
       ...(fontReport ? { font: fontReport } : {}),
       ...(allPagesMemory ? { memory: allPagesMemory } : {}),
@@ -1196,6 +1210,8 @@ export function renderProject(ctx, options = {}) {
       return fail('meta', `cannot write meta ${metaPath}: ${e.message}`, diagnostics);
     }
     result.meta = meta;
+    result.seed = effectiveSeed;
+    result.toolchain = activeToolchainKind;
     cleanupTemp();
     return result;
   }
@@ -1535,6 +1551,7 @@ export function renderProject(ctx, options = {}) {
     font: fontReport,
     mock: mockData,
     seed: reportedSeed,
+    toolchain: activeToolchainKind,
     ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
   };
 }

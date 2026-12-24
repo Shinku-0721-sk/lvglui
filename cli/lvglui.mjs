@@ -189,7 +189,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --sha256 <hex>    setup 预期 SHA-256 校验值（也可用 LVGLUI_SETUP_SHA256）
   --dir <target>    setup 自定义安装目录（默认 %LOCALAPPDATA%\\lvglui\\toolchains\\...）
   --version         打印工具版本与 CLI 路径后退出
-  --json            render / build / doctor / setup / new / preview 只向 stdout 输出结果 JSON，日志走 stderr
+  --json            render / replay / scenes / build / doctor / setup / new / preview 只向 stdout 输出结果 JSON，日志走 stderr
   --force           init 兼容参数（不覆盖已有文件）；setup 强制重新安装
   --no-render       init 后不做空白页渲染
   --port <n>        serve 起始端口（默认 8765）
@@ -516,8 +516,11 @@ export function validationProblem(command, flags, positionals) {
     if (flags.list === true) {
       if (positionals.length > 0) return 'replay --list 不接受额外参数';
       if (flags.toStep !== undefined || flags.branchGesture !== undefined
-        || flags.branchMock !== undefined || flags.save !== undefined || flags.verify !== undefined) {
-        return 'replay --list 不能与 --to-step/--branch-gesture/--branch-mock/--save/--verify 同用';
+        || flags.branchMock !== undefined || flags.save !== undefined || flags.verify !== undefined
+        || flags.expect !== undefined || flags.maxHeapPct !== undefined || flags.noBuild !== undefined
+        || flags.width !== undefined || flags.height !== undefined || flags.shape !== undefined
+        || flags.out !== undefined) {
+        return 'replay --list 不能与 --to-step/--branch-gesture/--branch-mock/--save/--verify/--expect/--max-heap-pct/--no-build/--width/--height/--shape/--out 同用';
       }
     } else {
       if (positionals.length === 0) return 'replay 需要一个剧本名称或路径: lvglui replay <name|path>';
@@ -619,7 +622,14 @@ export function validationProblem(command, flags, positionals) {
     if (command === 'render' && flags.allPages === true) return '--expect 不能与 --all-pages 同用';
     try {
       const list = parseExpectFlags(flags.expect);
-      validateExpectations(list);
+      if (command === 'render') {
+        const stepCount = Array.isArray(flags.interactions)
+          ? flags.interactions.length
+          : ((flags.tap?.length ?? 0) + (flags.gesture?.length ?? 0));
+        validateExpectations(list, { stepCount });
+      } else {
+        validateExpectations(list);
+      }
     } catch (e) {
       return e.message;
     }
@@ -739,6 +749,28 @@ async function runRender(flags) {
     }
   }
 
+  // Pre-validate scene save destinations before running any build or render.
+  let prevalidatedSavePath = null;
+  let prevalidatedSaveOnFailPath = null;
+  try {
+    if (flags.save !== undefined) {
+      prevalidatedSavePath = resolveScenePath(ctx, flags.save, {
+        baseDir: process.cwd(),
+        allowOutsideRoot: false,
+      });
+    }
+    if (flags.saveOnFail !== undefined) {
+      prevalidatedSaveOnFailPath = resolveScenePath(ctx, flags.saveOnFail, {
+        baseDir: process.cwd(),
+        allowOutsideRoot: false,
+      });
+    }
+  } catch (e) {
+    console.error(`[lvglui] ${e.message}`);
+    if (flags.json) writeJson({ ok: false, stage: 'scene', message: e.message });
+    return 2;
+  }
+
   const renderOptions = {
     frames: flags.frames,
     seed: flags.seed !== undefined ? validateSeed(flags.seed) : undefined,
@@ -791,12 +823,44 @@ async function runRender(flags) {
     }
   }
 
+  if (!result.ok && prevalidatedSaveOnFailPath
+    && (result.error?.stage === 'shot' || result.error?.stage === 'taps')) {
+    try {
+      const failure = {
+        stage: result.error.stage,
+        message: result.error.message ?? 'render failed',
+      };
+      const sceneObj = buildSceneFromRender(ctx, null, {
+        scenePath: prevalidatedSaveOnFailPath,
+        baseDir: process.cwd(),
+        page: flags.page ?? null,
+        scroll: flags.scroll ?? null,
+        frames: flags.frames,
+        seed: renderOptions.seed,
+        mock: result.mock ?? renderOptions.mock ?? null,
+        steps: orderedSteps,
+        maxHeapPct: flags.maxHeapPct,
+        expect: expectList,
+        failure,
+      });
+      saveScene(prevalidatedSaveOnFailPath, sceneObj);
+      value.savedScene = {
+        name: sceneObj.name,
+        path: prevalidatedSaveOnFailPath,
+        stepCount: sceneObj.steps.length,
+        fingerprint: sceneObj.fingerprint,
+        failure,
+      };
+    } catch (e) {
+      console.error(`[lvglui] failed to save failure scene: ${e.message}`);
+    }
+  }
+
   if (result.ok) {
     const hasFailure = assertions?.ok === false || result.budget?.exceeded === true;
-    const saveTarget = flags.save ?? (hasFailure ? flags.saveOnFail : undefined);
-    if (saveTarget) {
+    const savePath = prevalidatedSavePath ?? (hasFailure ? prevalidatedSaveOnFailPath : null);
+    if (savePath) {
       try {
-        const scenePath = resolveScenePath(ctx, saveTarget, { baseDir: process.cwd() });
         const failure = hasFailure
           ? {
               ...(assertions?.ok === false ? { expectFailed: assertions.results.filter((r) => !r.ok) } : {}),
@@ -804,21 +868,22 @@ async function runRender(flags) {
             }
           : null;
         const sceneObj = buildSceneFromRender(ctx, result, {
-      scenePath,
-      baseDir: process.cwd(),
-      page: flags.page ?? result.meta?.page ?? 0,
-      frames: flags.frames,
-      seed: renderOptions.seed,
-      mock: result.mock ?? null,
-      steps: orderedSteps,
-      maxHeapPct: flags.maxHeapPct,
-      expect: expectList,
-      failure,
-    });
-        saveScene(scenePath, sceneObj);
+          scenePath: savePath,
+          baseDir: process.cwd(),
+          page: flags.page !== undefined ? (result.meta?.page ?? flags.page) : null,
+          scroll: flags.scroll ?? null,
+          frames: flags.frames,
+          seed: renderOptions.seed,
+          mock: result.mock ?? null,
+          steps: orderedSteps,
+          maxHeapPct: flags.maxHeapPct,
+          expect: expectList,
+          failure,
+        });
+        saveScene(savePath, sceneObj);
         value.savedScene = {
           name: sceneObj.name,
-          path: scenePath,
+          path: savePath,
           stepCount: sceneObj.steps.length,
           fingerprint: sceneObj.fingerprint,
           ...(failure ? { failure } : {}),
@@ -867,6 +932,9 @@ async function runRender(flags) {
       console.warn(`[lvglui] warning: ${warning}`);
     }
   } else {
+    if (value.savedScene) {
+      console.error(`[lvglui] saved failure scene: ${value.savedScene.path}`);
+    }
     reportRenderFailure(result);
   }
 
@@ -941,8 +1009,9 @@ async function runReplay(flags, positionals) {
     return exitForRender(res);
   }
 
+  const exitOk = res.verifyOk !== false;
   const outValue = {
-    ok: res.verifyOk,
+    ok: exitOk,
     verifyOk: res.verifyOk,
     replay: res.replay,
     pngPath: res.render.pngPath,
@@ -954,7 +1023,7 @@ async function runReplay(flags, positionals) {
     meta: res.render.meta,
     ...(res.render.interaction ? { interaction: res.render.interaction } : {}),
     ...(res.assertions ? { assertions: res.assertions } : {}),
-    ...(res.savedAs ? { savedAs: res.savedAs } : {}),
+    ...(res.savedAs ? { savedAs: res.savedAs, savedScene: res.savedAs } : {}),
     warnings: res.warnings,
     diagnostics: res.diagnostics,
   };
@@ -977,12 +1046,12 @@ async function runReplay(flags, positionals) {
     if (res.savedAs) {
       console.log(`[lvglui] saved scene: ${res.savedAs.path} (${res.savedAs.stepCount} steps)`);
     }
-    if (!res.verifyOk) {
+    if (!exitOk) {
       console.error(`[lvglui] verify failed: ${(r.verifyReasons ?? []).join('; ')}`);
     }
   }
 
-  return res.verifyOk ? 0 : 1;
+  return exitOk ? 0 : 1;
 }
 
 async function runBuild(flags) {

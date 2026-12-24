@@ -364,7 +364,10 @@ export function computeSceneFingerprint(ctx, opts = {}) {
   for (const item of files) {
     hash.update(item.key);
     hash.update('\0');
-    hash.update(fs.readFileSync(item.full));
+    // Normalize CRLF -> LF on text source/config files so Windows and POSIX
+    // checkouts produce identical sourceHash values.
+    const normalized = fs.readFileSync(item.full, 'utf8').replace(/\r\n/g, '\n');
+    hash.update(normalized, 'utf8');
     hash.update('\0');
   }
 
@@ -404,13 +407,40 @@ export function diffSceneFingerprints(savedFp, currentFp) {
   };
 }
 
+const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/;
+const ILLEGAL_PATH_CHAR_RE = /[:*?"<>|\0]/;
+
+function sameNormalizedPath(a, b) {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === 'win32'
+    ? ra.toLowerCase() === rb.toLowerCase()
+    : ra === rb;
+}
+
+function isInsideRoot(rootDir, targetPath) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(targetPath);
+  const normRoot = process.platform === 'win32' ? rootAbs.toLowerCase() : rootAbs;
+  const normTarget = process.platform === 'win32' ? targetAbs.toLowerCase() : targetAbs;
+  const rel = path.relative(normRoot, normTarget);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 /**
  * Resolve a scene name or explicit path safely.
  * Pure names (`alarm-flow`) resolve under `<ctx.root>/.lvglui/scenes/<name>.json`.
- * Explicit paths (containing `/`, `\`, `:` or ending in `.json`) resolve relative
- * to `baseDir || ctx.root`.
+ * Explicit paths (containing `/`, `\`, Windows drive prefix `C:\`, or ending in
+ * `.json`) resolve relative to `baseDir || ctx.root`, must end with `.json`
+ * (when `requireJsonExt` is true), cannot contain illegal NTFS characters
+ * (`:`, `*`, `?`, `"`, `<`, `>`, `|`, `\0`), and cannot escape `ctx.root`
+ * unless `allowOutsideRoot: true`.
  */
-export function resolveScenePath(ctx, nameOrPath, { baseDir } = {}) {
+export function resolveScenePath(ctx, nameOrPath, {
+  baseDir,
+  allowOutsideRoot = false,
+  requireJsonExt = true,
+} = {}) {
   if (typeof nameOrPath !== 'string') {
     throw new Error('scene 名称或路径必须是非空字符串');
   }
@@ -426,9 +456,10 @@ export function resolveScenePath(ctx, nameOrPath, { baseDir } = {}) {
   }
 
   const root = ctx?.root ? path.resolve(ctx.root) : process.cwd();
+  const hasWinDrive = WIN_DRIVE_PREFIX_RE.test(nameOrPath);
   const isExplicitPath = nameOrPath.includes('/')
     || nameOrPath.includes('\\')
-    || nameOrPath.includes(':')
+    || hasWinDrive
     || nameOrPath.toLowerCase().endsWith('.json');
 
   if (!isExplicitPath) {
@@ -437,14 +468,26 @@ export function resolveScenePath(ctx, nameOrPath, { baseDir } = {}) {
     }
     const scenesDir = path.join(root, '.lvglui', 'scenes');
     const resolved = path.resolve(scenesDir, `${nameOrPath}.json`);
-    if (!resolved.startsWith(`${scenesDir}${path.sep}`)) {
+    if (!isInsideRoot(scenesDir, resolved)) {
       throw new Error(`scene 名称越界: ${JSON.stringify(nameOrPath)}`);
     }
     return resolved;
   }
 
+  const rest = hasWinDrive ? nameOrPath.slice(2) : nameOrPath;
+  if (ILLEGAL_PATH_CHAR_RE.test(rest)) {
+    throw new Error(`scene 路径包含非法字符: ${JSON.stringify(nameOrPath)}`);
+  }
+  if (requireJsonExt && !nameOrPath.toLowerCase().endsWith('.json')) {
+    throw new Error(`scene 显式路径必须以 .json 结尾: ${JSON.stringify(nameOrPath)}`);
+  }
+
   const base = baseDir ? path.resolve(baseDir) : root;
-  return path.resolve(base, nameOrPath);
+  const resolved = path.resolve(base, nameOrPath);
+  if (!allowOutsideRoot && !isInsideRoot(root, resolved)) {
+    throw new Error(`scene 路径不得逃逸出工程根目录 (${root}): ${JSON.stringify(nameOrPath)}`);
+  }
+  return resolved;
 }
 
 /** Derive a display name for a scene from its file path or explicit name. */
@@ -471,6 +514,11 @@ function validateSceneObject(obj, sourceLabel = 'scene') {
   validateSeed(obj.setup.seed);
   if (obj.setup.frames !== undefined && (!Number.isInteger(obj.setup.frames) || obj.setup.frames <= 0)) {
     throw new Error(`${sourceLabel}: setup.frames 必须是正整数`);
+  }
+  if (obj.setup.scroll !== undefined && obj.setup.scroll !== null) {
+    if (typeof obj.setup.scroll !== 'string' || obj.setup.scroll.trim() === '') {
+      throw new Error(`${sourceLabel}: setup.scroll 必须是非空字符串或 null`);
+    }
   }
   if (obj.steps.length > 0) {
     normalizeTimelineSteps(obj.steps);
@@ -524,7 +572,11 @@ export function loadScene(filePath) {
 export function listScenes(ctx) {
   const root = ctx?.root ? path.resolve(ctx.root) : process.cwd();
   const scenesDir = path.join(root, '.lvglui', 'scenes');
-  if (!fs.existsSync(scenesDir)) return [];
+  try {
+    if (!fs.statSync(scenesDir).isDirectory()) return [];
+  } catch {
+    return [];
+  }
 
   let currentFp = null;
   try {
@@ -579,56 +631,64 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
   const meta = renderResult?.meta ?? {};
   const name = options.name ?? (options.scenePath ? sceneNameFromPath(options.scenePath) : 'scene');
   const display = meta.display ?? ctx.display;
+  const effectiveToolchain = options.toolchain !== undefined
+    ? options.toolchain
+    : (renderResult?.toolchain ?? ctx?.toolchain?.kind ?? null);
   const fingerprint = options.fingerprint ?? computeSceneFingerprint(ctx, {
     width: display?.width,
     height: display?.height,
     shape: display?.shape,
-    toolchain: options.toolchain,
+    toolchain: effectiveToolchain,
   });
 
   const normalizedSteps = Array.isArray(options.steps)
-    ? options.steps.map((s) => {
-        if (isPlainObject(s) && s.type === 'gesture' && typeof s.gesture === 'string') {
-          return parseTimelineStep(s, { baseDir: options.baseDir ?? ctx.root, display });
-        }
-        return parseTimelineStep(s, { baseDir: options.baseDir ?? ctx.root, display });
-      })
+    ? options.steps.map((s) => parseTimelineStep(s, { baseDir: options.baseDir ?? ctx.root, display }))
     : [];
   const sceneSteps = normalizedSteps.map((s) => toSceneStep(s));
 
-  const outDir = meta.project && renderResult.metaPath
-    ? path.dirname(renderResult.metaPath)
-    : (renderResult.metaPath ? path.dirname(renderResult.metaPath) : null);
+  const outDir = renderResult?.metaPath ? path.dirname(renderResult.metaPath) : null;
+  const hasBaseline = Boolean(renderResult && renderResult.ok !== false && renderResult.meta);
 
-  const interaction = renderResult.interaction ?? meta.interaction ?? null;
-  const baselineSteps = [];
-  const step0Screen = interaction?.initialScreen
-    ?? (sceneSteps.length === 0 && renderResult.treePath ? readRootScreenName(renderResult.treePath) : null);
-  baselineSteps.push({
-    step: 0,
-    virtualTimeMs: interaction?.initialVirtualTimeMs ?? meta.virtualTimeMs ?? (meta.frames ?? 12) * FRAME_MS,
-    sha256: interaction?.initialPngSha256 ?? (sceneSteps.length === 0 ? (meta.png?.sha256 ?? null) : null),
-    screen: step0Screen ?? null,
-  });
+  let baseline = null;
+  if (hasBaseline) {
+    const interaction = renderResult.interaction ?? meta.interaction ?? null;
+    const baselineSteps = [];
+    const step0Screen = interaction?.initialScreen
+      ?? (sceneSteps.length === 0 && renderResult.treePath ? readRootScreenName(renderResult.treePath) : null);
+    baselineSteps.push({
+      step: 0,
+      virtualTimeMs: interaction?.initialVirtualTimeMs ?? meta.virtualTimeMs ?? (meta.frames ?? 12) * FRAME_MS,
+      sha256: interaction?.initialPngSha256 ?? (sceneSteps.length === 0 ? (meta.png?.sha256 ?? null) : null),
+      screen: step0Screen ?? null,
+    });
 
-  if (interaction && Array.isArray(interaction.steps)) {
-    for (const s of interaction.steps) {
-      const screen = outDir && s.tree ? readRootScreenName(path.join(outDir, s.tree)) : null;
-      baselineSteps.push({
-        step: s.step,
-        virtualTimeMs: s.virtualTimeMs ?? s.captureMs ?? null,
-        sha256: s.sha256 ?? null,
-        screen,
-      });
-    }
-  }
-
-  const heapInfo = meta.memory?.lvgl
-    ? {
-        usedPct: meta.memory.lvgl.usedPct ?? null,
-        fragPct: meta.memory.lvgl.fragPct ?? null,
+    if (interaction && Array.isArray(interaction.steps)) {
+      for (const s of interaction.steps) {
+        const screen = outDir && s.tree ? readRootScreenName(path.join(outDir, s.tree)) : null;
+        baselineSteps.push({
+          step: s.step,
+          virtualTimeMs: s.virtualTimeMs ?? s.captureMs ?? null,
+          sha256: s.sha256 ?? null,
+          screen,
+        });
       }
-    : null;
+    }
+
+    const heapInfo = meta.memory?.lvgl
+      ? {
+          usedPct: meta.memory.lvgl.usedPct ?? null,
+          fragPct: meta.memory.lvgl.fragPct ?? null,
+        }
+      : null;
+
+    baseline = {
+      virtualTimeMs: meta.virtualTimeMs ?? baselineSteps.at(-1)?.virtualTimeMs ?? null,
+      finalSha256: meta.png?.sha256 ?? null,
+      warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
+      heap: heapInfo,
+      steps: baselineSteps,
+    };
+  }
 
   const budgets = {};
   if (options.maxHeapPct !== undefined && options.maxHeapPct !== null) {
@@ -640,6 +700,9 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
     budgets.expect = options.expect;
   }
 
+  const resolvedPage = options.page !== undefined ? options.page : (meta.page ?? null);
+  const resolvedScroll = meta.scroll?.spec ?? options.scroll ?? null;
+
   return {
     schema: SCENE_SCHEMA,
     name,
@@ -647,20 +710,15 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
     lvgluiVersion: readToolVersion(),
     fingerprint,
     setup: {
-      page: options.page ?? meta.page ?? 0,
+      page: resolvedPage,
+      scroll: resolvedScroll,
       frames: meta.frames ?? options.frames ?? 12,
       seed: validateSeed(meta.seed ?? options.seed),
       mock: meta.mock ?? options.mock ?? null,
     },
     steps: sceneSteps,
     budgets,
-    baseline: {
-      virtualTimeMs: meta.virtualTimeMs ?? baselineSteps.at(-1)?.virtualTimeMs ?? null,
-      finalSha256: meta.png?.sha256 ?? null,
-      warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
-      heap: heapInfo,
-      steps: baselineSteps,
-    },
+    baseline,
     failure: options.failure ?? null,
     parent: options.parent ?? null,
   };
@@ -681,7 +739,10 @@ function diffWarnings(baselineWarnings = [], actualWarnings = []) {
  */
 export function replayScene(ctx, opts = {}) {
   const baseDir = opts.baseDir ?? process.cwd();
-  const scenePath = resolveScenePath(ctx, opts.scene, { baseDir });
+  const scenePath = resolveScenePath(ctx, opts.scene, {
+    baseDir,
+    allowOutsideRoot: opts.allowOutsideRoot === true,
+  });
   const scene = loadScene(scenePath);
   const totalSavedSteps = scene.steps.length;
 
@@ -693,11 +754,18 @@ export function replayScene(ctx, opts = {}) {
     targetStep = opts.toStep;
   }
 
-  const width = opts.width ?? scene.fingerprint?.width ?? ctx.display.width;
-  const height = opts.height ?? scene.fingerprint?.height ?? ctx.display.height;
-  const shape = opts.shape ?? scene.fingerprint?.shape ?? ctx.display.shape ?? 'rect';
+  // Prefer explicit overrides, then current project ctx.display so config edits
+  // (e.g. resolution or shape) are faithfully detected in fingerprintDiff.
+  const width = opts.width ?? ctx.display?.width ?? scene.fingerprint?.width;
+  const height = opts.height ?? ctx.display?.height ?? scene.fingerprint?.height;
+  const shape = opts.shape ?? ctx.display?.shape ?? scene.fingerprint?.shape ?? 'rect';
   const effectiveDisplay = { ...ctx.display, width, height, shape };
   const effectiveCtx = { ...ctx, display: effectiveDisplay };
+
+  // Pre-validate saveAs before running any build/render.
+  const savePath = opts.saveAs
+    ? resolveScenePath(effectiveCtx, opts.saveAs, { baseDir, allowOutsideRoot: false })
+    : null;
 
   const branchNormalized = [];
   if (opts.branchMock !== undefined && opts.branchMock !== null) {
@@ -743,17 +811,24 @@ export function replayScene(ctx, opts = {}) {
     ? opts.maxHeapPct
     : (scene.budgets?.maxHeapPct ?? undefined);
 
-  // Page: only pass page when the project supports the multi-page contract.
-  const savedPage = scene.setup?.page;
-  const usePage = effectiveCtx.pages?.supported === true && savedPage !== undefined && savedPage !== null
-    ? savedPage
-    : undefined;
+  // Page: only pass page when the saved scene explicitly recorded one.
+  // If the scene requires a page but the project lost ui_page_* support, fail
+  // loudly instead of silently falling back to the single-entry path.
+  const savedPage = scene.setup?.page ?? null;
+  let usePage;
+  if (savedPage !== null) {
+    if (effectiveCtx.pages?.supported !== true) {
+      throw new Error(`剧本要求页面 ${JSON.stringify(savedPage)}，但当前工程不支持 ui_page_* 多页契约`);
+    }
+    usePage = savedPage;
+  }
 
   const renderOpts = {
     frames: scene.setup?.frames ?? 12,
     seed: validateSeed(scene.setup?.seed),
     mock: scene.setup?.mock ?? undefined,
     page: usePage,
+    scroll: scene.setup?.scroll ?? undefined,
     shape,
     maxHeapPct: effectiveMaxHeapPct,
     rebuild: opts.noBuild === true ? false : undefined,
@@ -789,7 +864,12 @@ export function replayScene(ctx, opts = {}) {
     });
   }
 
-  const currentFp = computeSceneFingerprint(effectiveCtx, { width, height, shape, toolchain: opts.toolchain });
+  const currentFp = computeSceneFingerprint(effectiveCtx, {
+    width,
+    height,
+    shape,
+    toolchain: opts.toolchain !== undefined ? opts.toolchain : (renderRes.toolchain ?? effectiveCtx.toolchain?.kind ?? null),
+  });
   const fpDiff = diffSceneFingerprints(scene.fingerprint, currentFp);
 
   const baselineStep = !branched && Array.isArray(scene.baseline?.steps)
@@ -798,15 +878,20 @@ export function replayScene(ctx, opts = {}) {
 
   const actualSha256 = renderRes.meta?.png?.sha256 ?? null;
   const actualVirtualTimeMs = renderRes.meta?.virtualTimeMs ?? null;
-  const baselineSha256 = baselineStep ? (baselineStep.sha256 ?? null) : null;
-  const baselineVirtualTimeMs = baselineStep ? (baselineStep.virtualTimeMs ?? null) : null;
+  const baselineSha256 = baselineStep
+    ? (baselineStep.sha256 ?? null)
+    : (!branched && targetStep === totalSavedSteps ? (scene.baseline?.finalSha256 ?? null) : null);
+  const baselineVirtualTimeMs = baselineStep
+    ? (baselineStep.virtualTimeMs ?? null)
+    : (!branched && targetStep === totalSavedSteps ? (scene.baseline?.virtualTimeMs ?? null) : null);
+  const hasBaseline = baselineSha256 !== null || baselineVirtualTimeMs !== null;
   const pixelMatch = baselineSha256 !== null && actualSha256 !== null
     ? actualSha256 === baselineSha256
     : null;
   const virtualTimeMatch = baselineVirtualTimeMs !== null && actualVirtualTimeMs !== null
     ? actualVirtualTimeMs === baselineVirtualTimeMs
     : null;
-  const determinismOk = fpDiff.match && baselineStep !== null
+  const determinismOk = fpDiff.match && !branched && hasBaseline
     ? (pixelMatch === true && virtualTimeMatch === true)
     : null;
 
@@ -824,9 +909,17 @@ export function replayScene(ctx, opts = {}) {
   const verify = opts.verify === true;
   const verifyReasons = [];
   if (verify) {
-    if (fpDiff.match && !branched && baselineStep !== null) {
-      if (pixelMatch === false) verifyReasons.push(`像素 SHA-256 不一致 (expected ${baselineSha256}, actual ${actualSha256})`);
-      if (virtualTimeMatch === false) verifyReasons.push(`虚拟时间不一致 (expected ${baselineVirtualTimeMs}ms, actual ${actualVirtualTimeMs}ms)`);
+    if (fpDiff.match && !branched) {
+      if (pixelMatch === false) {
+        verifyReasons.push(`像素 SHA-256 不一致 (expected ${baselineSha256}, actual ${actualSha256})`);
+      } else if (pixelMatch === null) {
+        verifyReasons.push(`缺少第 ${targetStep} 步基线像素 SHA-256`);
+      }
+      if (virtualTimeMatch === false) {
+        verifyReasons.push(`虚拟时间不一致 (expected ${baselineVirtualTimeMs}ms, actual ${actualVirtualTimeMs}ms)`);
+      } else if (virtualTimeMatch === null) {
+        verifyReasons.push(`缺少第 ${targetStep} 步基线虚拟时间`);
+      }
     }
     if (assertions && !assertions.ok) {
       verifyReasons.push(`断言失败 (${assertions.failed}/${assertions.passed + assertions.failed})`);
@@ -835,14 +928,16 @@ export function replayScene(ctx, opts = {}) {
       verifyReasons.push(`堆预算超限 (${actualHeap?.usedPct}% > ${renderRes.budget?.heapPct}%)`);
     }
   }
-  const verifyOk = verifyReasons.length === 0;
+  const verifyOk = verify ? verifyReasons.length === 0 : null;
 
   let savedAs = null;
-  if (opts.saveAs) {
-    const savePath = resolveScenePath(effectiveCtx, opts.saveAs, { baseDir });
-    const parent = (branched || targetStep < totalSavedSteps)
-      ? { name: scene.name ?? sceneNameFromPath(scenePath), path: scenePath, fromStep: targetStep }
-      : null;
+  if (savePath) {
+    const isSelfOverwrite = sameNormalizedPath(savePath, scenePath);
+    const parent = isSelfOverwrite
+      ? (scene.parent ?? null)
+      : ((branched || targetStep < totalSavedSteps)
+        ? { name: scene.name ?? sceneNameFromPath(scenePath), path: scenePath, fromStep: targetStep }
+        : null);
     const failure = (assertions?.ok === false || budgetExceeded)
       ? {
           ...(assertions?.ok === false ? { expectFailed: assertions.results.filter((r) => !r.ok) } : {}),
@@ -852,8 +947,11 @@ export function replayScene(ctx, opts = {}) {
     const newScene = buildSceneFromRender(effectiveCtx, renderRes, {
       name: sceneNameFromPath(savePath),
       scenePath: savePath,
+      baseDir,
       fingerprint: currentFp,
-      page: scene.setup?.page ?? 0,
+      toolchain: currentFp.toolchain,
+      page: savedPage,
+      scroll: scene.setup?.scroll ?? null,
       frames: scene.setup?.frames ?? 12,
       seed: scene.setup?.seed ?? DEFAULT_SEED,
       mock: scene.setup?.mock ?? null,

@@ -27,6 +27,7 @@ import { validateMockObject } from '../core/mock.mjs';
 import {
   buildSceneFromRender,
   listScenes,
+  loadScene,
   replayScene,
   resolveScenePath,
   saveScene,
@@ -209,6 +210,7 @@ const GESTURES_ARG = {
     'wait{waitMs|waitFrames}（必填 >0，仅推进虚拟时间）；' +
     'key{key,wait?=100ms}（物理按键：up/down/left/right/enter/esc/next/prev/home/end/backspace/del，按下 33ms 后松开）；' +
     'enc{action:"turn",steps,wait?=100ms} | enc{action:"press",wait?=150ms} | enc{action:"longpress",hold?=600ms,wait?=150ms}（旋钮编码器，steps 为 -100..100 非零整数）。' +
+    '另支持时间轴中途动态 Mock（字符串 "mock:{...}" / "mock-replace:{...}" / "mock:@file.json" / "mock_clear"，或对象 {type:"mock",mock:{...},merge?} / {type:"mock_clear"}，每次切换推进 1 帧 33ms 刷新）。' +
     'target 形如 "@btn_ok"（仅 [A-Za-z0-9_.-]{1,64}，需 LV_USE_OBJ_NAME=1）；dir 为 up|down|left|right。' +
     '时长可用 *Frames（每帧 33ms）或 *Ms，二者互斥；不能与 taps 或 allPages 同用',
   items: {
@@ -482,6 +484,9 @@ const TOOLS = [
       type: 'object',
       properties: {
         project: PROJECT_ARG,
+        width: WIDTH_ARG,
+        height: HEIGHT_ARG,
+        shape: SHAPE_ARG,
         list: { type: 'boolean', description: '设为 true 时仅列出 .lvglui/scenes/ 下全部剧本，无需传 scene' },
         scene: { type: 'string', minLength: 1, description: '剧本名称或路径（list:true 时不可传）' },
         toStep: { type: 'integer', minimum: 0, description: '可选：只重放到第 N 步（0..steps.length）' },
@@ -687,6 +692,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       return errorResult(`frames 必须是 1..${FRAMES_MAX} 的整数`);
     }
     if (args.seed !== undefined) {
+      if (typeof args.seed !== 'number') {
+        return errorResult(`seed 必须是 0..4294967295 的无符号整数，收到 ${args.seed === null ? 'null' : typeof args.seed}`);
+      }
       try {
         validateSeed(args.seed);
       } catch (e) {
@@ -756,8 +764,59 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     }
     const ctx = load(project, true, args);
     if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
+
+    // Pre-validate scene save paths before running any build or render.
+    let prevalidatedSavePath = null;
+    let prevalidatedSaveOnFailPath = null;
+    try {
+      if (args.saveScene !== undefined) {
+        prevalidatedSavePath = resolveScenePath(ctx, args.saveScene, {
+          baseDir: ctx.root,
+          allowOutsideRoot: false,
+        });
+      }
+      if (args.saveOnFail !== undefined) {
+        prevalidatedSaveOnFailPath = resolveScenePath(ctx, args.saveOnFail, {
+          baseDir: ctx.root,
+          allowOutsideRoot: false,
+        });
+      }
+    } catch (e) {
+      return errorResult(e.message);
+    }
+
     const r = renderProject(ctx, renderToolOptions(args));
     if (!r.ok) {
+      let failedSavedScene;
+      if (prevalidatedSaveOnFailPath && (r.error?.stage === 'shot' || r.error?.stage === 'taps')) {
+        try {
+          const failure = { stage: r.error.stage, message: r.error.message ?? 'render failed' };
+          const rawSteps = args.gestures ?? (args.taps ?? []).map((t) => ({ type: 'tap', ...t }));
+          const sceneObj = buildSceneFromRender(ctx, null, {
+            scenePath: prevalidatedSaveOnFailPath,
+            baseDir: ctx.root,
+            page: args.page ?? null,
+            scroll: args.scroll ?? null,
+            frames: args.frames,
+            seed: args.seed,
+            mock: r.mock ?? args.mock ?? null,
+            steps: rawSteps,
+            maxHeapPct: args.maxHeapPct,
+            expect: args.expect,
+            failure,
+          });
+          saveScene(prevalidatedSaveOnFailPath, sceneObj);
+          failedSavedScene = {
+            name: sceneObj.name,
+            path: prevalidatedSaveOnFailPath,
+            stepCount: sceneObj.steps.length,
+            fingerprint: sceneObj.fingerprint,
+            failure,
+          };
+        } catch {
+          // Preserve original render error even if failure scene write fails.
+        }
+      }
       return toolResult(
         {
           ok: false,
@@ -769,6 +828,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
           holder: r.error?.holder ?? null,
           diagnostics: r.diagnostics,
           buildLog: r.error?.buildLog ?? r.buildLog ?? null,
+          ...(failedSavedScene ? { savedScene: failedSavedScene } : {}),
           problems: ctx.problems,
         },
         true,
@@ -801,10 +861,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
 
     let savedScene;
     const hasFailure = assertions?.ok === false || r.budget?.exceeded === true;
-    const saveTarget = args.saveScene ?? (hasFailure ? args.saveOnFail : undefined);
-    if (saveTarget) {
+    const savePath = prevalidatedSavePath ?? (hasFailure ? prevalidatedSaveOnFailPath : null);
+    if (savePath) {
       try {
-        const scenePath = resolveScenePath(ctx, saveTarget, { baseDir: ctx.root });
         const failure = hasFailure
           ? {
               ...(assertions?.ok === false ? { expectFailed: assertions.results.filter((x) => !x.ok) } : {}),
@@ -813,9 +872,10 @@ export async function callTool(name, args = {}, serverOptions = {}) {
           : null;
         const rawSteps = args.gestures ?? (args.taps ?? []).map((t) => ({ type: 'tap', ...t }));
         const sceneObj = buildSceneFromRender(ctx, r, {
-          scenePath,
+          scenePath: savePath,
           baseDir: ctx.root,
-          page: args.page ?? r.meta?.page ?? 0,
+          page: args.page !== undefined ? (r.meta?.page ?? args.page) : null,
+          scroll: args.scroll ?? null,
           frames: args.frames,
           seed: args.seed,
           mock: r.mock ?? null,
@@ -824,10 +884,10 @@ export async function callTool(name, args = {}, serverOptions = {}) {
           expect: args.expect,
           failure,
         });
-        saveScene(scenePath, sceneObj);
+        saveScene(savePath, sceneObj);
         savedScene = {
           name: sceneObj.name,
-          path: scenePath,
+          path: savePath,
           stepCount: sceneObj.steps.length,
           fingerprint: sceneObj.fingerprint,
           ...(failure ? { failure } : {}),
@@ -989,8 +1049,12 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     if (args.list === true) {
       if (args.scene !== undefined || args.toStep !== undefined
         || args.branchSteps !== undefined || args.branchMock !== undefined
-        || args.saveAs !== undefined || args.verify !== undefined) {
-        return errorResult('list: true 不能与 scene / toStep / branchSteps / branchMock / saveAs / verify 同时传入');
+        || args.saveAs !== undefined || args.verify !== undefined
+        || args.expect !== undefined || args.maxHeapPct !== undefined
+        || args.noBuild !== undefined || args.width !== undefined
+        || args.height !== undefined || args.shape !== undefined
+        || args.includeImage !== undefined || args.treeMode !== undefined) {
+        return errorResult('list: true 不能与 scene / toStep / branchSteps / branchMock / saveAs / verify / expect / maxHeapPct / noBuild / width / height / shape / includeImage / treeMode 同时传入');
       }
       const ctx = load(project, true, args);
       if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
@@ -1000,7 +1064,28 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       return errorResult('replay_scene 需要非空字符串 scene（或传 list: true 列出剧本）');
     }
 
-    const ctx = load(project, true, args);
+    let ctx = load(project, true, args);
+    if (!ctx.ok && args.width === undefined && args.height === undefined) {
+      // If the project lacks display in lvglui.json, fall back to the saved
+      // scene's recorded geometry before giving up.
+      try {
+        const prePath = resolveScenePath({ root: project }, args.scene, {
+          baseDir: project,
+          allowOutsideRoot: false,
+        });
+        const preScene = loadScene(prePath);
+        if (Number.isInteger(preScene.fingerprint?.width) && Number.isInteger(preScene.fingerprint?.height)) {
+          ctx = load(project, true, {
+            ...args,
+            width: preScene.fingerprint.width,
+            height: preScene.fingerprint.height,
+            shape: args.shape ?? preScene.fingerprint.shape,
+          });
+        }
+      } catch {
+        // Keep the original load error below.
+      }
+    }
     if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
 
     let res;
@@ -1008,6 +1093,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       res = replayScene(ctx, {
         scene: args.scene,
         baseDir: ctx.root,
+        allowOutsideRoot: false,
         toStep: args.toStep,
         branchSteps: args.branchSteps,
         branchMock: args.branchMock,
@@ -1015,6 +1101,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         maxHeapPct: args.maxHeapPct,
         verify: args.verify === true,
         saveAs: args.saveAs,
+        width: args.width,
+        height: args.height,
+        shape: args.shape,
         noBuild: args.noBuild === true,
       });
     } catch (e) {
@@ -1045,10 +1134,11 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       treeField = { tree: buildInteractiveTree(rawTree) };
     }
 
+    const ok = res.verifyOk !== false;
     const payload = {
-      ok: res.verifyOk,
+      ok,
       verifyOk: res.verifyOk,
-      ...(res.verifyOk ? {} : { message: (res.replay.verifyReasons ?? []).join('; ') }),
+      ...(ok ? {} : { message: (res.replay.verifyReasons ?? []).join('; ') }),
       replay: res.replay,
       pngPath: r.pngPath,
       treePath: r.treePath,
@@ -1069,7 +1159,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       content.push({ type: 'image', data: image, mimeType: 'image/png' });
     }
     content.push(jsonText(payload));
-    return { content, isError: !res.verifyOk };
+    return { content, isError: !ok };
   }
 
   if (name === 'preview_ui') {

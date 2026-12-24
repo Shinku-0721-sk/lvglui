@@ -11,7 +11,7 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 
 import { shotExeName } from '../../core/platform.mjs';
-import { loadScene } from '../../core/scene.mjs';
+import { loadScene, saveScene } from '../../core/scene.mjs';
 import { ensureFixture, runCli } from './helpers/fixture.mjs';
 
 const fx = ensureFixture('scene-replay');
@@ -114,6 +114,10 @@ test('scene replay: save, deterministic Fast Skip replay, toStep, branch, source
   const sceneDoc = loadScene(savedRes.savedScene.path);
   assert.equal(sceneDoc.schema, 'lvglui-scene-v1');
   assert.equal(sceneDoc.setup.seed, 42);
+  assert.equal(sceneDoc.setup.page, null);
+  assert.equal(sceneDoc.setup.scroll, null);
+  assert.ok(sceneDoc.fingerprint.toolchain === 'gcc' || sceneDoc.fingerprint.toolchain === 'msvc',
+    `expected real toolchain kind, got ${JSON.stringify(sceneDoc.fingerprint.toolchain)}`);
   assert.equal(sceneDoc.steps.length, 4);
   assert.equal(sceneDoc.baseline.steps.length, 5); // step 0..4
 
@@ -194,8 +198,73 @@ test('scene replay: save, deterministic Fast Skip replay, toStep, branch, source
   assert.equal(findByName(brTree, 'lbl_status')?.text, 'HOT');
   assert.equal(findByName(brTree, 'lbl_mode')?.text, 'MODE:2');
   const branchedDoc = loadScene(br.savedAs.path);
+  assert.deepEqual(br.savedScene, br.savedAs);
   assert.equal(branchedDoc.parent.name, 'alarm-flow');
   assert.equal(branchedDoc.parent.fromStep, 1);
+
+  // P1-2: verify=false reports verifyOk: null.
+  const noVerify = runCli([
+    'replay', 'alarm-flow',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'scene-noverify'),
+    '--json',
+  ]);
+  assert.equal(noVerify.status, 0, noVerify.stderr);
+  assert.equal(noVerify.json().verifyOk, null);
+
+  // P1-2: verify=true fails when baseline digest is missing.
+  const missingBasePath = path.join(fx.projectDir, '.lvglui', 'scenes', 'missing-base.json');
+  saveScene(missingBasePath, { ...sceneDoc, name: 'missing-base', baseline: null });
+  const missBaseRun = runCli([
+    'replay', 'missing-base',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'scene-missing-base'),
+    '--verify',
+    '--json',
+  ]);
+  assert.equal(missBaseRun.status, 1, `expected exit 1 on missing baseline:\n${missBaseRun.stdout}`);
+  assert.equal(missBaseRun.json().verifyOk, false);
+
+  // P1-5: self-overwrite replay must not create a self-referencing parent cycle.
+  const selfCopyPath = path.join(fx.projectDir, '.lvglui', 'scenes', 'self-overwrite.json');
+  saveScene(selfCopyPath, { ...sceneDoc, name: 'self-overwrite', parent: null });
+  const selfRun = runCli([
+    'replay', 'self-overwrite',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'scene-self'),
+    '--to-step', '1',
+    '--save', 'self-overwrite',
+    '--json',
+  ]);
+  assert.equal(selfRun.status, 0, selfRun.stderr);
+  assert.equal(loadScene(selfCopyPath).parent, null);
+
+  // P0-1 / P1-5: path traversal on --save fails fast with exit 2.
+  const travRun = runCli([
+    'render',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'scene-trav'),
+    '--save', '../../evil.json',
+    '--json',
+  ]);
+  assert.equal(travRun.status, 2);
+
+  // P1-6: --save-on-fail captures runtime shot failure while preserving exit code.
+  const shotFailRun = runCli([
+    'render',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'scene-shot-fail'),
+    '--frames', '2',
+    '--gesture', 'tap:@does_not_exist',
+    '--save-on-fail', 'shot-fail-scene',
+    '--json',
+  ]);
+  assert.notEqual(shotFailRun.status, 0, 'expected non-zero exit on missing @target');
+  const shotFailBody = shotFailRun.json();
+  assert.ok(shotFailBody.savedScene && fs.existsSync(shotFailBody.savedScene.path));
+  const shotFailDoc = loadScene(shotFailBody.savedScene.path);
+  assert.equal(shotFailDoc.baseline, null);
+  assert.equal(shotFailDoc.failure?.stage, 'shot');
 
   // 5. List scenes via `lvglui scenes --json`.
   const scenesRun = runCli(['scenes', '--project', fx.projectDir, '--json']);
@@ -251,6 +320,23 @@ test('scene replay: save, deterministic Fast Skip replay, toStep, branch, source
   assert.ok(mut.replay.fingerprintDiff.includes('sourceHash'));
   assert.equal(mut.replay.pixelMatch, false);
   assert.equal(mut.replay.sourceChanged, true);
+
+  // P1-1: changing lvglui.json display size must be detected in fingerprintDiff.
+  const cfgPath = path.join(copyDir, 'lvglui.json');
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg.display = { ...cfg.display, width: 320, height: 240 };
+  fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+  const resizeRun = runCli([
+    'replay', 'alarm-flow',
+    '--project', copyDir,
+    '--out', path.join(copyDir, '.lvglui', 'out-resize'),
+    '--json',
+  ]);
+  assert.equal(resizeRun.status, 0, `resized replay failed:\n${resizeRun.stdout}\n${resizeRun.stderr}`);
+  const rsz = resizeRun.json();
+  assert.equal(rsz.replay.fingerprintMatch, false);
+  assert.ok(rsz.replay.fingerprintDiff.includes('width'));
+  assert.ok(rsz.replay.fingerprintDiff.includes('height'));
 
   // 8. Real MCP stdio round-trip: render_ui(saveScene) + replay_scene(list, verify, branch).
   const srv = startMcpServer();
@@ -314,4 +400,90 @@ test('scene replay: save, deterministic Fast Skip replay, toStep, branch, source
     await srv.close();
   }
   assert.equal(srv.stderr, '', `MCP server wrote to stderr:\n${srv.stderr}`);
+});
+
+test('M19c regressions: multi-page without/with --page and --scroll scene replay --verify', {
+  skip: SKIP,
+  timeout: 15 * 60 * 1000,
+}, () => {
+  // 1. Multi-page fixture `basic`: no --page saves setup.page=null; --page 0 saves resolved page name.
+  const basicFx = ensureFixture('basic');
+  if (!basicFx.skip) {
+    const noPage = runCli([
+      'render',
+      '--project', basicFx.projectDir,
+      '--out', path.join(basicFx.outDir, 'm19c-nopage'),
+      '--frames', '2',
+      '--save', 'm19c-nopage',
+      '--json',
+    ]);
+    assert.equal(noPage.status, 0, noPage.stderr);
+    const noPageDoc = loadScene(noPage.json().savedScene.path);
+    assert.equal(noPageDoc.setup.page, null);
+
+    const noPageReplay = runCli([
+      'replay', 'm19c-nopage',
+      '--project', basicFx.projectDir,
+      '--out', path.join(basicFx.outDir, 'm19c-nopage-rep'),
+      '--verify',
+      '--json',
+    ]);
+    assert.equal(noPageReplay.status, 0, `${noPageReplay.stdout}\n${noPageReplay.stderr}`);
+    assert.equal(noPageReplay.json().verifyOk, true);
+    assert.equal(noPageReplay.json().replay.pixelMatch, true);
+
+    const withPage = runCli([
+      'render',
+      '--project', basicFx.projectDir,
+      '--out', path.join(basicFx.outDir, 'm19c-page0'),
+      '--frames', '2',
+      '--page', '0',
+      '--save', 'm19c-page0',
+      '--json',
+    ]);
+    assert.equal(withPage.status, 0, withPage.stderr);
+    const withPageDoc = loadScene(withPage.json().savedScene.path);
+    assert.equal(withPageDoc.setup.page, withPage.json().meta.page);
+    assert.notEqual(withPageDoc.setup.page, null);
+
+    const withPageReplay = runCli([
+      'replay', 'm19c-page0',
+      '--project', basicFx.projectDir,
+      '--out', path.join(basicFx.outDir, 'm19c-page0-rep'),
+      '--verify',
+      '--json',
+    ]);
+    assert.equal(withPageReplay.status, 0, `${withPageReplay.stdout}\n${withPageReplay.stderr}`);
+    assert.equal(withPageReplay.json().verifyOk, true);
+    assert.equal(withPageReplay.json().replay.pixelMatch, true);
+  }
+
+  // 2. Scrollable fixture `gestures`: --scroll persists setup.scroll and replays identically.
+  const gestFx = ensureFixture('gestures');
+  if (!gestFx.skip) {
+    const scrollSave = runCli([
+      'render',
+      '--project', gestFx.projectDir,
+      '--out', path.join(gestFx.outDir, 'm19c-scroll'),
+      '--frames', '2',
+      '--scroll', '120',
+      '--save', 'm19c-scroll',
+      '--json',
+    ]);
+    assert.equal(scrollSave.status, 0, `${scrollSave.stdout}\n${scrollSave.stderr}`);
+    const scrollDoc = loadScene(scrollSave.json().savedScene.path);
+    assert.equal(scrollDoc.setup.scroll, '120');
+
+    const scrollReplay = runCli([
+      'replay', 'm19c-scroll',
+      '--project', gestFx.projectDir,
+      '--out', path.join(gestFx.outDir, 'm19c-scroll-rep'),
+      '--verify',
+      '--json',
+    ]);
+    assert.equal(scrollReplay.status, 0, `${scrollReplay.stdout}\n${scrollReplay.stderr}`);
+    assert.equal(scrollReplay.json().verifyOk, true);
+    assert.equal(scrollReplay.json().replay.pixelMatch, true);
+    assert.equal(scrollReplay.json().replay.virtualTimeMatch, true);
+  }
 });

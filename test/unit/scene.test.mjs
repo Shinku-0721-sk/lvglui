@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import {
   SCENE_SCHEMA,
+  buildSceneFromRender,
   computeSceneFingerprint,
   diffSceneFingerprints,
   formatGestureSpec,
@@ -17,6 +18,7 @@ import {
   materializeTimelineMockSteps,
   normalizeTimelineSteps,
   parseTimelineStep,
+  replayScene,
   resolveScenePath,
   saveScene,
   toSceneStep,
@@ -81,16 +83,33 @@ test('resolveScenePath enforces safe pure names and supports explicit paths', ()
     assert.equal(resolveScenePath(ctx, 'alarm-flow_1'), expected);
     assert.equal(resolveScenePath(ctx, 'v1.2-demo'), path.join(ctx.root, '.lvglui', 'scenes', 'v1.2-demo.json'));
 
-    // Explicit paths resolve relative to baseDir or ctx.root.
-    const customBase = path.join(base, 'cwd');
+    // Explicit paths inside ctx.root resolve relative to baseDir or ctx.root.
+    const insideBase = path.join(ctx.root, 'sub');
     assert.equal(
-      resolveScenePath(ctx, 'sub/custom.json', { baseDir: customBase }),
-      path.resolve(customBase, 'sub/custom.json'),
+      resolveScenePath(ctx, 'nested/custom.json', { baseDir: insideBase }),
+      path.resolve(insideBase, 'nested/custom.json'),
     );
     assert.equal(
       resolveScenePath(ctx, 'direct.json'),
       path.resolve(ctx.root, 'direct.json'),
     );
+    assert.equal(
+      resolveScenePath(ctx, 'outside.json', { baseDir: base, allowOutsideRoot: true }),
+      path.resolve(base, 'outside.json'),
+    );
+
+    // Reject path traversal, NTFS ADS colons, illegal chars, non-.json explicit paths.
+    for (const bad of [
+      '../../evil.json',
+      'a/../../package.json',
+      path.join(base, 'outside.json'),
+      'foo:bar',
+      'foo:bar.json',
+      'sub/bad*name.json',
+      'sub/noext.txt',
+    ]) {
+      assert.throws(() => resolveScenePath(ctx, bad), /scene/, `expected rejection for ${bad}`);
+    }
 
     // Reject empty, whitespace, NUL, leading dot, double dot, illegal chars in pure names.
     for (const bad of ['', '   ', 'bad\0name', '..', '.hidden', 'a..b', 'bad name', 'foo*bar', ' lead']) {
@@ -322,4 +341,94 @@ test('MCP replay_scene and render_ui scene parameters validate strictly', async 
   const badSeed = await callTool('render_ui', { seed: -5 });
   assert.equal(badSeed.isError, true);
   assert.match(badSeed.content[0].text, /seed/);
+
+  for (const bad of [null, '42', true, 1.5, 4294967296]) {
+    const r = await callTool('render_ui', { seed: bad });
+    assert.equal(r.isError, true, `expected seed rejection for ${JSON.stringify(bad)}`);
+    assert.match(r.content[0].text, /seed/);
+  }
+
+  for (const extra of [
+    { expect: [{ target: '@lbl', exists: true }] },
+    { maxHeapPct: 80 },
+    { noBuild: true },
+    { width: 240 },
+    { height: 320 },
+    { shape: 'round' },
+    { includeImage: false },
+    { treeMode: 'none' },
+  ]) {
+    const r = await callTool('replay_scene', { list: true, ...extra });
+    assert.equal(r.isError, true, `expected list conflict for ${JSON.stringify(extra)}`);
+    assert.match(r.content[0].text, /list: true/);
+  }
+});
+
+test('M19c regressions: CRLF/LF sourceHash, setup.page/scroll, listScenes file guard, CLI list/expect', () => {
+  const base = tempDir('lvglui-m19c-');
+  try {
+    // 1. CRLF vs LF must yield identical sourceHash.
+    const dirLf = path.join(base, 'lf');
+    const dirCr = path.join(base, 'crlf');
+    fs.mkdirSync(dirLf);
+    fs.mkdirSync(dirCr);
+    const ctxLf = makeProject(dirLf, { uiC: 'int a = 1;\nint b = 2;\n', sdkconfig: 'CONFIG_LV_COLOR_DEPTH=16\n' });
+    const ctxCr = makeProject(dirCr, { uiC: 'int a = 1;\r\nint b = 2;\r\n', sdkconfig: 'CONFIG_LV_COLOR_DEPTH=16\r\n' });
+    assert.equal(
+      computeSceneFingerprint(ctxLf).sourceHash,
+      computeSceneFingerprint(ctxCr).sourceHash,
+    );
+
+    // 2. buildSceneFromRender stores page=null when omitted, scroll when given, baseline=null on failure.
+    const failedScene = buildSceneFromRender(ctxLf, null, {
+      name: 'fail-shot',
+      scroll: 'list=120',
+      steps: ['tap:@missing'],
+      failure: { stage: 'shot', message: 'not found' },
+    });
+    assert.equal(failedScene.setup.page, null);
+    assert.equal(failedScene.setup.scroll, 'list=120');
+    assert.equal(failedScene.baseline, null);
+    assert.deepEqual(failedScene.failure, { stage: 'shot', message: 'not found' });
+
+    const sceneFile = resolveScenePath(ctxLf, 'fail-shot');
+    saveScene(sceneFile, failedScene);
+    assert.equal(loadScene(sceneFile).setup.scroll, 'list=120');
+
+    // Invalid setup.scroll rejected by loadScene.
+    const badScrollFile = path.join(ctxLf.root, 'bad-scroll.json');
+    fs.writeFileSync(badScrollFile, JSON.stringify({
+      ...failedScene,
+      setup: { ...failedScene.setup, scroll: '   ' },
+    }));
+    assert.throws(() => loadScene(badScrollFile), /setup\.scroll/);
+
+    // 3. replayScene fails loudly when saved scene requires a page but project has no ui_page_*.
+    const pagedScene = { ...failedScene, setup: { ...failedScene.setup, page: 'home' } };
+    const pagedFile = resolveScenePath(ctxLf, 'paged');
+    saveScene(pagedFile, pagedScene);
+    assert.throws(() => replayScene(ctxLf, { scene: 'paged' }), /ui_page_\*/);
+
+    // 4. listScenes survives regular file named .lvglui/scenes (no ENOTDIR).
+    const fileProj = makeProject(path.join(base, 'file-scenes'));
+    fs.mkdirSync(path.join(fileProj.root, '.lvglui'), { recursive: true });
+    fs.writeFileSync(path.join(fileProj.root, '.lvglui', 'scenes'), 'not a dir');
+    assert.deepEqual(listScenes(fileProj), []);
+
+    // 5. CLI validation: replay --list conflicts and render --expect stepCount check.
+    for (const bad of [
+      ['replay', '--list', '--expect', '{"target":"@a","exists":true}'],
+      ['replay', '--list', '--max-heap-pct', '80'],
+      ['replay', '--list', '--no-build'],
+      ['replay', '--list', '--width', '240'],
+      ['replay', '--list', '--out', 'out'],
+    ]) {
+      const parsed = parseArgs(bad);
+      assert.match(validationProblem(parsed.command, parsed.flags, parsed.positionals) ?? '', /--list/);
+    }
+    const oobExpect = parseArgs(['render', '--gesture', 'tap:@btn', '--expect', '{"step":2,"target":"@lbl","text":"x"}']);
+    assert.match(validationProblem(oobExpect.command, oobExpect.flags, oobExpect.positionals) ?? '', /step 2/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
