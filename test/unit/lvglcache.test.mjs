@@ -541,14 +541,16 @@ test('buildHost publishes on miss, hits on project B, keeps warm local builds, a
   freezeMtimes(fx.base);
   const startedAt = Date.now() - 5000;
   writeBuildStamp(ctxB, ctxB, startedAt, {
-    cacheText: expectedCacheScript(ctxB, { prebuiltLvgl: buildB.lvglCache.path }),
+    cacheText: expectedCacheScript(ctxB, { prebuiltLvgl: buildB.lvglCache.path, platform: 'win32' }),
     cacheScriptPath: path.join(buildDirB, 'lvglui.cmake'),
     prebuiltLvgl: buildB.lvglCache.path,
+    platform: 'win32',
   });
   assert.equal(isBuildFresh(ctxB, ctxB, {
-    cacheText: expectedCacheScript(ctxB, { prebuiltLvgl: buildB.lvglCache.path }),
+    cacheText: expectedCacheScript(ctxB, { prebuiltLvgl: buildB.lvglCache.path, platform: 'win32' }),
     cacheScriptPath: path.join(buildDirB, 'lvglui.cmake'),
     prebuiltLvgl: buildB.lvglCache.path,
+    platform: 'win32',
   }), true);
 
   // 5. Project C hits the cache, fails during ninja, auto-deletes the bad entry,

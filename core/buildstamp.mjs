@@ -15,7 +15,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { LAUNCHER_SOURCES } from './hostsources.mjs';
-import { shotExeName } from './platform.mjs';
+import { resolveHostPath, shotExeName, windowsAsciiPath } from './platform.mjs';
 
 export const CMAKE_BUILD_TYPE = 'Release';
 export const BUILD_STAMP_FILE = '.build-stamp.json';
@@ -34,13 +34,13 @@ function sha256Bytes(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function normalizePath(value) {
-  const resolved = path.resolve(String(value));
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+function normalizePath(value, platform = process.platform) {
+  const resolved = windowsAsciiPath(resolveHostPath(value), platform);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-function normalizeOptionalPath(value) {
-  return typeof value === 'string' && value.trim() !== '' ? normalizePath(value) : '';
+function normalizeOptionalPath(value, platform = process.platform) {
+  return typeof value === 'string' && value.trim() !== '' ? normalizePath(value, platform) : '';
 }
 
 function writeFileAtomic(file, text) {
@@ -272,6 +272,7 @@ export function hashLvglSources(lvglDir, options = {}) {
  * Throws on any missing/unreadable input; callers treat that as "not fresh".
  */
 export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
   const root = path.resolve(String(ctx.root));
   const buildDir = path.resolve(String(ctx.buildDir ?? buildCtx?.buildDir ?? ''));
   const uiDir = path.resolve(String(ctx.uiDir));
@@ -344,9 +345,9 @@ export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
   // 8. Optional precompiled lvgl.lib referenced by lvglui.cmake.
   let prebuiltLvgl = null;
   if (typeof options.prebuiltLvgl === 'string' && options.prebuiltLvgl.trim() !== '') {
-    const resolvedPrebuilt = path.resolve(options.prebuiltLvgl);
+    const resolvedPrebuilt = resolveHostPath(options.prebuiltLvgl);
     const st = statFileStrict(resolvedPrebuilt);
-    prebuiltLvgl = { path: normalizePath(resolvedPrebuilt), size: st.size, mtimeMs: st.mtimeMs };
+    prebuiltLvgl = { path: normalizePath(resolvedPrebuilt, platform), size: st.size, mtimeMs: st.mtimeMs };
     guardFiles.push({ file: resolvedPrebuilt, mtimeMs: st.mtimeMs });
   }
 
@@ -354,13 +355,13 @@ export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
   const env = isPlainObject(options.env) ? options.env : process.env;
   const toolchain = {
     kind: typeof buildCtx?.toolchain?.kind === 'string' ? buildCtx.toolchain.kind : '',
-    cc: normalizeOptionalPath(buildCtx?.toolchain?.cc),
+    cc: normalizeOptionalPath(buildCtx?.toolchain?.cc, platform),
     ccStat: compilerStat(buildCtx?.toolchain?.cc),
-    ar: normalizeOptionalPath(buildCtx?.toolchain?.ar),
-    vcvars: normalizeOptionalPath(buildCtx?.toolchain?.vcvars),
+    ar: normalizeOptionalPath(buildCtx?.toolchain?.ar, platform),
+    vcvars: normalizeOptionalPath(buildCtx?.toolchain?.vcvars, platform),
     vcvarsStat: compilerStat(buildCtx?.toolchain?.vcvars),
-    cmake: normalizeOptionalPath(buildCtx?.toolchain?.cmake),
-    ninja: normalizeOptionalPath(buildCtx?.toolchain?.ninja),
+    cmake: normalizeOptionalPath(buildCtx?.toolchain?.cmake, platform),
+    ninja: normalizeOptionalPath(buildCtx?.toolchain?.ninja, platform),
     cflags: typeof env.CFLAGS === 'string' ? env.CFLAGS : '',
     buildType: CMAKE_BUILD_TYPE,
   };
@@ -374,7 +375,7 @@ export function collectBuildFingerprint(ctx, buildCtx, options = {}) {
     lvgluiCmakeSha256,
     config: { lvgluiJson: configStat, sdkconfig: sdkStat },
     hostSourcesHash: host.hash,
-    lvglDir: normalizePath(lvglDir),
+    lvglDir: normalizePath(lvglDir, platform),
     lvglSourcesHash,
     lvglSourcesCount: lvgl.count,
     prebuiltLvgl,

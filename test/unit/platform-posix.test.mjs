@@ -8,12 +8,17 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  buildTempDir,
   cacheRootDir,
   defaultToolchainsDir,
   exeName,
+  hasNonAscii,
   lvglLibName,
   pathListSeparator,
+  resolveHostPath,
+  resolveHostPathUnder,
   shotExeName,
+  windowsAsciiPath,
 } from '../../core/platform.mjs';
 import { cacheDirectory } from '../../core/envcache.mjs';
 import { writeBuildScript } from '../../core/build.mjs';
@@ -66,6 +71,27 @@ test('platform helpers return expected names and directories for win32/linux/dar
     cacheDirectory({ HOME: '/Users/dev' }, 'darwin'),
     '/Users/dev/Library/Caches/lvglui/cache',
   );
+});
+
+test('Windows path helpers keep drive paths absolute and leave POSIX paths untouched', () => {
+  assert.equal(hasNonAscii('plain/ascii'), false);
+  assert.equal(hasNonAscii('unicode-项目'), true);
+
+  // D:/... is absolute on every host and is never glued onto the cwd.
+  assert.equal(
+    resolveHostPath('D:/proj/components/ui_port/include').replace(/\\/g, '/'),
+    'D:/proj/components/ui_port/include',
+  );
+  assert.equal(
+    resolveHostPathUnder('D:/proj', 'fonts/a.ttf').replace(/\\/g, '/'),
+    'D:/proj/fonts/a.ttf',
+  );
+  // Non-Windows targets never call the Windows 8.3 resolver.
+  assert.equal(windowsAsciiPath('/tmp/unicode-项目', 'linux'), '/tmp/unicode-项目');
+  assert.equal(windowsAsciiPath('D:/unicode-项目/x', 'linux'), 'D:/unicode-项目/x');
+  // buildTempDir keeps the historical <buildDir>/tmp on POSIX paths.
+  assert.equal(buildTempDir('/tmp/proj', 'linux'), path.join('/tmp/proj', 'tmp'));
+  assert.equal(buildTempDir('/tmp/proj', 'win32'), path.join('/tmp/proj', 'tmp'));
 });
 
 test('writeBuildScript generates LF build.sh on POSIX without cmd.exe or build-ui.cmd', (t) => {

@@ -345,7 +345,7 @@ test('writes the port include dir into the cache when the project has one', (t) 
   const r = writeBuildScript({
     ...planCtx(buildDir),
     portInclude: 'D:/proj/components/ui_port/include',
-  });
+  }, { platform: 'win32' });
   const cache = fs.readFileSync(r.cacheScript, 'utf8');
   assert.ok(
     cache.includes('set(LVGLUI_PORT_INCLUDE "D:/proj/components/ui_port/include" CACHE PATH "")'),

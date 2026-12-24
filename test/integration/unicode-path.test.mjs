@@ -1,9 +1,13 @@
 // Unicode paths end to end: build and shot.exe must work when the project and
-// the output directory are not representable in the process ANSI code page
-// (CP1252 on an English Windows; the extra ß is also outside GBK/CP936). Before
-// the shot.exe wmain + _wfopen fix, the build ran but shot.exe could not open
-// the PNG/tree paths, and before the build.cmd chcp 65001 fix the batch file
-// itself mangled the project path.
+// the output directory are not representable in the process ANSI code page.
+// The project path mixes Chinese (项目) with Korean (한글) so it is outside
+// both CP936 (a Chinese Windows cannot encode 한글) and CP1252 (an English
+// Windows cannot encode either); the output path adds ß as well. Before the
+// shot.exe wmain + _wfopen fix, the build ran but shot.exe could not open the
+// PNG/tree paths, and before the build.cmd chcp 65001 fix the batch file itself
+// mangled the project path. GCC's assembler/linker also take their output paths
+// through the ANSI code page, so the build layer must hand CMake a path that
+// survives that boundary.
 //
 // The copy is created under the shared fixture root (inside the OS temp dir) so
 // a cold build really happens in the Unicode directory; it is removed in the
@@ -59,18 +63,31 @@ function copyTree(src, dst) {
   }
 }
 
+// A failed cold build is hard to diagnose from the JSON alone; include the end
+// of build.log (compiler/CMake output) so any CI failure is self-explanatory.
+function buildLogTail(projectDir) {
+  const logPath = path.join(projectDir, '.lvglui', 'build', 'build.log');
+  try {
+    const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
+    return `\n--- last 40 lines of ${logPath} ---\n${lines.slice(-40).join('\n')}`;
+  } catch {
+    return '';
+  }
+}
+
 test('build + shot.exe render a project under a Unicode path', {
   skip: SKIP,
   timeout: 15 * 60 * 1000,
 }, (t) => {
   const fixtureRoot = path.dirname(fx.projectDir);
-  // The project path is Chinese (non-ACP on an English Windows) and the output
-  // path adds Korean and ß, which CP936 cannot represent either, so shot.exe
-  // must go through the UTF-16 layer for both the raw/tree input and the PNG
-  // output. The project name ends with ASCII digits on purpose: CMake 4.0.3
-  // fail-fasts on some path shapes that end in CJK, which is a toolchain bug
-  // outside this project.
-  const projectDir = path.join(fixtureRoot, `unicode-项目-${process.pid}`);
+  // The project path mixes Chinese and Korean: 项目 is outside CP1252 (English
+  // Windows) while 한글 is outside both CP1252 and CP936 (Chinese Windows), so
+  // the build layer must pass the compiler an ANSI-safe path on every Windows
+  // locale, and shot.exe must go through the UTF-16 layer for both the raw/tree
+  // input and the PNG output. The project name ends with ASCII digits on
+  // purpose: CMake 4.0.3 fail-fasts on some path shapes that end in CJK, which
+  // is a toolchain bug outside this project.
+  const projectDir = path.join(fixtureRoot, `unicode-项目-한글-${process.pid}`);
   const outDir = path.join(projectDir, '输出-한글-ß');
 
   try {
@@ -96,10 +113,14 @@ test('build + shot.exe render a project under a Unicode path', {
     assert.equal(
       run.status,
       0,
-      `render under a Unicode path failed (exit ${run.status})\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`,
+      `render under a Unicode path failed (exit ${run.status})\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}${buildLogTail(projectDir)}`,
     );
     const body = run.json();
-    assert.equal(body.ok, true, `render failed: ${body.error?.message ?? 'unknown error'}`);
+    assert.equal(
+      body.ok,
+      true,
+      `render failed: ${body.error?.message ?? 'unknown error'}${buildLogTail(projectDir)}`,
+    );
     assert.ok(body.buildMs > 0, 'the render must have performed a real cold build');
 
     if (process.platform === 'win32') {

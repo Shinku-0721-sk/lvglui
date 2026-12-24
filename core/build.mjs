@@ -37,7 +37,14 @@ import {
   materializeLvglCacheLib,
   storeLvglCache,
 } from './lvglcache.mjs';
-import { lvglLibName, pathListSeparator } from './platform.mjs';
+import {
+  buildTempDir,
+  lvglLibName,
+  pathListSeparator,
+  resolveHostPath,
+  resolveHostPathUnder,
+  windowsAsciiPath,
+} from './platform.mjs';
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const DEFAULT_TARGETS_WIN32 = ['ui', 'shot', 'preview'];
@@ -152,7 +159,7 @@ function readCtx(ctx, options = {}) {
   if (freetypeDir !== '' && (freetypeDir.includes('"') || freetypeDir.includes('\r') || freetypeDir.includes('\n'))) {
     throw new Error('writeBuildScript: invalid font.freetypeDir');
   }
-  const fontPath = freetype && text(font.file) !== '' ? path.resolve(ctx.root, text(font.file)) : '';
+  const fontPath = freetype && text(font.file) !== '' ? resolveHostPathUnder(ctx.root, text(font.file)) : '';
   if (fontPath !== '' && (fontPath.includes('"') || fontPath.includes('\r') || fontPath.includes('\n'))) {
     throw new Error('writeBuildScript: invalid font.file');
   }
@@ -160,14 +167,14 @@ function readCtx(ctx, options = {}) {
   // Compiling the host with LVGLUI_HAS_PAGES is what lets ui_entry.c call the
   // three ui_page_* symbols; without it they are simply not referenced.
   const hasPages = ctx.pages?.supported === true;
-  const portInclude = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? path.resolve(ctx.portInclude) : '';
+  const portInclude = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? resolveHostPath(ctx.portInclude) : '';
   if (portInclude !== '' && (portInclude.includes('"') || portInclude.includes('\r') || portInclude.includes('\n'))) {
     throw new Error('writeBuildScript: ctx.portInclude must not contain quotes or newlines');
   }
   const rawPrebuilt = typeof options.prebuiltLvgl === 'string'
     ? options.prebuiltLvgl
     : (typeof ctx.prebuiltLvgl === 'string' ? ctx.prebuiltLvgl : '');
-  const prebuiltLvgl = rawPrebuilt.trim() !== '' ? path.resolve(rawPrebuilt) : '';
+  const prebuiltLvgl = rawPrebuilt.trim() !== '' ? resolveHostPath(rawPrebuilt) : '';
   if (prebuiltLvgl !== '' && (prebuiltLvgl.includes('"') || prebuiltLvgl.includes('\r') || prebuiltLvgl.includes('\n') || prebuiltLvgl.includes('%'))) {
     throw new Error('writeBuildScript: prebuiltLvgl must not contain quotes, "%" or newlines');
   }
@@ -175,7 +182,7 @@ function readCtx(ctx, options = {}) {
   return {
     toolDir,
     root,
-    buildDir: path.resolve(buildDir),
+    buildDir: resolveHostPath(buildDir),
     uiDir,
     lvglDir,
     entry,
@@ -261,12 +268,31 @@ function cacheValues(values, buildDir) {
   };
 }
 
+// `cacheValues` with every PATH/FILEPATH entry translated through
+// `cmakePath`, so the generated lvglui.cmake and the stale-cache comparison
+// agree on the exact strings CMake sees.
+function cmakeCacheValues(values, buildDir, platform) {
+  const mapped = cacheValues(values, buildDir);
+  for (const key of ['toolDir', 'root', 'uiDir', 'lvgl', 'buildDir', 'freetypeDir', 'fontPath', 'portInclude', 'prebuiltLvgl']) {
+    mapped[key] = cmakePath(mapped[key], platform);
+  }
+  return mapped;
+}
+
+// CMake/compiler arguments must stay representable in the Windows ANSI code
+// page (MinGW as/ld/ar still convert argv through it). Non-ASCII paths are
+// replaced by their pure-ASCII 8.3 short form when the volume provides one;
+// off Windows or for ASCII paths this is an identity function.
+function cmakePath(value, platform) {
+  return typeof value === 'string' && value !== '' ? windowsAsciiPath(value, platform) : value;
+}
+
 function expectedCCompiler(values, buildDir, platform = process.platform) {
   if (values.toolchainKind === 'msvc') return '';
   if (values.toolchainKind === 'zig') {
-    return path.join(buildDir, platform === 'win32' ? 'zig-cc.cmd' : 'zig-cc.sh');
+    return path.join(cmakePath(buildDir, platform), platform === 'win32' ? 'zig-cc.cmd' : 'zig-cc.sh');
   }
-  return values.cc;
+  return cmakePath(values.cc, platform);
 }
 
 function shQuote(value, label) {
@@ -315,9 +341,10 @@ function renderBuildSh(values, buildDir, cacheScript) {
   return `${lines.join('\n')}\n`;
 }
 
-function renderUiScript(values, buildDir) {
-  const tmp = `${cmdPath(buildDir, 'buildDir')}\\tmp`;
-  const ccDir = cmdPath(path.dirname(values.cc), 'toolchain.cc');
+function renderUiScript(values, buildDir, platform = process.platform) {
+  const safeBuildDir = cmakePath(buildDir, platform);
+  const tmp = cmdPath(buildTempDir(buildDir, platform), 'buildDir');
+  const ccDir = cmdPath(path.dirname(cmakePath(values.cc, platform)), 'toolchain.cc');
   const lines = [
     '@echo off',
     '@chcp 65001 >nul',
@@ -325,13 +352,13 @@ function renderUiScript(values, buildDir) {
     'set "TEMP=%TMP%"',
     'if not exist "%TMP%" mkdir "%TMP%"',
     `set "PATH=${ccDir};%PATH%"`,
-    `${cmdQuote(values.ninja, 'toolchain.ninja')} -C ${cmdQuote(buildDir, 'buildDir')} ui`,
+    `${cmdQuote(cmakePath(values.ninja, platform), 'toolchain.ninja')} -C ${cmdQuote(safeBuildDir, 'buildDir')} ui`,
   ];
   return `${lines.join('\r\n')}\r\n`;
 }
 
 function renderCache(values, buildDir, platform = process.platform) {
-  const mapped = cacheValues(values, buildDir);
+  const mapped = cmakeCacheValues(values, buildDir, platform);
   const lines = CMakeEntries.map(([name, key, type]) => (
     `set(${name} ${cmakeQuote(mapped[key], key)} CACHE ${type} "")`
   ));
@@ -340,9 +367,9 @@ function renderCache(values, buildDir, platform = process.platform) {
     lines.push(`set(CMAKE_C_COMPILER ${cmakeQuote(compiler, 'toolchain.cc')} CACHE FILEPATH "")`);
     if (values.toolchainKind === 'zig') {
       const arName = platform === 'win32' ? 'zig-ar.cmd' : 'zig-ar.sh';
-      lines.push(`set(CMAKE_AR ${cmakeQuote(path.join(buildDir, arName), 'toolchain.ar')} CACHE FILEPATH "")`);
+      lines.push(`set(CMAKE_AR ${cmakeQuote(path.join(mapped.buildDir, arName), 'toolchain.ar')} CACHE FILEPATH "")`);
     } else if (values.ar) {
-      lines.push(`set(CMAKE_AR ${cmakeQuote(values.ar, 'toolchain.ar')} CACHE FILEPATH "")`);
+      lines.push(`set(CMAKE_AR ${cmakeQuote(cmakePath(values.ar, platform), 'toolchain.ar')} CACHE FILEPATH "")`);
     }
   }
   return `${lines.join('\n')}\n`;
@@ -358,10 +385,15 @@ export function expectedCacheScript(ctx, options = {}) {
   return renderCache(values, values.buildDir, platform);
 }
 
-function renderScript(values, buildDir, cacheScript) {
-  const tmp = `${cmdPath(buildDir, 'buildDir')}\\tmp`;
+function renderScript(values, buildDir, cacheScript, platform = process.platform) {
+  const safeBuildDir = cmakePath(buildDir, platform);
+  const safeCacheScript = path.join(safeBuildDir, path.basename(cacheScript));
+  const safeCmake = cmakePath(values.cmake, platform);
+  const safeNinja = cmakePath(values.ninja, platform);
+  const safeToolDir = cmakePath(values.toolDir, platform);
+  const tmp = cmdPath(buildTempDir(buildDir, platform), 'buildDir');
   if (values.toolchainKind !== 'msvc') {
-    const ccDir = cmdPath(path.dirname(values.cc), 'toolchain.cc');
+    const ccDir = cmdPath(path.dirname(cmakePath(values.cc, platform)), 'toolchain.cc');
     const lines = [
       '@echo off',
       'chcp 65001 >nul',
@@ -369,12 +401,12 @@ function renderScript(values, buildDir, cacheScript) {
       'set "TEMP=%TMP%"',
       'if not exist "%TMP%" mkdir "%TMP%"',
       `set "PATH=${ccDir};%PATH%"`,
-      `${cmdQuote(values.cmake, 'toolchain.cmake')} -S ${cmdQuote(values.toolDir, 'toolDir')}`
-        + ` -B ${cmdQuote(buildDir, 'buildDir')} -G Ninja`
-        + ` "-DCMAKE_MAKE_PROGRAM=${cmdPath(values.ninja, 'toolchain.ninja')}"`
-        + ` -C ${cmdQuote(cacheScript, 'cacheScript')}`,
+      `${cmdQuote(safeCmake, 'toolchain.cmake')} -S ${cmdQuote(safeToolDir, 'toolDir')}`
+        + ` -B ${cmdQuote(safeBuildDir, 'buildDir')} -G Ninja`
+        + ` "-DCMAKE_MAKE_PROGRAM=${cmdPath(safeNinja, 'toolchain.ninja')}"`
+        + ` -C ${cmdQuote(safeCacheScript, 'cacheScript')}`,
       'if errorlevel 1 exit /b 1',
-      `${cmdQuote(values.cmake, 'toolchain.cmake')} --build ${cmdQuote(buildDir, 'buildDir')} --target ui shot preview`,
+      `${cmdQuote(safeCmake, 'toolchain.cmake')} --build ${cmdQuote(safeBuildDir, 'buildDir')} --target ui shot preview`,
     ];
     return `${lines.join('\r\n')}\r\n`;
   }
@@ -393,18 +425,18 @@ function renderScript(values, buildDir, cacheScript) {
     `set "TMP=${tmp}"`,
     'set "TEMP=%TMP%"',
     'if not exist "%TMP%" mkdir "%TMP%"',
-    `call ${cmdQuote(values.vcvars, 'toolchain.vcvars')} >"${vcvarsLog}" 2>&1`,
+    `call ${cmdQuote(cmakePath(values.vcvars, platform), 'toolchain.vcvars')} >"${vcvarsLog}" 2>&1`,
     'if errorlevel 1 (',
     '  echo [lvglui] vcvars64.bat failed; output follows:',
     `  type "${vcvarsLog}"`,
     '  exit /b 1',
     ')',
-    `${cmdQuote(values.cmake, 'toolchain.cmake')} -S ${cmdQuote(values.toolDir, 'toolDir')}`
-      + ` -B ${cmdQuote(buildDir, 'buildDir')} -G Ninja`
-      + ` "-DCMAKE_MAKE_PROGRAM=${cmdPath(values.ninja, 'toolchain.ninja')}"`
-      + ` -C ${cmdQuote(cacheScript, 'cacheScript')}`,
+    `${cmdQuote(safeCmake, 'toolchain.cmake')} -S ${cmdQuote(safeToolDir, 'toolDir')}`
+      + ` -B ${cmdQuote(safeBuildDir, 'buildDir')} -G Ninja`
+      + ` "-DCMAKE_MAKE_PROGRAM=${cmdPath(safeNinja, 'toolchain.ninja')}"`
+      + ` -C ${cmdQuote(safeCacheScript, 'cacheScript')}`,
     'if errorlevel 1 exit /b 1',
-    `${cmdQuote(values.cmake, 'toolchain.cmake')} --build ${cmdQuote(buildDir, 'buildDir')} --target ui shot preview`,
+    `${cmdQuote(safeCmake, 'toolchain.cmake')} --build ${cmdQuote(safeBuildDir, 'buildDir')} --target ui shot preview`,
   ];
   // CRLF matters: cmd.exe's batch parser loses its place on LF-only files as
   // soon as `chcp 65001` is active and the file contains multi-byte characters
@@ -479,8 +511,8 @@ function isCmakeCacheStale(buildDir, values, options = {}) {
   const samePath = (actual, expected) => {
     if (actual === null) return true;
     if (actual === '' || expected === '') return actual === expected;
-    const a = path.resolve(actual);
-    const b = path.resolve(expected);
+    const a = resolveHostPath(actual);
+    const b = resolveHostPath(expected);
     return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
   };
   const sameValue = (actual, expected) => actual === null || actual === expected;
@@ -489,8 +521,8 @@ function isCmakeCacheStale(buildDir, values, options = {}) {
     ? options.ignoreKeys
     : new Set(Array.isArray(options.ignoreKeys) ? options.ignoreKeys : []);
 
-  const mapped = cacheValues(values, values.buildDir);
-  if (!samePath(value('CMAKE_HOME_DIRECTORY'), values.toolDir)) return true;
+  const mapped = cmakeCacheValues(values, values.buildDir, platform);
+  if (!samePath(value('CMAKE_HOME_DIRECTORY'), cmakePath(values.toolDir, platform))) return true;
   for (const [name, key, type] of CMakeEntries) {
     if (ignore.has(name)) continue;
     const actual = value(name);
@@ -525,7 +557,7 @@ export function writeBuildScript(ctx, options = {}) {
 
   const cacheCleared = clearStaleCmakeCache(values.buildDir, values, platform);
   if (values.toolchainKind === 'zig') {
-    writeZigWrappers(values.buildDir, values.cc, platform);
+    writeZigWrappers(values.buildDir, cmakePath(values.cc, platform), platform);
   }
   const cacheWrite = writeIfChanged(cacheScript, renderCache(values, values.buildDir, platform));
 
@@ -539,9 +571,9 @@ export function writeBuildScript(ctx, options = {}) {
   const uiScript = values.toolchainKind !== 'msvc'
     ? path.join(values.buildDir, 'build-ui.cmd')
     : null;
-  writeIfChanged(script, renderScript(values, values.buildDir, cacheScript));
+  writeIfChanged(script, renderScript(values, values.buildDir, cacheScript, platform));
   if (uiScript) {
-    writeIfChanged(uiScript, renderUiScript(values, values.buildDir));
+    writeIfChanged(uiScript, renderUiScript(values, values.buildDir, platform));
   }
 
   return { script, cacheScript, uiScript, cacheCleared, cacheChanged: cacheWrite.changed };
@@ -724,12 +756,17 @@ export function buildHost(ctx, options = {}) {
   }
 
   const buildDir = baseValues.buildDir;
+  // CMake/compiler-facing path: pure-ASCII 8.3 short path when the build
+  // directory contains non-ASCII characters (the Node-side files above stay
+  // on the real path; both name the same directory).
+  const buildDirForCmake = windowsAsciiPath(buildDir, platform);
   const logPath = path.join(buildDir, 'build.log');
-  const tmpDir = path.join(buildDir, 'tmp');
+  const tmpDir = buildTempDir(buildDir, platform);
+  const vcvarsForRun = windowsAsciiPath(baseValues.vcvars, platform);
   const noCache = cacheDisabled(env);
 
   const runOptionsBase = {
-    cwd: buildDir,
+    cwd: buildDirForCmake,
     encoding: 'utf8',
     maxBuffer: MAX_BUFFER,
     windowsHide: true,
@@ -752,7 +789,7 @@ export function buildHost(ctx, options = {}) {
   const isMsvc = baseValues.toolchainKind === 'msvc';
   let snapshot = null;
   if (isMsvc && platform === 'win32') {
-    snapshot = resolveVcvarsEnv(baseValues.vcvars, {
+    snapshot = resolveVcvarsEnv(vcvarsForRun, {
       env,
       run: injectedRun ?? undefined,
       tmpDir,
@@ -850,7 +887,7 @@ export function buildHost(ctx, options = {}) {
   const runBuildAttempt = (attemptPrepared, attemptValues, attemptForceConfigure) => {
     const scriptCommandDisplay = `cmd.exe /c "${attemptPrepared.script}"`;
     const runScript = () => {
-      const result = runChild('cmd.exe', ['/c', attemptPrepared.script], runOptionsBase);
+      const result = runChild('cmd.exe', ['/c', path.join(buildDirForCmake, 'build.cmd')], runOptionsBase);
       result.display = scriptCommandDisplay;
       return result;
     };
@@ -871,7 +908,7 @@ export function buildHost(ctx, options = {}) {
         || !fs.existsSync(path.join(buildDir, 'build.ninja'))
         || !fs.existsSync(path.join(buildDir, 'CMakeCache.txt'))
         || !configureStampMatches(buildDir, configureStamp);
-      const ccDir = path.normalize(path.dirname(attemptValues.cc));
+      const ccDir = path.normalize(path.dirname(windowsAsciiPath(attemptValues.cc, platform)));
       let existingPath = '';
       for (const [k, v] of Object.entries(env)) {
         if (k.toLowerCase() === 'path' && typeof v === 'string') {
@@ -903,11 +940,11 @@ export function buildHost(ctx, options = {}) {
 
       if (configureNeeded) {
         const args = [
-          '-S', attemptValues.toolDir,
-          '-B', buildDir,
+          '-S', windowsAsciiPath(attemptValues.toolDir, platform),
+          '-B', buildDirForCmake,
           '-G', 'Ninja',
-          `-DCMAKE_MAKE_PROGRAM=${attemptValues.ninja}`,
-          '-C', attemptPrepared.cacheScript,
+          `-DCMAKE_MAKE_PROGRAM=${windowsAsciiPath(attemptValues.ninja, platform)}`,
+          '-C', path.join(buildDirForCmake, 'lvglui.cmake'),
         ];
         const display = formatCommand(attemptValues.cmake, args);
         const result = runChild(attemptValues.cmake, args, directRunOptions);
@@ -925,7 +962,7 @@ export function buildHost(ctx, options = {}) {
       }
 
       if (!failure) {
-        const args = ['-C', buildDir, ...targets];
+        const args = ['-C', buildDirForCmake, ...targets];
         const display = formatCommand(attemptValues.ninja, args);
         const result = runChild(attemptValues.ninja, args, directRunOptions);
         record(display, result);
@@ -970,11 +1007,11 @@ export function buildHost(ctx, options = {}) {
 
       if (configureNeeded) {
         const args = [
-          '-S', attemptValues.toolDir,
-          '-B', buildDir,
+          '-S', windowsAsciiPath(attemptValues.toolDir, platform),
+          '-B', buildDirForCmake,
           '-G', 'Ninja',
-          `-DCMAKE_MAKE_PROGRAM=${attemptValues.ninja}`,
-          '-C', attemptPrepared.cacheScript,
+          `-DCMAKE_MAKE_PROGRAM=${windowsAsciiPath(attemptValues.ninja, platform)}`,
+          '-C', path.join(buildDirForCmake, 'lvglui.cmake'),
         ];
         const display = formatCommand(attemptValues.cmake, args);
         const result = runChild(attemptValues.cmake, args, directRunOptions);
@@ -992,7 +1029,7 @@ export function buildHost(ctx, options = {}) {
       }
 
       if (!failure) {
-        const args = ['-C', buildDir, ...targets];
+        const args = ['-C', buildDirForCmake, ...targets];
         const display = formatCommand(attemptValues.ninja, args);
         const result = runChild(attemptValues.ninja, args, directRunOptions);
         record(display, result);
@@ -1017,7 +1054,7 @@ export function buildHost(ctx, options = {}) {
         || looksLikeStaleEnv(failureText);
       if (staleEnv) {
         try {
-          invalidateVcvarsEnv(attemptValues.vcvars, { env });
+          invalidateVcvarsEnv(vcvarsForRun, { env });
         } catch {
           // Cache invalidation is best effort.
         }
@@ -1037,13 +1074,13 @@ export function buildHost(ctx, options = {}) {
           }
           if (!noCache) {
             try {
-              const recaptured = captureVcvarsEnv(attemptValues.vcvars, {
+              const recaptured = captureVcvarsEnv(vcvarsForRun, {
                 env,
                 run: injectedRun ?? undefined,
                 tmpDir,
               });
               if (recaptured.ok) {
-                saveCachedVcvarsEnv(attemptValues.vcvars, recaptured.env, { env });
+                saveCachedVcvarsEnv(vcvarsForRun, recaptured.env, { env });
                 snapshot = recaptured;
               }
             } catch {
