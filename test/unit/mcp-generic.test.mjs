@@ -15,7 +15,7 @@ import { callTool, parseServerArgs, resolveProjectDir } from '../../cli/lvglui-m
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const SERVER = path.join(ROOT, 'cli', 'lvglui-mcp.mjs');
 const SKILL = path.join(ROOT, 'skills', 'lvglui', 'SKILL.md');
-const TOOL_NAMES = ['detect_project', 'doctor', 'init_ui', 'render_ui', 'build_ui', 'font', 'preview_ui'];
+const TOOL_NAMES = ['detect_project', 'doctor', 'init_ui', 'render_ui', 'replay_scene', 'build_ui', 'font', 'preview_ui'];
 
 function samePath(actual, expected) {
   const a = path.resolve(actual);

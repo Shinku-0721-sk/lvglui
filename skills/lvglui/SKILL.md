@@ -7,7 +7,7 @@ description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面
 
 当用户要在 ESP32 工程里新增/修改 LVGL 页面、布局、控件、字体，或要看当前 UI 的 PC 预览时使用本技能。UI 是 C，写在工程的 `uiDir` 里；同一份源码会同时编进固件和 PC 预览。业务逻辑归用户，UI 只通过 `ui_port.h` 取数/发命令。
 
-> 工具名说明：下文用通用工具名（`detect_project`、`doctor`、`init_ui`、`render_ui`、`build_ui`、`font`、`preview_ui`）；不同客户端可能会为工具名自动加上服务器前缀（例如 `lvglui:render_ui` 或 `mcp__<server>__render_ui`），以客户端实际显示的名称为准。
+> 工具名说明：下文用通用工具名（`detect_project`、`doctor`、`init_ui`、`render_ui`、`replay_scene`、`build_ui`、`font`、`preview_ui`）；不同客户端可能会为工具名自动加上服务器前缀（例如 `lvglui:render_ui` 或 `mcp__<server>__render_ui`），以客户端实际显示的名称为准。
 
 跨目录调用：每次工具调用都可显式传 `project` 参数（字符串，工程根目录）；也可以在启动 MCP Server 时通过 `--project <dir>` 或环境变量 `LVGLUI_PROJECT` 指定默认工程目录。默认工程目录的优先级是：`project` 参数 → `--project <dir>` → `LVGLUI_PROJECT` → Server 的当前工作目录。
 
@@ -71,7 +71,8 @@ description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面
    - `includeImage`（默认 `true`）：设为 `false` 时磁盘照常生成 PNG，但 MCP 响应不附带 base64 `image` 块（保留 `pngPath` / 多页 `sheetPath`），省掉多模态图片 Token；
    - `treeMode`（默认 `"compact"`）：`"compact"` 返回标准紧凑树；`"interactive"` 仅保留有 `name`、非空 `text`、交互/状态字段（`clickable`/`checked`/`value`/`scrollX`/`scrollY`）或 `clip`/`overflow` 告警的精简扁平节点；`"none"` 省略 `tree` 字段仅保留 `treePath`；
    - `expect`（可选数组，最多 64 条）：每条可指定 `step`（1-based 手势步号；省略时有手势取最后一步、静态帧取当前帧）、`target`（控件名，兼容 `"@btn_ok"` 与 `"btn_ok"`；仅断言 `shaChanged` 时可省略），以及 `exists` / `hidden` / `text` / `textContains` / `checked` / `value` / `valueMin` / `valueMax` / `scrollYMin` / `scrollYMax` / `scrollXMin` / `scrollXMax` / `shaChanged`。断言失败时渲染产物与诊断照常返回，结果放在 `assertions: { ok, passed, failed, results }`；
-   - `mock` / `mockFile`（可选，零重编运行时假数据注入）：在 `ui_port_stub.c` 的 `#ifdef LVGLUI_HOST` 内 `#include "ui_mock.h"` 调用 `lvglui_mock_num`/`lvglui_mock_bool`/`lvglui_mock_str`/`lvglui_mock_has`，即可通过 `render_ui` 的 `mock`（平面键值对象，最多 128 项）或 `mockFile`（JSON 文件路径）直接切换正常态/爆表/负温/断网等场景，Fast Skip 100% 命中（`buildMs === 0`），绝不触发重编；实际注入时 `meta.mock` 记录本次键值；
+   - `mock` / `mockFile`（可选，零重编运行时假数据注入）：在 `ui_port_stub.c` 的 `#ifdef LVGLUI_HOST` 内 `#include "ui_mock.h"` 调用 `lvglui_mock_num`/`lvglui_mock_bool`/`lvglui_mock_str`/`lvglui_mock_has`，即可通过 `render_ui` 的 `mock`（平面键值对象，最多 128 项）或 `mockFile`（JSON 文件路径）直接切换正常态/爆表/负温/断网等场景，Fast Skip 100% 命中（`buildMs === 0`），绝不触发重编；实际注入时 `meta.mock` 记录本次键值；时间轴 `gestures` 还支持中途动态切换 Mock（字符串 `"mock:{...}"`、`"mock-replace:{...}"`、`"mock:@file.json"`、`"mock_clear"`，或对象 `{ "type": "mock", "mock": { ... }, "merge": true }` / `{ "type": "mock_clear" }`），每次切换后推进 1 帧（33 ms）确定性刷新；
+   - `seed`、`saveScene`、`saveOnFail` 与 `replay_scene`（确定性剧本存档、回溯与分叉）：`render_ui` 可传 `seed`（uint32，默认 `1`）固定 `rand()` 随机序列，并通过 `saveScene`（名称或路径，与 `allPages` 互斥）保存 `lvglui-scene-v1` 剧本到 `<project>/.lvglui/scenes/<name>.json`，或用 `saveOnFail` 在断言/堆预算失败时自动保存现场；调用 `replay_scene`（`list: true` 列出剧本，或传 `scene`、`toStep`、`branchSteps`、`branchMock`、`verify`、`saveAs`）即可在 Fast Skip（`buildMs === 0`）下按干净的 `shot` 进程确定性重放、回到任意步或分叉验证，并自动对比 `fingerprintMatch`、`pixelMatch` 与 `virtualTimeMatch`；
    - `tree` 的 `name/cls/x/y/w/h/text/value` 用来核对布局和文字；`absX/absY` 是相对屏幕的绝对坐标（`x/y` 相对父容器）；可滚动容器另有 `scrollX`/`scrollY` 偏移，用来确认拖拽/滑动是否真的滚动了容器；
    - 图片用来看溢出、对齐、颜色、中文是否正确；
    - 有编译错误先按 `diagnostics` 第一条修，不要猜 LVGL API；

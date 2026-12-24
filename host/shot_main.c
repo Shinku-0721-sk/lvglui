@@ -50,6 +50,7 @@
 #define MAX_STEPS 32
 #define MAX_WAIT_MS (10000 * FRAME_MS)
 #define DRAG_SETTLE_MS (4 * FRAME_MS)
+#define MOCK_SETTLE_MS FRAME_MS
 #define MAX_TARGET_NAME 64
 /* #3a3f47 rounded to RGB565: R=round(58*31/255)=7, G=round(63*63/255)=16, B=round(71*31/255)=9 */
 #define ROUND_BEZEL_RGB565 0x3A09u
@@ -63,6 +64,8 @@ enum {
     STEP_KEY,
     STEP_ENC_TURN,
     STEP_ENC_PRESS,
+    STEP_MOCK,
+    STEP_MOCK_CLEAR,
 };
 
 typedef struct {
@@ -78,21 +81,37 @@ typedef struct {
     int hold_ms;
     int duration_ms;
     int wait_ms;
+    const char *mock_path;
 } step_t;
 
 static const char *step_type_name(int type)
 {
     switch(type) {
-        case STEP_TAP:       return "tap";
-        case STEP_LONGPRESS: return "longpress";
-        case STEP_SWIPE:     return "swipe";
-        case STEP_DRAG:      return "drag";
-        case STEP_WAIT:      return "wait";
-        case STEP_KEY:       return "key";
+        case STEP_TAP:        return "tap";
+        case STEP_LONGPRESS:  return "longpress";
+        case STEP_SWIPE:      return "swipe";
+        case STEP_DRAG:       return "drag";
+        case STEP_WAIT:       return "wait";
+        case STEP_KEY:        return "key";
         case STEP_ENC_TURN:
-        case STEP_ENC_PRESS: return "enc";
-        default:             return "unknown";
+        case STEP_ENC_PRESS:  return "enc";
+        case STEP_MOCK:       return "mock";
+        case STEP_MOCK_CLEAR: return "mock_clear";
+        default:              return "unknown";
     }
+}
+
+static int parse_uint32(const char *s, uint32_t *out)
+{
+    if(!s || *s < '0' || *s > '9') return 0;
+    uint64_t val = 0;
+    for(const char *p = s; *p != '\0'; ++p) {
+        if(*p < '0' || *p > '9') return 0;
+        val = val * 10u + (uint64_t)(*p - '0');
+        if(val > 0xFFFFFFFFu) return 0;
+    }
+    *out = (uint32_t)val;
+    return 1;
 }
 
 static int parse_key_name(const char **spec, char delimiter, uint32_t *out)
@@ -249,6 +268,16 @@ static int read_type(const char **spec, int *type)
 static int read_gesture(const char *spec, step_t *step)
 {
     memset(step, 0, sizeof(*step));
+    if(strncmp(spec, "mock:", 5) == 0) {
+        if(spec[5] == '\0') return 0;
+        step->type = STEP_MOCK;
+        step->mock_path = spec + 5;
+        return 1;
+    }
+    if(strcmp(spec, "mock_clear") == 0) {
+        step->type = STEP_MOCK_CLEAR;
+        return 1;
+    }
     if(!read_type(&spec, &step->type)) return 0;
     switch(step->type) {
         case STEP_TAP:
@@ -355,6 +384,9 @@ static int step_advance_ms(const step_t *step)
             return abs(step->enc_steps) * ENC_TURN_TICK_MS + step->wait_ms;
         case STEP_ENC_PRESS:
             return step->hold_ms + step->wait_ms;
+        case STEP_MOCK:
+        case STEP_MOCK_CLEAR:
+            return MOCK_SETTLE_MS;
         default:
             return step->wait_ms;
     }
@@ -439,6 +471,17 @@ static int capture_tap(const char *dir, int step, const step_t *spec, const ui_g
     if(status == 0) {
         snprintf(path, cap, "%s/%d.json", dir, step);
         ui_dump_tree(path); /* Node checks that the file was produced and is valid. */
+    }
+    if(status == 0) {
+        snprintf(path, cap, "%s/%d.vt", dir, step);
+        FILE *vf = lvglui_fopen_utf8(path, L"wb");
+        if(!vf) {
+            status = -1;
+        }
+        else {
+            fprintf(vf, "%u\n", (unsigned)ui_tick_get());
+            if(fclose(vf) != 0) status = -1;
+        }
     }
     if(status == 0 && spec && spec->named && coords) {
         snprintf(path, cap, "%s/%d.coord", dir, step);
@@ -531,6 +574,7 @@ int main(int argc, char ** argv)
     int step_count = 0, total_wait = 0;
     int frames = 12;
     int page = -1;
+    uint32_t seed = 1u;
 
     for(int i = 1; i < argc; ++i) {
         if(strcmp(argv[i], "--out") == 0 && i + 1 < argc) out = argv[++i];
@@ -594,6 +638,12 @@ int main(int argc, char ** argv)
             }
             mock_path = argv[++i];
         }
+        else if(strcmp(argv[i], "--seed") == 0) {
+            if(i + 1 >= argc || !parse_uint32(argv[++i], &seed)) {
+                fprintf(stderr, "invalid --seed: expected unsigned 32-bit integer (0..4294967295)\n");
+                return 2;
+            }
+        }
     }
 
     if(tap_out && gesture_out) {
@@ -617,6 +667,8 @@ int main(int argc, char ** argv)
         fprintf(stderr, "cannot load mock file: %s\n", mock_path);
         return 2;
     }
+
+    srand(seed);
 
     if(ui_attach(LVGLUI_WIDTH, LVGLUI_HEIGHT) != 0) {
         fprintf(stderr, "ui_attach failed\n");
@@ -696,6 +748,22 @@ int main(int argc, char ** argv)
             case STEP_ENC_PRESS:
                 ok = ui_encoder_press(step->hold_ms, step->wait_ms) == 0;
                 break;
+            case STEP_MOCK:
+                if(ui_mock_load_file(step->mock_path) != 0) {
+                    fprintf(stderr, "step %d (mock): cannot load mock file: %s\n",
+                            i + 1, step->mock_path);
+                    ui_detach();
+                    ui_mock_clear();
+                    return 1;
+                }
+                tick_advance(MOCK_SETTLE_MS);
+                ok = 1;
+                break;
+            case STEP_MOCK_CLEAR:
+                ui_mock_clear();
+                tick_advance(MOCK_SETTLE_MS);
+                ok = 1;
+                break;
         }
         if(!ok) {
             if(step->named) {
@@ -723,6 +791,8 @@ int main(int argc, char ** argv)
         char membuf[192];
         if(ui_mem_info(membuf, (int)sizeof(membuf)) == 0) printf("%s\n", membuf);
     }
+    printf("seed %u\n", (unsigned)seed);
+    printf("vt %u\n", (unsigned)ui_tick_get());
 
     if(tree_path) ui_dump_tree(tree_path);
 

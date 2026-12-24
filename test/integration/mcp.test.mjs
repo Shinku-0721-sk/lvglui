@@ -105,7 +105,7 @@ function startServer() {
   };
 }
 
-test('MCP negotiates 2025-03-26, lists seven tools and answers ping', async () => {
+test('MCP negotiates 2025-03-26, lists eight tools and answers ping', async () => {
   const srv = startServer();
   try {
     const init = await srv.request('initialize', {
@@ -132,6 +132,7 @@ test('MCP negotiates 2025-03-26, lists seven tools and answers ping', async () =
       'init_ui',
       'preview_ui',
       'render_ui',
+      'replay_scene',
     ]);
     assert.ok(list.result.tools.every((tool) => tool.inputSchema?.type === 'object'));
   } finally {

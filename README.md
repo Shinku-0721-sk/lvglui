@@ -61,6 +61,8 @@ node cli/lvglui.mjs serve --project D:/my_project
 | `init` | 创建 UI 组件和 `lvglui.json`，保留已有的 `components/ui_port/` |
 | `doctor` | 只读检查工程配置与工具链 |
 | `render` | 编译并渲染当前界面，输出 PNG、控件树和元数据 |
+| `replay` | 确定性重放、回溯（`--to-step`）或分叉（`--branch-gesture` / `--branch-mock`）场景剧本 |
+| `scenes` | 列出工程 `.lvglui/scenes/` 下已保存的场景剧本 |
 | `preview` | 打开原生实时预览窗口（仅 Windows） |
 | `serve` | 启动 HTTP + SSE 浏览器预览 |
 | `new <name>` | 在模板工程中新增页面并注册到页面表 |
@@ -72,7 +74,8 @@ node cli/lvglui.mjs serve --project D:/my_project
 
 - `--all-pages`：渲染所有页面，并生成总览图 `shot-sheet.png`；多页工程需要实现 `ui_page_count()`、`ui_page_name(index)` 和 `ui_page_show(index, parent)`。`--page <name|n>` 只渲染指定页面（`render` 的数字页号从 0 开始），或指定 `preview` 的启动页（数字页号从 1 开始）。
 - `--gesture <spec>` / `--tap <x,y>`：无头执行手势或点击后再截图，支持像素坐标和 `@name` 控件名；`@name` 需要工程开启 `LV_USE_OBJ_NAME=1`。语法见下方折叠块。
-- `--mock <k=v>` / `--mock-file <path>`：在 `render` / `preview` 时向 `ui_port` 桩注入运行时测试数据。`ui_port_stub.c` 需要 `#include "ui_mock.h"` 并通过 `lvglui_mock_has` / `lvglui_mock_num` / `lvglui_mock_bool` / `lvglui_mock_str` 读取；只改数据时不会触发重编。
+- `--mock <k=v>` / `--mock-file <path>`：在 `render` / `preview` 时向 `ui_port` 桩注入运行时测试数据。`ui_port_stub.c` 需要 `#include "ui_mock.h"` 并通过 `lvglui_mock_has` / `lvglui_mock_num` / `lvglui_mock_bool` / `lvglui_mock_str` 读取；只改数据时不会触发重编。时间轴 `--gesture` 还支持中途动态切换：`mock:<json|@file>`、`mock-replace:<json|@file>`、`mock_clear`。
+- `--seed <uint32>` / `--save <name|path>` / `--save-on-fail <name|path>`：`render` 可固定 `rand()` 随机种子（默认 `1`），并把本次交互与基线摘要存为 `lvglui-scene-v1` JSON 剧本（`.lvglui/scenes/<name>.json`）；`--save` 与 `--save-on-fail` 不能和 `--all-pages` 同时使用。用 `lvglui replay <name|path>` 支持 `--to-step <n>` 回溯、`--branch-gesture` / `--branch-mock` 分叉、`--verify` 严格校验、`--save <new>` 另存分支，或用 `lvglui scenes` / `replay --list` 查看列表。
 - `--shape round`：按圆屏渲染，叠加表圈遮罩并启用 `[round-clip]` 诊断；`rect` 为默认值。
 - `--frames <n>`（默认 12，每帧 33 ms 虚拟时间）、`--out <dir>`（默认 `<project>/.lvglui/out`）、`--no-build`（复用已有 `shot.exe`）、`--rebuild`（强制重新编译）、`--scroll <spec>`（`<y>` / `<name>=<y>` / `<name>=top|bottom`）、`--max-heap-pct <1-100>`（超出时设置 `meta.budget.exceeded`）。
 - `--topmost` / `--stop`（`preview` 窗口置顶或关闭）、`--json`（仅 `render` / `build` / `doctor` / `setup` / `new` / `preview` 向 stdout 输出 JSON，日志走 stderr）。
@@ -91,7 +94,7 @@ node cli/lvglui.mjs new settings --project D:/my_project
 
 ## MCP 接入
 
-`lvglui` 提供标准 stdio MCP 服务 `cli/lvglui-mcp.mjs`（`package.json` 中的 bin 名为 `lvglui-mcp`，Windows 也可使用根目录的 `lvglui-mcp.cmd`），包含 7 个工具：`detect_project`、`doctor`、`init_ui`、`render_ui`、`build_ui`、`font`、`preview_ui`。
+`lvglui` 提供标准 stdio MCP 服务 `cli/lvglui-mcp.mjs`（`package.json` 中的 bin 名为 `lvglui-mcp`，Windows 也可使用根目录的 `lvglui-mcp.cmd`），包含 8 个工具：`detect_project`、`doctor`、`init_ui`、`render_ui`、`replay_scene`、`build_ui`、`font`、`preview_ui`。
 
 把下面的配置（与 [`mcp.example.json`](mcp.example.json) 相同）合并到 MCP 客户端配置中，并替换为你的本机路径：
 
@@ -111,7 +114,7 @@ node cli/lvglui.mjs new settings --project D:/my_project
 
 也可以在 `args` 中传 `"--project", "<工程目录>"`。工程目录优先级从高到低为：工具调用参数 `project`、启动参数 `--project`、环境变量 `LVGLUI_PROJECT`、服务进程当前目录。Claude Code 可以直接注册：`claude mcp add lvglui -- node <path-to-lvglui>/cli/lvglui-mcp.mjs`。
 
-通用技能说明位于 [`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md)，可以放入客户端的 skill 或规则目录。`render_ui` 支持 `includeImage`、`treeMode`（`compact` / `interactive` / `none`）、`gestures`、`expect` 断言以及 `mock` / `mockFile` 等参数。
+通用技能说明位于 [`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md)，可以放入客户端的 skill 或规则目录。`render_ui` 支持 `includeImage`、`treeMode`（`compact` / `interactive` / `none`）、`gestures`、`expect` 断言、`mock` / `mockFile`、`seed` 与 `saveScene` / `saveOnFail`；`replay_scene` 支持确定性重放、回溯、分叉与剧本列表查询。
 
 <details>
 <summary>环境变量与构建配置</summary>

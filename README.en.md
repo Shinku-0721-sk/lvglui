@@ -61,6 +61,8 @@ Common commands:
 | `init` | Create the UI component and `lvglui.json`; keeps an existing `components/ui_port/` |
 | `doctor` | Read-only check of project configuration and the toolchain |
 | `render` | Build and render the current UI to PNG, widget tree, and metadata |
+| `replay` | Deterministically replay, truncate (`--to-step`), or branch (`--branch-gesture` / `--branch-mock`) a saved scene |
+| `scenes` | List saved scene files under `.lvglui/scenes/` |
 | `preview` | Open the native live preview window (Windows only) |
 | `serve` | Start the HTTP + SSE browser preview |
 | `new <name>` | Add a page to a template project and register it in the page table |
@@ -72,7 +74,8 @@ Common flags:
 
 - `--all-pages`: render every page and write the `shot-sheet.png` overview; multi-page projects must implement `ui_page_count()`, `ui_page_name(index)`, and `ui_page_show(index, parent)`. `--page <name|n>` renders one page (`render` page numbers are 0-based) or selects the `preview` start page (page numbers are 1-based).
 - `--gesture <spec>` / `--tap <x,y>`: replay a headless gesture or tap before taking the screenshot, using pixel coordinates or `@name` widget names; `@name` requires `LV_USE_OBJ_NAME=1`. See the collapsible block below for the syntax.
-- `--mock <k=v>` / `--mock-file <path>`: inject runtime test data into the `ui_port` stub for `render` / `preview`. The UI's `ui_port_stub.c` must `#include "ui_mock.h"` and read values with `lvglui_mock_has` / `lvglui_mock_num` / `lvglui_mock_bool` / `lvglui_mock_str`; changing only mock data does not trigger a rebuild.
+- `--mock <k=v>` / `--mock-file <path>`: inject runtime test data into the `ui_port` stub for `render` / `preview`. The UI's `ui_port_stub.c` must `#include "ui_mock.h"` and read values with `lvglui_mock_has` / `lvglui_mock_num` / `lvglui_mock_bool` / `lvglui_mock_str`; changing only mock data does not trigger a rebuild. Mid-timeline `--gesture` also accepts `mock:<json|@file>`, `mock-replace:<json|@file>`, and `mock_clear`.
+- `--seed <uint32>` / `--save <name|path>` / `--save-on-fail <name|path>`: pin the `rand()` seed (default `1`) in `render` and save the timeline and baseline digest as an `lvglui-scene-v1` JSON script (`.lvglui/scenes/<name>.json`); `--save` and `--save-on-fail` cannot be combined with `--all-pages`. `lvglui replay <name|path>` supports `--to-step <n>`, `--branch-gesture`, `--branch-mock`, `--verify`, and `--save <new>`; `lvglui scenes` / `replay --list` lists saved scenes.
 - `--shape round`: render as a round display with a bezel mask and `[round-clip]` diagnostics; `rect` is the default.
 - `--frames <n>` (default 12, 33 ms of virtual time per frame), `--out <dir>` (default `<project>/.lvglui/out`), `--no-build` (reuse an existing `shot.exe`), `--rebuild` (force a rebuild), `--scroll <spec>` (`<y>` / `<name>=<y>` / `<name>=top|bottom`), `--max-heap-pct <1-100>` (sets `meta.budget.exceeded` when exceeded).
 - `--topmost` / `--stop` (keep the `preview` window on top or close it), `--json` (stdout carries JSON only for `render` / `build` / `doctor` / `setup` / `new` / `preview`; logs go to stderr).
@@ -91,7 +94,7 @@ By default `font add` collects only the characters used in UI string literals; `
 
 ## MCP integration
 
-`lvglui` ships a standard stdio MCP server at `cli/lvglui-mcp.mjs` (npm `bin` name `lvglui-mcp`, also available as `lvglui-mcp.cmd` at the repository root on Windows) with 7 tools: `detect_project`, `doctor`, `init_ui`, `render_ui`, `build_ui`, `font`, and `preview_ui`.
+`lvglui` ships a standard stdio MCP server at `cli/lvglui-mcp.mjs` (npm `bin` name `lvglui-mcp`, also available as `lvglui-mcp.cmd` at the repository root on Windows) with 8 tools: `detect_project`, `doctor`, `init_ui`, `render_ui`, `replay_scene`, `build_ui`, `font`, and `preview_ui`.
 
 Merge the configuration below (same as [`mcp.example.json`](mcp.example.json)) into your MCP client config and replace the paths with your local ones:
 
@@ -111,7 +114,7 @@ Merge the configuration below (same as [`mcp.example.json`](mcp.example.json)) i
 
 You can also pass `"--project", "<project dir>"` in `args`. Project directory precedence is: per-call `project` argument, `--project` argument, `LVGLUI_PROJECT` environment variable, then the server's current directory. For Claude Code: `claude mcp add lvglui -- node <path-to-lvglui>/cli/lvglui-mcp.mjs`.
 
-The generic skill instructions live in [`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md) and can be placed in your client's skill or rules directory. `render_ui` supports `includeImage`, `treeMode` (`compact` / `interactive` / `none`), `gestures`, `expect` assertions, and `mock` / `mockFile`.
+The generic skill instructions live in [`skills/lvglui/SKILL.md`](skills/lvglui/SKILL.md) and can be placed in your client's skill or rules directory. `render_ui` supports `includeImage`, `treeMode` (`compact` / `interactive` / `none`), `gestures`, `expect` assertions, `mock` / `mockFile`, `seed`, and `saveScene` / `saveOnFail`; `replay_scene` handles deterministic replay, truncation, branching, and listing saved scenes.
 
 <details>
 <summary>Environment variables and build configuration</summary>

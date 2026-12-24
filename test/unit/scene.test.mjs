@@ -1,0 +1,325 @@
+// Unit tests for core/scene.mjs, CLI replay/scenes flags, and MCP replay_scene
+// validation. Fully cross-platform (Windows / Linux / macOS).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  SCENE_SCHEMA,
+  computeSceneFingerprint,
+  diffSceneFingerprints,
+  formatGestureSpec,
+  listScenes,
+  loadScene,
+  materializeTimelineMockSteps,
+  normalizeTimelineSteps,
+  parseTimelineStep,
+  resolveScenePath,
+  saveScene,
+  toSceneStep,
+  validateSeed,
+} from '../../core/scene.mjs';
+import { parseArgs, validationProblem } from '../../cli/lvglui.mjs';
+import { callTool } from '../../cli/lvglui-mcp.mjs';
+
+function tempDir(prefix = 'lvglui-scene-unit-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeProject(base, files = {}) {
+  const root = path.join(base, 'proj');
+  const uiDir = path.join(root, 'components', 'app_ui');
+  const portInclude = path.join(root, 'components', 'ui_port', 'include');
+  fs.mkdirSync(path.join(uiDir, 'src'), { recursive: true });
+  fs.mkdirSync(portInclude, { recursive: true });
+
+  fs.writeFileSync(path.join(uiDir, 'src', 'ui.c'), files.uiC ?? 'int a = 1;\n', 'utf8');
+  fs.writeFileSync(path.join(uiDir, 'CMakeLists.txt'), files.uiCmake ?? 'idf_component_register(SRCS "src/ui.c")\n', 'utf8');
+  fs.writeFileSync(path.join(portInclude, 'ui_port.h'), files.portH ?? 'int ui_port_get(void);\n', 'utf8');
+  fs.writeFileSync(path.join(root, 'lvglui.json'), JSON.stringify({
+    schema: 1,
+    display: { width: 240, height: 320, colorDepth: 16 },
+  }), 'utf8');
+  fs.writeFileSync(path.join(root, 'sdkconfig'), files.sdkconfig ?? 'CONFIG_LV_COLOR_DEPTH=16\n', 'utf8');
+
+  return {
+    ok: true,
+    root,
+    uiDir,
+    portInclude,
+    configFile: path.join(root, 'lvglui.json'),
+    sdkconfig: path.join(root, 'sdkconfig'),
+    lvgl: { version: '9.6.0' },
+    display: { width: 240, height: 320, shape: 'rect' },
+    toolchain: { kind: 'gcc' },
+  };
+}
+
+test('validateSeed accepts uint32 bounds and rejects invalid values', () => {
+  assert.equal(validateSeed(undefined), 1);
+  assert.equal(validateSeed(null), 1);
+  assert.equal(validateSeed(0), 0);
+  assert.equal(validateSeed(42), 42);
+  assert.equal(validateSeed(0xFFFFFFFF), 4294967295);
+  assert.equal(validateSeed('0'), 0);
+  assert.equal(validateSeed('12345'), 12345);
+  assert.equal(validateSeed('4294967295'), 4294967295);
+
+  for (const bad of [-1, 1.5, 4294967296, '', ' ', '+1', '-5', '01', 'abc', true, {}]) {
+    assert.throws(() => validateSeed(bad), /seed/);
+  }
+});
+
+test('resolveScenePath enforces safe pure names and supports explicit paths', () => {
+  const base = tempDir();
+  try {
+    const ctx = { root: path.join(base, 'proj') };
+    const expected = path.join(ctx.root, '.lvglui', 'scenes', 'alarm-flow_1.json');
+    assert.equal(resolveScenePath(ctx, 'alarm-flow_1'), expected);
+    assert.equal(resolveScenePath(ctx, 'v1.2-demo'), path.join(ctx.root, '.lvglui', 'scenes', 'v1.2-demo.json'));
+
+    // Explicit paths resolve relative to baseDir or ctx.root.
+    const customBase = path.join(base, 'cwd');
+    assert.equal(
+      resolveScenePath(ctx, 'sub/custom.json', { baseDir: customBase }),
+      path.resolve(customBase, 'sub/custom.json'),
+    );
+    assert.equal(
+      resolveScenePath(ctx, 'direct.json'),
+      path.resolve(ctx.root, 'direct.json'),
+    );
+
+    // Reject empty, whitespace, NUL, leading dot, double dot, illegal chars in pure names.
+    for (const bad of ['', '   ', 'bad\0name', '..', '.hidden', 'a..b', 'bad name', 'foo*bar', ' lead']) {
+      assert.throws(() => resolveScenePath(ctx, bad), /scene/);
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('saveScene / loadScene / listScenes round-trip atomically and validate schema', () => {
+  const base = tempDir();
+  try {
+    const ctx = makeProject(base);
+    const p1 = resolveScenePath(ctx, 'alpha');
+    const p2 = resolveScenePath(ctx, 'beta');
+    const fp = computeSceneFingerprint(ctx);
+
+    const s1 = {
+      schema: SCENE_SCHEMA,
+      name: 'alpha',
+      createdAt: '2026-12-24T10:00:00.000Z',
+      lvgluiVersion: '1.3.0',
+      fingerprint: fp,
+      setup: { page: 0, frames: 4, seed: 7, mock: { temp: 25 } },
+      steps: [
+        { type: 'gesture', gesture: 'tap:@btn_ok' },
+        { type: 'mock', mock: { temp: 80 }, merge: true },
+      ],
+      budgets: { maxHeapPct: 80 },
+      baseline: { virtualTimeMs: 165, finalSha256: 'abc', warnings: [], heap: null, steps: [] },
+      failure: null,
+      parent: null,
+    };
+    const s2 = {
+      ...s1,
+      name: 'beta',
+      createdAt: '2026-12-24T12:00:00.000Z',
+      failure: { heapBudgetExceeded: true },
+      parent: { name: 'alpha', path: p1, fromStep: 1 },
+    };
+
+    // Empty dir returns [].
+    assert.deepEqual(listScenes(ctx), []);
+
+    saveScene(p1, s1);
+    saveScene(p2, s2);
+    assert.deepEqual(loadScene(p1), s1);
+
+    const listed = listScenes(ctx);
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0].name, 'beta');
+    assert.equal(listed[0].hasFailure, true);
+    assert.equal(listed[0].fingerprintMatch, true);
+    assert.deepEqual(listed[0].parent, { name: 'alpha', path: p1, fromStep: 1 });
+    assert.equal(listed[1].name, 'alpha');
+    assert.equal(listed[1].stepCount, 2);
+    assert.equal(listed[1].hasFailure, false);
+
+    // Reject bad schema, missing setup/steps, invalid JSON.
+    const badSchema = path.join(base, 'bad-schema.json');
+    fs.writeFileSync(badSchema, JSON.stringify({ ...s1, schema: 'wrong-v99' }));
+    assert.throws(() => loadScene(badSchema), /schema/);
+
+    const badJson = path.join(base, 'bad-json.json');
+    fs.writeFileSync(badJson, '{not json');
+    assert.throws(() => loadScene(badJson), /JSON/);
+
+    const missingSteps = path.join(base, 'missing-steps.json');
+    fs.writeFileSync(missingSteps, JSON.stringify({ schema: SCENE_SCHEMA, setup: {} }));
+    assert.throws(() => loadScene(missingSteps), /steps/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('computeSceneFingerprint is path-independent, sensitive to 1-byte edits, and ignores toolchain in match', () => {
+  const base = tempDir();
+  try {
+    const dirA = path.join(base, 'clone-a');
+    const dirB = path.join(base, 'clone-b');
+    fs.mkdirSync(dirA);
+    fs.mkdirSync(dirB);
+    const ctxA = makeProject(dirA);
+    const ctxB = makeProject(dirB);
+
+    const fpA = computeSceneFingerprint(ctxA, { toolchain: 'gcc' });
+    const fpB = computeSceneFingerprint(ctxB, { toolchain: 'msvc' });
+
+    assert.equal(fpA.sourceHash, fpB.sourceHash, 'identical content in different checkout paths must match');
+    const crossTool = diffSceneFingerprints(fpA, fpB);
+    assert.equal(crossTool.match, true, 'toolchain change must not break fingerprintMatch');
+    assert.deepEqual(crossTool.diff, []);
+    assert.equal(crossTool.toolchainChanged, true);
+
+    // Single-byte edit invalidates sourceHash.
+    fs.writeFileSync(path.join(ctxB.uiDir, 'src', 'ui.c'), 'int a = 2;\n', 'utf8');
+    const fpEdited = computeSceneFingerprint(ctxB, { toolchain: 'gcc' });
+    const editedDiff = diffSceneFingerprints(fpA, fpEdited);
+    assert.equal(editedDiff.match, false);
+    assert.deepEqual(editedDiff.diff, ['sourceHash']);
+
+    // Geometry / shape change reported cleanly.
+    const resizedDiff = diffSceneFingerprints(fpA, { ...fpA, width: 320, shape: 'round' });
+    assert.equal(resizedDiff.match, false);
+    assert.deepEqual(resizedDiff.diff, ['width', 'shape']);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('dynamic mock timeline parsing, formatting, merge/replace/clear and materialization', () => {
+  const base = tempDir();
+  try {
+    const mockFile = path.join(base, 'override.json');
+    fs.writeFileSync(mockFile, JSON.stringify({ temp: -5, alarm: true }), 'utf8');
+
+    const steps = normalizeTimelineSteps([
+      'tap:@btn_mode,2f',
+      'mock:{"lux":8500,"status":"HOT"}',
+      'mock-replace:{"only":1}',
+      `mock:@${mockFile}`,
+      'mock_clear',
+      'mock-clear',
+      { type: 'mock', mock: { online: false }, merge: true },
+      { type: 'gesture', gesture: 'wait:100ms' },
+      { type: 'mock_clear' },
+    ], { baseDir: base });
+
+    assert.equal(steps.length, 9);
+    assert.equal(steps[0].type, 'tap');
+    assert.equal(steps[0].target, '@btn_mode');
+    assert.deepEqual(steps[1], { type: 'mock', mock: { lux: 8500, status: 'HOT' }, merge: true });
+    assert.deepEqual(steps[2], { type: 'mock', mock: { only: 1 }, merge: false });
+    assert.deepEqual(steps[3], { type: 'mock', mock: { temp: -5, alarm: true }, merge: true });
+    assert.deepEqual(steps[4], { type: 'mock_clear' });
+    assert.deepEqual(steps[5], { type: 'mock_clear' });
+    assert.deepEqual(steps[6], { type: 'mock', mock: { online: false }, merge: true });
+    assert.equal(steps[7].type, 'wait');
+    assert.equal(steps[7].waitMs, 100);
+    assert.deepEqual(steps[8], { type: 'mock_clear' });
+
+    // Round-trip formatGestureSpec <-> parseTimelineStep.
+    assert.equal(formatGestureSpec(steps[0]), 'tap:@btn_mode,2f');
+    assert.deepEqual(toSceneStep(steps[0]), { type: 'gesture', gesture: 'tap:@btn_mode,2f' });
+    assert.deepEqual(toSceneStep(steps[1]), { type: 'mock', mock: { lux: 8500, status: 'HOT' }, merge: true });
+    assert.deepEqual(toSceneStep(steps[8]), { type: 'mock_clear' });
+
+    // Materialize accumulated snapshots into scratch dir.
+    const scratch = path.join(base, 'scratch');
+    fs.mkdirSync(scratch);
+    const files = materializeTimelineMockSteps({ base: 10, temp: 25 }, [
+      steps[1], // merge -> { base: 10, temp: 25, lux: 8500, status: 'HOT' }
+      steps[2], // replace -> { only: 1 }
+      steps[3], // merge file -> { only: 1, temp: -5, alarm: true }
+      steps[4], // clear -> {}
+      steps[6], // merge -> { online: false }
+    ], scratch);
+
+    assert.equal(files.size, 4);
+    assert.deepEqual(JSON.parse(fs.readFileSync(files.get(0), 'utf8')), { base: 10, temp: 25, lux: 8500, status: 'HOT' });
+    assert.deepEqual(JSON.parse(fs.readFileSync(files.get(1), 'utf8')), { only: 1 });
+    assert.deepEqual(JSON.parse(fs.readFileSync(files.get(2), 'utf8')), { only: 1, temp: -5, alarm: true });
+    assert.equal(files.has(3), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(files.get(4), 'utf8')), { online: false });
+
+    // Reject invalid mock step forms.
+    assert.throws(() => parseTimelineStep('mock:'), /不能为空/);
+    assert.throws(() => parseTimelineStep('mock:{bad}'), /JSON/);
+    assert.throws(() => parseTimelineStep('mock:{"nested":{"a":1}}'), /string \| number \| boolean/);
+    assert.throws(() => parseTimelineStep({ type: 'mock', mock: { a: 1 }, extra: 1 }), /未知字段/);
+    assert.throws(() => parseTimelineStep({ type: 'mock_clear', extra: 1 }), /不接受额外字段/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('CLI parseArgs and validationProblem cover replay, scenes, --save, --save-on-fail and --seed', () => {
+  const okRender = parseArgs(['render', '--seed', '42', '--save', 's1', '--gesture', 'mock:{"temp":12}']);
+  assert.equal(validationProblem(okRender.command, okRender.flags, okRender.positionals), null);
+
+  const conflictSave = parseArgs(['render', '--all-pages', '--save', 's1']);
+  assert.match(validationProblem(conflictSave.command, conflictSave.flags, conflictSave.positionals), /--all-pages/);
+
+  const conflictSaveFail = parseArgs(['render', '--all-pages', '--save-on-fail', 'f1']);
+  assert.match(validationProblem(conflictSaveFail.command, conflictSaveFail.flags, conflictSaveFail.positionals), /--all-pages/);
+
+  const badSeed = parseArgs(['render', '--seed', 'not-a-num']);
+  assert.match(validationProblem(badSeed.command, badSeed.flags, badSeed.positionals), /seed/);
+
+  const okReplay = parseArgs(['replay', 'my-scene', '--to-step', '1', '--branch-mock', '{"temp":99}', '--branch-gesture', 'tap:@btn', '--verify', '--save', 'branched']);
+  assert.equal(validationProblem(okReplay.command, okReplay.flags, okReplay.positionals), null);
+
+  const listReplay = parseArgs(['replay', '--list', '--json']);
+  assert.equal(validationProblem(listReplay.command, listReplay.flags, listReplay.positionals), null);
+
+  const missingReplay = parseArgs(['replay']);
+  assert.match(validationProblem(missingReplay.command, missingReplay.flags, missingReplay.positionals), /剧本名称或路径/);
+
+  const okScenes = parseArgs(['scenes', '--json']);
+  assert.equal(validationProblem(okScenes.command, okScenes.flags, okScenes.positionals), null);
+});
+
+test('MCP replay_scene and render_ui scene parameters validate strictly', async () => {
+  const badUnknown = await callTool('replay_scene', { scene: 's1', bogus: true });
+  assert.equal(badUnknown.isError, true);
+  assert.match(badUnknown.content[0].text, /未知参数/);
+
+  const missingScene = await callTool('replay_scene', {});
+  assert.equal(missingScene.isError, true);
+  assert.match(missingScene.content[0].text, /scene/);
+
+  const listConflict = await callTool('replay_scene', { list: true, scene: 's1' });
+  assert.equal(listConflict.isError, true);
+  assert.match(listConflict.content[0].text, /list: true/);
+
+  const negStep = await callTool('replay_scene', { scene: 's1', toStep: -1 });
+  assert.equal(negStep.isError, true);
+  assert.match(negStep.content[0].text, /toStep/);
+
+  const badSaveConflict = await callTool('render_ui', { allPages: true, saveScene: 's1' });
+  assert.equal(badSaveConflict.isError, true);
+  assert.match(badSaveConflict.content[0].text, /saveScene/);
+
+  const badSaveFailConflict = await callTool('render_ui', { allPages: true, saveOnFail: 'f1' });
+  assert.equal(badSaveFailConflict.isError, true);
+  assert.match(badSaveFailConflict.content[0].text, /saveOnFail/);
+
+  const badSeed = await callTool('render_ui', { seed: -5 });
+  assert.equal(badSeed.isError, true);
+  assert.match(badSeed.content[0].text, /seed/);
+});

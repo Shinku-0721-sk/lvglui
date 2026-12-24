@@ -25,8 +25,15 @@ import { fontStatus } from './font.mjs';
 import { detectPages, pageFileStems } from './pages.mjs';
 import { composeSheet } from './sheet.mjs';
 import { FRAME_MS, normalizeTaps } from './taps.mjs';
-import { DRAG_SETTLE_MS, ENC_TURN_TICK_MS, KEY_HOLD_MS, normalizeGestures, shotGestureArg } from './gestures.mjs';
+import { DRAG_SETTLE_MS, ENC_TURN_TICK_MS, KEY_HOLD_MS, shotGestureArg } from './gestures.mjs';
 import { resolveMockData } from './mock.mjs';
+import {
+  DEFAULT_SEED,
+  MOCK_SETTLE_MS,
+  materializeTimelineMockSteps,
+  normalizeTimelineSteps,
+  validateSeed,
+} from './scene.mjs';
 import { checkManagedDirs, publishBundle } from './publish.mjs';
 import { shotExeName } from './platform.mjs';
 
@@ -57,6 +64,29 @@ function readStepCoords(coordFile) {
     if (Number.isInteger(val)) fields[key] = val;
   }
   return Object.keys(fields).length > 0 ? fields : null;
+}
+
+function readStepVt(vtFile) {
+  let text;
+  try {
+    text = fs.readFileSync(vtFile, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  const n = Number(text.trim());
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function parseLabeledUint(stdout, label) {
+  const re = new RegExp(`^${label}\\s+(\\d+)$`);
+  const line = String(stdout ?? '')
+    .split(/\r?\n/)
+    .map((value) => value.trim())
+    .find((value) => re.test(value));
+  if (!line) return null;
+  const n = Number(line.split(/\s+/)[1]);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 // Build the per-step interaction record. `atMs` is the virtual time when the
@@ -194,6 +224,30 @@ function stepRecord(step, number, atMs, artifacts, resolved = null) {
       ...artifacts,
     };
   }
+  if (step.type === 'mock') {
+    return {
+      step: number,
+      type: 'mock',
+      action: 'mock',
+      merge: step.merge !== false,
+      mock: step.mock,
+      settleMs: MOCK_SETTLE_MS,
+      atMs,
+      captureMs: atMs + MOCK_SETTLE_MS,
+      ...artifacts,
+    };
+  }
+  if (step.type === 'mock_clear') {
+    return {
+      step: number,
+      type: 'mock_clear',
+      action: 'mock_clear',
+      settleMs: MOCK_SETTLE_MS,
+      atMs,
+      captureMs: atMs + MOCK_SETTLE_MS,
+      ...artifacts,
+    };
+  }
   throw new Error(`step ${number}: unknown gesture type ${JSON.stringify(step.type)}`);
 }
 
@@ -205,13 +259,19 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
   // Reusing an older shot.exe with --no-build simply leaves it null so Step 1
   // falls back to shaChanged: null and an empty diff instead of failing.
   let initialSnapshot = null;
+  let initialPngSha256 = null;
+  let initialVirtualTimeMs = readStepVt(path.join(scratch, '0.vt'));
   const baselineTreeFile = path.join(scratch, '0.json');
   const baselineRawFile = path.join(scratch, '0.bin');
   const baselineTree = readTree(baselineTreeFile);
   if (baselineTree && fs.existsSync(baselineRawFile)) {
-    const baselineRawSha = createHash('sha256').update(fs.readFileSync(baselineRawFile)).digest('hex');
+    const baselineRawBuf = fs.readFileSync(baselineRawFile);
+    const baselineRawSha = createHash('sha256').update(baselineRawBuf).digest('hex');
+    const baselinePng = encodeRgb565Png(baselineRawBuf, geometry.width, geometry.height);
+    initialPngSha256 = createHash('sha256').update(baselinePng).digest('hex');
     initialSnapshot = { tree: baselineTree, rawSha256: baselineRawSha };
   }
+  const initialScreen = baselineTree?.root?.name || baselineTree?.name || null;
 
   const stepSnapshots = [];
   let atMs = initialFrames * FRAME_MS;
@@ -232,6 +292,7 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
     const resolved = step.target !== undefined
       ? readStepCoords(path.join(scratch, `${stepNumber}.coord`))
       : null;
+    const stepVt = readStepVt(path.join(scratch, `${stepNumber}.vt`));
     const sha256 = createHash('sha256').update(frame).digest('hex');
     stepSnapshots.push({
       step: stepNumber,
@@ -240,7 +301,12 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
       tree: parsedTree,
       rawSha256,
     });
-    const record = stepRecord(step, stepNumber, atMs, { png, tree, sha256 }, resolved);
+    const record = stepRecord(step, stepNumber, atMs, {
+      png,
+      tree,
+      sha256,
+      ...(stepVt !== null ? { virtualTimeMs: stepVt } : {}),
+    }, resolved);
     atMs = record.captureMs;
     return record;
   });
@@ -249,7 +315,15 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
     if (match && Number(match[1]) > steps.length) fs.rmSync(path.join(stepDir, file));
   }
   const stepDiffs = buildStepDiffs(initialSnapshot, stepSnapshots);
-  return { initialFrames, frameMs: FRAME_MS, steps: stepsOut, stepDiffs };
+  return {
+    initialFrames,
+    frameMs: FRAME_MS,
+    ...(initialVirtualTimeMs !== null ? { initialVirtualTimeMs } : {}),
+    ...(initialPngSha256 !== null ? { initialPngSha256 } : {}),
+    ...(initialScreen ? { initialScreen } : {}),
+    steps: stepsOut,
+    stepDiffs,
+  };
 }
 
 function emptyDiagnostics() {
@@ -599,6 +673,13 @@ export function renderProject(ctx, options = {}) {
   const displayShape = opts.shape ?? ctx.display?.shape ?? 'rect';
   const effectiveDisplay = { ...ctx.display, shape: displayShape };
 
+  let effectiveSeed = DEFAULT_SEED;
+  try {
+    effectiveSeed = validateSeed(opts.seed);
+  } catch (e) {
+    return fail('ctx', e.message);
+  }
+
   const hasTaps = opts.taps !== undefined;
   const hasGestures = opts.gestures !== undefined;
   if (hasTaps && hasGestures) {
@@ -607,7 +688,7 @@ export function renderProject(ctx, options = {}) {
   let steps;
   try {
     steps = hasGestures
-      ? normalizeGestures(opts.gestures, ctx.display)
+      ? normalizeTimelineSteps(opts.gestures, { baseDir: opts.mockBaseDir ?? ctx.root, display: ctx.display })
       : normalizeTaps(opts.taps, ctx.display).map((tap) => ({ type: 'tap', ...tap }));
   } catch (e) {
     return fail('taps', e.message);
@@ -813,15 +894,22 @@ export function renderProject(ctx, options = {}) {
     return fail('build', `${shotBin} not found after build: ${shotPath}`);
   }
 
-  // Write resolved mock data into a private OS temp dir so it never enters
-  // buildDir or invalidates the Fast Skip build stamp.
+  // Write resolved mock data (and any dynamic mid-timeline mock snapshots) into
+  // a private OS temp dir so it never enters buildDir or invalidates Fast Skip.
   let mockFilePath = null;
-  if (mockData !== null) {
+  let timelineMockFiles = new Map();
+  const hasDynamicMock = steps.some((step) => step.type === 'mock');
+  if (mockData !== null || hasDynamicMock) {
     try {
       const mockScratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-mock-'));
       mockCleanup = () => fs.rmSync(mockScratch, { recursive: true, force: true });
-      mockFilePath = path.join(mockScratch, 'mock.json');
-      fs.writeFileSync(mockFilePath, `${JSON.stringify(mockData)}\n`, 'utf8');
+      if (mockData !== null) {
+        mockFilePath = path.join(mockScratch, 'mock.json');
+        fs.writeFileSync(mockFilePath, `${JSON.stringify(mockData)}\n`, 'utf8');
+      }
+      if (hasDynamicMock) {
+        timelineMockFiles = materializeTimelineMockSteps(mockData, steps, mockScratch);
+      }
     } catch (e) {
       return fail('mock', `cannot prepare temporary mock file: ${e.message}`);
     }
@@ -918,6 +1006,7 @@ export function renderProject(ctx, options = {}) {
       ];
       if (displayShape === 'round') pageArgs.push('--round');
       if (mockFilePath !== null) pageArgs.push('--mock-file', mockFilePath);
+      pageArgs.push('--seed', String(effectiveSeed));
       const run = shotRun(shotPath, pageArgs);
       result.shotMs += run.elapsed;
       if (run.error || run.status !== 0) {
@@ -1139,6 +1228,7 @@ export function renderProject(ctx, options = {}) {
   const shotArgs = ['--raw', workRawPath, '--frames', String(frameCount), '--tree', workTreePath];
   if (displayShape === 'round') shotArgs.push('--round');
   if (mockFilePath !== null) shotArgs.push('--mock-file', mockFilePath);
+  shotArgs.push('--seed', String(effectiveSeed));
   if (pageIndex !== null) shotArgs.push('--page', String(pageIndex));
   if (scrollSpec !== null) shotArgs.push('--scroll', scrollSpec);
   let scratch = null;
@@ -1157,7 +1247,16 @@ export function renderProject(ctx, options = {}) {
       }
       else {
         shotArgs.push('--gesture-out', scratch);
-        for (const step of steps) shotArgs.push('--gesture', shotGestureArg(step));
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          if (step.type === 'mock') {
+            shotArgs.push('--gesture', `mock:${timelineMockFiles.get(i)}`);
+          } else if (step.type === 'mock_clear') {
+            shotArgs.push('--gesture', 'mock_clear');
+          } else {
+            shotArgs.push('--gesture', shotGestureArg(step));
+          }
+        }
       }
     }
     shot = shotRun(shotPath, shotArgs);
@@ -1276,6 +1375,8 @@ export function renderProject(ctx, options = {}) {
   }
 
   const memory = memInfo(shot.stdout);
+  const reportedSeed = parseLabeledUint(shot.stdout, 'seed') ?? effectiveSeed;
+  const reportedVt = parseLabeledUint(shot.stdout, 'vt');
   const budget = budgetPct === null
     ? null
     : {
@@ -1293,6 +1394,8 @@ export function renderProject(ctx, options = {}) {
     lvgl: ctx.lvgl.version ?? null,
     idf: ctx.idf?.version ?? null,
     frames: frameCount,
+    seed: reportedSeed,
+    ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
     ...(pageIndex !== null ? { page: pageNames[pageIndex] } : {}),
     ...(scroll ? { scroll } : {}),
     ...(interaction ? { interaction } : {}),
@@ -1431,5 +1534,7 @@ export function renderProject(ctx, options = {}) {
     budget,
     font: fontReport,
     mock: mockData,
+    seed: reportedSeed,
+    ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
   };
 }

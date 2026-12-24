@@ -22,7 +22,18 @@ import { parseDiagnostics } from '../core/diagnostics.mjs';
 import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { normalizeTaps, parseTap } from '../core/taps.mjs';
 import { normalizeGestures, parseGesture } from '../core/gestures.mjs';
-import { parseMockPairs } from '../core/mock.mjs';
+import { parseMockPairs, validateMockObject } from '../core/mock.mjs';
+import {
+  buildSceneFromRender,
+  listScenes,
+  normalizeTimelineSteps,
+  parseTimelineStep,
+  replayScene,
+  resolveScenePath,
+  saveScene,
+  validateSeed,
+} from '../core/scene.mjs';
+import { evaluateExpectations, validateExpectations } from '../core/stepdiff.mjs';
 import { setupToolchain } from '../core/setup.mjs';
 import { extraWatchPaths, runWatch } from './watch.mjs';
 import { runServe } from './serve.mjs';
@@ -43,6 +54,8 @@ function toolVersion() {
 
 const COMMANDS = new Set([
   'render',
+  'replay',
+  'scenes',
   'build',
   'watch',
   'serve',
@@ -58,7 +71,7 @@ const COMMANDS = new Set([
   'help',
 ]);
 
-const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file', 'url', 'sha256', 'dir']);
+const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file', 'save', 'save-on-fail', 'to-step', 'branch-gesture', 'branch-mock', 'expect', 'url', 'sha256', 'dir']);
 const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct']);
 const KNOWN_FLAGS = new Set([
   'project',
@@ -66,6 +79,7 @@ const KNOWN_FLAGS = new Set([
   'height',
   'shape',
   'frames',
+  'seed',
   'out',
   'port',
   'json',
@@ -95,6 +109,14 @@ const KNOWN_FLAGS = new Set([
   'maxHeapPct',
   'mock',
   'mockFile',
+  'save',
+  'saveOnFail',
+  'toStep',
+  'branchGesture',
+  'branchMock',
+  'expect',
+  'verify',
+  'list',
   'allPages',
   'dryRun',
   'help',
@@ -110,6 +132,8 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
 
 命令:
   render       渲染当前界面到 <project>/.lvglui/out（默认命令）
+  replay       确定性重放 / 回溯 / 分叉已保存的场景剧本（lvglui replay <name|path>）
+  scenes       列出工程 .lvglui/scenes/ 下全部场景剧本
   build        只编译 host 渲染器
   watch        监听 UI 源码变化并持续重渲
   serve        启动 HTTP 预览（127.0.0.1:8765，端口占用时自动 +1）
@@ -130,6 +154,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --height <n>      显示高度
   --shape <mode>    屏幕形状：rect（默认）或 round（圆屏遮罩与内切圆越界诊断）
   --frames <n>      渲染帧数（默认 12）
+  --seed <uint32>   render 固定随机种子（默认 1，供 UI 内 rand() 确定性重放）
   --out <dir>       渲染输出目录（默认 <project>/.lvglui/out）
   --no-build        渲染时跳过编译，直接复用已有 shot.exe
   --rebuild         强制重新编译（默认仅在源码/配置变化时做增量编译；--force-build 同义）
@@ -139,12 +164,21 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
                     preview 用它作为启动页（数字页号从 1 开始，与标题栏和 1-9 键一致）
   --scroll <spec>   render 先滚动再截图：<y>、<name>=<y>、<name>=bottom（不能和 --all-pages 同用）
   --tap <x,y[,Nf|Nms]>  render 按绝对坐标点击后等待并截图；可按顺序重复，不能与 --all-pages 同用
-  --gesture <spec>  render 执行手势后等待并截图：tap:<x>,<y>|@<name>[,<wait>]、
+  --gesture <spec>  render 执行手势或动态 Mock 后等待并截图：tap:<x>,<y>|@<name>[,<wait>]、
                    longpress:<x>,<y>|@<name>[,<hold>][,<wait>]、
                    swipe:<x1>,<y1>,<x2>,<y2>|@<name>,<dir>[,<dur>][,<wait>]、
                    drag:<x1>,<y1>,<x2>,<y2>|@<name>,<dir|pct%>[,<dur>][,<wait>]、wait:<dur>、
-                   key:<name>[,<wait>]、enc:<+N|-N|press|longpress>[,<hold>][,<wait>]；
+                   key:<name>[,<wait>]、enc:<+N|-N|press|longpress>[,<hold>][,<wait>]、
+                   mock:<json|@file>、mock-replace:<json|@file>、mock_clear；
                    时长用 <N>f 或 <N>ms，可与 --tap 混排，不能与 --all-pages 同用
+  --save <name|p>   render/replay 结束后将场景剧本保存为 lvglui-scene-v1 JSON（不能与 --all-pages 同用）
+  --save-on-fail <n> render 断言或堆预算失败时自动保存失败现场剧本（不能与 --all-pages 同用）
+  --to-step <n>     replay 只重放到第 n 步（0..steps.length）
+  --branch-gesture <g> replay 从分叉点追加手势或动态 mock 动作（可重复）
+  --branch-mock <json> replay 在分叉点合并注入 JSON Mock 状态
+  --expect <json>   render/replay 断言 JSON 对象或数组（可重复）
+  --verify          replay 严格校验指纹、像素 SHA-256、虚拟时间、断言与堆预算（失败退出非零）
+  --list            replay 快捷列出全部场景剧本
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
   --mock <k=v>      运行时注入 ui_port 假数据（可重复，仅用于 render/preview；零重编切换状态）
   --mock-file <p>   运行时假数据 JSON 文件路径（平面对象；与 --mock 同用时 --mock 优先）
@@ -217,8 +251,8 @@ export function parseArgs(argv = []) {
       // Ordered raw sequence: runRender must replay --tap and --gesture in
       // exactly the argv order the user typed them.
       (flags.interactions ??= []).push({ type: key, value });
-    } else if (key === 'mock') {
-      (flags.mock ??= []).push(value);
+    } else if (key === 'mock' || key === 'branch-gesture' || key === 'expect') {
+      (flags[name] ??= []).push(value);
     } else if (VALUE_FLAGS.has(key)) {
       flags[name] = value === undefined
         ? true
@@ -297,6 +331,10 @@ function stepLogLine(step) {
         return `step ${step.step} enc ${signed} +${step.waitMs}ms ${files}`;
       }
       return `step ${step.step} enc ${step.action} hold ${step.holdMs}ms +${step.waitMs}ms ${files}`;
+    case 'mock':
+      return `step ${step.step} mock (${step.merge ? 'merge' : 'replace'}) ${JSON.stringify(step.mock)} ${files}`;
+    case 'mock_clear':
+      return `step ${step.step} mock_clear ${files}`;
     default:
       return `step ${step.step} ${step.type} ${files}`;
   }
@@ -424,12 +462,42 @@ export function interactionSteps(flags) {
   if (Array.isArray(flags?.interactions)) {
     return flags.interactions.map((entry) => (entry.type === 'tap'
       ? tapStep(entry.value)
-      : parseGesture(entry.value)));
+      : parseTimelineStep(entry.value, { baseDir: process.cwd() })));
   }
   return [
     ...(flags?.tap ?? []).map(tapStep),
-    ...(flags?.gesture ?? []).map((value) => parseGesture(value)),
+    ...(flags?.gesture ?? []).map((value) => parseTimelineStep(value, { baseDir: process.cwd() })),
   ];
+}
+
+function parseExpectFlags(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const raw of rawList) {
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      throw new Error('--expect 需要 JSON 对象或数组');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      throw new Error(`--expect JSON 解析失败: ${e.message}`);
+    }
+    if (Array.isArray(parsed)) out.push(...parsed);
+    else out.push(parsed);
+  }
+  return out;
+}
+
+function parseStrictNonNegInt(raw, label) {
+  if (typeof raw !== 'string' || !/^(?:0|[1-9]\d*)$/.test(raw)) {
+    throw new Error(`${label} 必须是非负整数，收到 ${JSON.stringify(raw)}`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`${label} 数值过大: ${raw}`);
+  }
+  return n;
 }
 
 export function validationProblem(command, flags, positionals) {
@@ -444,7 +512,19 @@ export function validationProblem(command, flags, positionals) {
     if (positionals.length === 0) return 'new 需要一个页名: lvglui new <name>';
     if (positionals.length > 1) return `new 只接受一个页名: ${positionals.join(' ')}`;
   }
-  if (positionals.length > 0 && command !== 'new') {
+  if (command === 'replay') {
+    if (flags.list === true) {
+      if (positionals.length > 0) return 'replay --list 不接受额外参数';
+      if (flags.toStep !== undefined || flags.branchGesture !== undefined
+        || flags.branchMock !== undefined || flags.save !== undefined || flags.verify !== undefined) {
+        return 'replay --list 不能与 --to-step/--branch-gesture/--branch-mock/--save/--verify 同用';
+      }
+    } else {
+      if (positionals.length === 0) return 'replay 需要一个剧本名称或路径: lvglui replay <name|path>';
+      if (positionals.length > 1) return `replay 只接受一个剧本名称或路径: ${positionals.join(' ')}`;
+    }
+  }
+  if (positionals.length > 0 && command !== 'new' && command !== 'replay') {
     if (command === 'dsh install') return `dsh install 不接受额外参数: ${positionals.join(' ')}`;
     if (command === 'font add') {
       if (positionals.length > 1) return `font add 最多接受一个字体路径: ${positionals.join(' ')}`;
@@ -478,11 +558,70 @@ export function validationProblem(command, flags, positionals) {
     return `--height 必须是 ${DISPLAY_MIN}..${DISPLAY_MAX} 的整数`;
   }
   if (flags.shape !== undefined) {
-    if (command !== 'init' && command !== 'render' && command !== 'preview') {
-      return '--shape 只用于 init、render 或 preview';
+    if (command !== 'init' && command !== 'render' && command !== 'replay' && command !== 'preview') {
+      return '--shape 只用于 init、render、replay 或 preview';
     }
     if (!DISPLAY_SHAPES.includes(flags.shape)) {
       return `--shape 必须是 rect 或 round，收到 ${JSON.stringify(flags.shape)}`;
+    }
+  }
+  if (flags.seed !== undefined) {
+    if (command !== 'render') return '--seed 只用于 render';
+    try {
+      validateSeed(flags.seed);
+    } catch (e) {
+      return e.message;
+    }
+  }
+  if (flags.save !== undefined) {
+    if (command !== 'render' && command !== 'replay') return '--save 只用于 render 或 replay';
+    if (typeof flags.save !== 'string' || flags.save.trim() === '') return '--save 需要一个剧本名称或路径';
+    if (command === 'render' && flags.allPages === true) return '--save 不能与 --all-pages 同用';
+  }
+  if (flags.saveOnFail !== undefined) {
+    if (command !== 'render') return '--save-on-fail 只用于 render';
+    if (typeof flags.saveOnFail !== 'string' || flags.saveOnFail.trim() === '') return '--save-on-fail 需要一个剧本名称或路径';
+    if (flags.allPages === true) return '--save-on-fail 不能与 --all-pages 同用';
+  }
+  if (flags.toStep !== undefined) {
+    if (command !== 'replay') return '--to-step 只用于 replay';
+    try {
+      parseStrictNonNegInt(flags.toStep, '--to-step');
+    } catch (e) {
+      return e.message;
+    }
+  }
+  if (flags.branchGesture !== undefined) {
+    if (command !== 'replay') return '--branch-gesture 只用于 replay';
+    try {
+      for (const spec of flags.branchGesture) {
+        parseTimelineStep(spec, { baseDir: process.cwd() });
+      }
+    } catch (e) {
+      return e.message;
+    }
+  }
+  if (flags.branchMock !== undefined) {
+    if (command !== 'replay') return '--branch-mock 只用于 replay';
+    if (typeof flags.branchMock !== 'string' || flags.branchMock.trim() === '') {
+      return '--branch-mock 需要一个 JSON 对象字符串';
+    }
+    try {
+      validateMockObject(JSON.parse(flags.branchMock), '--branch-mock');
+    } catch (e) {
+      return `--branch-mock 解析失败: ${e.message}`;
+    }
+  }
+  if (flags.verify !== undefined && command !== 'replay') return '--verify 只用于 replay';
+  if (flags.list !== undefined && command !== 'replay') return '--list 只用于 replay';
+  if (flags.expect !== undefined) {
+    if (command !== 'render' && command !== 'replay') return '--expect 只用于 render 或 replay';
+    if (command === 'render' && flags.allPages === true) return '--expect 不能与 --all-pages 同用';
+    try {
+      const list = parseExpectFlags(flags.expect);
+      validateExpectations(list);
+    } catch (e) {
+      return e.message;
     }
   }
   if (flags.frames !== undefined
@@ -530,7 +669,7 @@ export function validationProblem(command, flags, positionals) {
       }
     } else {
       try {
-        normalizeGestures(interactionSteps(flags));
+        normalizeTimelineSteps(interactionSteps(flags), { baseDir: process.cwd() });
       } catch (e) {
         return e.message;
       }
@@ -545,8 +684,8 @@ export function validationProblem(command, flags, positionals) {
   if ((flags.rebuild === true || flags.forceBuild === true) && flags.noBuild === true) {
     return '--rebuild 与 --no-build 不能同时使用';
   }
-  if (flags.maxHeapPct !== undefined && command !== 'render') {
-    return '--max-heap-pct 只用于 render';
+  if (flags.maxHeapPct !== undefined && command !== 'render' && command !== 'replay') {
+    return '--max-heap-pct 只用于 render 或 replay';
   }
   if (flags.maxHeapPct !== undefined && flags.allPages !== undefined) {
     return '--max-heap-pct 与 --all-pages 不能同时使用';
@@ -602,6 +741,7 @@ async function runRender(flags) {
 
   const renderOptions = {
     frames: flags.frames,
+    seed: flags.seed !== undefined ? validateSeed(flags.seed) : undefined,
     rebuild: flags.noBuild === true ? false : undefined,
     forceRebuild: flags.rebuild === true || flags.forceBuild === true,
     outDir: flags.out,
@@ -614,14 +754,82 @@ async function runRender(flags) {
     mockFile: flags.mockFile,
     mockBaseDir: process.cwd(),
   };
+  let orderedSteps = [];
   if (flags.gesture !== undefined) {
     // Any --gesture (even `tap:...`) switches to the ordered gesture channel.
-    renderOptions.gestures = interactionSteps(flags);
+    orderedSteps = interactionSteps(flags);
+    renderOptions.gestures = orderedSteps;
   } else if (flags.tap !== undefined) {
-    renderOptions.taps = flags.tap.map(parseTap);
+    const taps = flags.tap.map(parseTap);
+    orderedSteps = taps.map((tap) => ({ type: 'tap', ...tap }));
+    renderOptions.taps = taps;
   }
+  const expectList = flags.expect !== undefined ? parseExpectFlags(flags.expect) : undefined;
   const result = renderProject(ctx, renderOptions);
   const value = renderResult(result);
+
+  let assertions = null;
+  if (result.ok && expectList !== undefined) {
+    const outDir = path.dirname(result.metaPath);
+    const readJsonSafe = (file) => {
+      try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+    };
+    const finalTree = readJsonSafe(result.treePath) ?? result.tree;
+    const stepTrees = (result.interaction?.steps ?? []).map((step) => readJsonSafe(path.join(outDir, step.tree)));
+    try {
+      assertions = evaluateExpectations(expectList, {
+        finalTree,
+        stepTrees,
+        stepDiffs: result.interaction?.stepDiffs ?? [],
+      });
+      value.assertions = assertions;
+    } catch (e) {
+      result.ok = false;
+      result.error = { stage: 'taps', message: e.message };
+      value.ok = false;
+      value.error = result.error;
+    }
+  }
+
+  if (result.ok) {
+    const hasFailure = assertions?.ok === false || result.budget?.exceeded === true;
+    const saveTarget = flags.save ?? (hasFailure ? flags.saveOnFail : undefined);
+    if (saveTarget) {
+      try {
+        const scenePath = resolveScenePath(ctx, saveTarget, { baseDir: process.cwd() });
+        const failure = hasFailure
+          ? {
+              ...(assertions?.ok === false ? { expectFailed: assertions.results.filter((r) => !r.ok) } : {}),
+              ...(result.budget?.exceeded === true ? { heapBudgetExceeded: true } : {}),
+            }
+          : null;
+        const sceneObj = buildSceneFromRender(ctx, result, {
+      scenePath,
+      baseDir: process.cwd(),
+      page: flags.page ?? result.meta?.page ?? 0,
+      frames: flags.frames,
+      seed: renderOptions.seed,
+      mock: result.mock ?? null,
+      steps: orderedSteps,
+      maxHeapPct: flags.maxHeapPct,
+      expect: expectList,
+      failure,
+    });
+        saveScene(scenePath, sceneObj);
+        value.savedScene = {
+          name: sceneObj.name,
+          path: scenePath,
+          stepCount: sceneObj.steps.length,
+          fingerprint: sceneObj.fingerprint,
+          ...(failure ? { failure } : {}),
+        };
+      } catch (e) {
+        console.error(`[lvglui] failed to save scene: ${e.message}`);
+        if (flags.json) writeJson({ ok: false, stage: 'scene', message: e.message });
+        return 3;
+      }
+    }
+  }
 
   if (flags.json) {
     writeJson(value);
@@ -649,6 +857,12 @@ async function runRender(flags) {
     if (result.budget?.exceeded) {
       console.warn(`[lvglui] heap budget exceeded: ${result.memory.lvgl.usedPct}% > ${result.budget.heapPct}%`);
     }
+    if (assertions) {
+      console.log(`[lvglui] assertions: ${assertions.passed} passed, ${assertions.failed} failed`);
+    }
+    if (value.savedScene) {
+      console.log(`[lvglui] saved scene: ${value.savedScene.path} (${value.savedScene.stepCount} steps)`);
+    }
     for (const warning of result.diagnostics?.warnings ?? []) {
       console.warn(`[lvglui] warning: ${warning}`);
     }
@@ -657,6 +871,118 @@ async function runRender(flags) {
   }
 
   return result.ok ? 0 : exitForRender(result);
+}
+
+function printSceneList(scenes, json) {
+  if (json) {
+    writeJson({ ok: true, scenes });
+    return 0;
+  }
+  if (scenes.length === 0) {
+    console.log('[lvglui] 暂无已保存的场景剧本（使用 render --save <name> 创建）');
+    return 0;
+  }
+  console.log('NAME\tSTEPS\tPAGE\tFP\tFAIL\tPARENT\tCREATED_AT');
+  for (const s of scenes) {
+    const fp = s.fingerprintMatch === true ? 'match' : (s.fingerprintMatch === false ? 'changed' : '?');
+    const parent = s.parent ? `${s.parent.name}@${s.parent.fromStep}` : '-';
+    console.log(`${s.name}\t${s.stepCount}\t${s.page ?? '-'}\t${fp}\t${s.hasFailure ? 'yes' : 'no'}\t${parent}\t${s.createdAt ?? '-'}`);
+  }
+  return 0;
+}
+
+async function runScenes(flags) {
+  const ctx = loadFor('scenes', flags);
+  if (!ctx.ok) return reportContextFailure(ctx, flags.json);
+  return printSceneList(listScenes(ctx), flags.json);
+}
+
+async function runReplay(flags, positionals) {
+  const ctx = loadFor('replay', flags);
+  if (!ctx.ok) return reportContextFailure(ctx, flags.json);
+
+  if (flags.list === true) {
+    return printSceneList(listScenes(ctx), flags.json);
+  }
+
+  const branchMock = flags.branchMock !== undefined ? JSON.parse(flags.branchMock) : undefined;
+  const expectList = flags.expect !== undefined ? parseExpectFlags(flags.expect) : undefined;
+  const toStep = flags.toStep !== undefined ? parseStrictNonNegInt(flags.toStep, '--to-step') : undefined;
+
+  let res;
+  try {
+    res = replayScene(ctx, {
+      scene: positionals[0],
+      baseDir: process.cwd(),
+      toStep,
+      branchSteps: flags.branchGesture,
+      branchMock,
+      expect: expectList,
+      maxHeapPct: flags.maxHeapPct,
+      verify: flags.verify === true,
+      saveAs: flags.save,
+      width: flags.width,
+      height: flags.height,
+      shape: flags.shape,
+      noBuild: flags.noBuild === true,
+      outDir: flags.out,
+    });
+  } catch (e) {
+    console.error(`[lvglui] replay error: ${e.message}`);
+    if (flags.json) writeJson({ ok: false, stage: 'scene', message: e.message });
+    return 2;
+  }
+
+  if (!res.ok) {
+    if (flags.json) {
+      writeJson({ ok: false, stage: res.error?.stage ?? 'render', error: res.error, scenePath: res.scenePath, diagnostics: res.diagnostics });
+    }
+    reportRenderFailure(res);
+    return exitForRender(res);
+  }
+
+  const outValue = {
+    ok: res.verifyOk,
+    verifyOk: res.verifyOk,
+    replay: res.replay,
+    pngPath: res.render.pngPath,
+    treePath: res.render.treePath,
+    metaPath: res.render.metaPath,
+    buildMs: res.render.buildMs,
+    shotMs: res.render.shotMs,
+    encodeMs: res.render.encodeMs,
+    meta: res.render.meta,
+    ...(res.render.interaction ? { interaction: res.render.interaction } : {}),
+    ...(res.assertions ? { assertions: res.assertions } : {}),
+    ...(res.savedAs ? { savedAs: res.savedAs } : {}),
+    warnings: res.warnings,
+    diagnostics: res.diagnostics,
+  };
+
+  if (flags.json) {
+    writeJson(outValue);
+  } else {
+    const r = res.replay;
+    console.log(
+      `[lvglui] replay ${r.sceneName}: step ${r.replayedToStep}/${r.totalSavedSteps}`
+        + `${r.branched ? ` +${r.branchStepCount} branch` : ''}`
+        + ` build=${res.render.buildMs}ms shot=${res.render.shotMs}ms`
+        + ` fp=${r.fingerprintMatch ? 'match' : `changed(${r.fingerprintDiff.join(',')})`}`
+        + (r.pixelMatch !== null ? ` pixel=${r.pixelMatch ? 'match' : 'DIFF'}` : '')
+        + (r.virtualTimeMatch !== null ? ` vt=${r.virtualTimeMatch ? 'match' : 'DIFF'}` : ''),
+    );
+    if (res.assertions) {
+      console.log(`[lvglui] assertions: ${res.assertions.passed} passed, ${res.assertions.failed} failed`);
+    }
+    if (res.savedAs) {
+      console.log(`[lvglui] saved scene: ${res.savedAs.path} (${res.savedAs.stepCount} steps)`);
+    }
+    if (!res.verifyOk) {
+      console.error(`[lvglui] verify failed: ${(r.verifyReasons ?? []).join('; ')}`);
+    }
+  }
+
+  return res.verifyOk ? 0 : 1;
 }
 
 async function runBuild(flags) {
@@ -1079,6 +1405,12 @@ export async function main(argv = process.argv.slice(2)) {
     switch (command) {
       case 'render':
         code = await runRender(flags);
+        break;
+      case 'replay':
+        code = await runReplay(flags, positionals);
+        break;
+      case 'scenes':
+        code = await runScenes(flags);
         break;
       case 'build':
         code = await runBuild(flags);

@@ -137,6 +137,10 @@ void ui_wait(int wait_ms);
 int ui_key(uint32_t key, int wait_ms);
 int ui_encoder_turn(int steps, int wait_ms);
 int ui_encoder_press(int hold_ms, int wait_ms);
+/* Headless-only: return the current LVGL virtual clock in milliseconds
+ * (driven strictly by lv_tick_inc(), independent of wall-clock time). */
+uint32_t ui_tick_get(void);
+
 /* Headless-only runtime target resolution for `@name` gestures. Updates
  * layout on the active screen (fallback: lv_layer_top()), rejects missing,
  * hidden (self or ancestor) or off-screen widgets, and writes a clear error

@@ -549,15 +549,17 @@ test('MCP render_ui exposes the gestures schema and rejects taps+gestures togeth
     assert.equal(gestures.type, 'array');
     assert.equal(gestures.minItems, 1);
     assert.equal(gestures.maxItems, MAX_STEPS);
-    assert.deepEqual(gestures.items.properties.type.enum, ['tap', 'longpress', 'swipe', 'drag', 'wait', 'key', 'enc']);
+    const gestureBranch = gestures.items.oneOf.find((branch) => branch?.properties?.type?.enum);
+    assert.ok(gestureBranch, 'gestures.items.oneOf is missing the 7-gesture object schema');
+    assert.deepEqual(gestureBranch.properties.type.enum, ['tap', 'longpress', 'swipe', 'drag', 'wait', 'key', 'enc']);
     for (const key of [
       'target', 'dir', 'percent', 'key', 'action', 'steps',
       'x', 'y', 'x1', 'y1', 'x2', 'y2',
       'holdFrames', 'holdMs', 'durationFrames', 'durationMs', 'waitFrames', 'waitMs',
     ]) {
-      assert.ok(gestures.items.properties[key], `gestures schema is missing ${key}`);
+      assert.ok(gestureBranch.properties[key], `gestures schema is missing ${key}`);
     }
-    const exclusive = JSON.stringify(gestures.items.allOf);
+    const exclusive = JSON.stringify(gestureBranch.allOf);
     assert.match(exclusive, /holdFrames/);
     assert.match(exclusive, /durationFrames/);
     assert.match(exclusive, /waitFrames/);

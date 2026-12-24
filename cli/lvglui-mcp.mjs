@@ -24,6 +24,14 @@ import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { validateMockObject } from '../core/mock.mjs';
+import {
+  buildSceneFromRender,
+  listScenes,
+  replayScene,
+  resolveScenePath,
+  saveScene,
+  validateSeed,
+} from '../core/scene.mjs';
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const FALLBACK_PROTOCOL = PROTOCOL_VERSIONS[0];
@@ -204,67 +212,102 @@ const GESTURES_ARG = {
     'target 形如 "@btn_ok"（仅 [A-Za-z0-9_.-]{1,64}，需 LV_USE_OBJ_NAME=1）；dir 为 up|down|left|right。' +
     '时长可用 *Frames（每帧 33ms）或 *Ms，二者互斥；不能与 taps 或 allPages 同用',
   items: {
-    type: 'object',
-    required: ['type'],
-    additionalProperties: false,
-    properties: {
-      type: { type: 'string', enum: ['tap', 'longpress', 'swipe', 'drag', 'wait', 'key', 'enc'] },
-      target: { type: 'string', pattern: '^@[A-Za-z0-9_.-]{1,64}$' },
-      dir: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
-      percent: { type: 'integer', minimum: 0, maximum: 100 },
-      key: { type: 'string', enum: KEY_NAMES },
-      action: { type: 'string', enum: ENC_ACTIONS },
-      steps: { type: 'integer', minimum: -MAX_ENC_STEPS, maximum: MAX_ENC_STEPS },
-      x: { type: 'integer', minimum: 0 },
-      y: { type: 'integer', minimum: 0 },
-      x1: { type: 'integer', minimum: 0 },
-      y1: { type: 'integer', minimum: 0 },
-      x2: { type: 'integer', minimum: 0 },
-      y2: { type: 'integer', minimum: 0 },
-      holdFrames: { type: 'integer', minimum: 1, maximum: GESTURE_DURATION_MAX_FRAMES },
-      holdMs: { type: 'integer', minimum: 1, maximum: MAX_TOTAL_MS },
-      durationFrames: { type: 'integer', minimum: 1, maximum: GESTURE_DURATION_MAX_FRAMES },
-      durationMs: { type: 'integer', minimum: 1, maximum: MAX_TOTAL_MS },
-      waitFrames: { type: 'integer', minimum: 0, maximum: GESTURE_DURATION_MAX_FRAMES },
-      waitMs: { type: 'integer', minimum: 0, maximum: MAX_TOTAL_MS },
-    },
-    allOf: [
-      { not: { required: ['holdFrames', 'holdMs'] } },
-      { not: { required: ['durationFrames', 'durationMs'] } },
-      { not: { required: ['waitFrames', 'waitMs'] } },
+    oneOf: [
       {
-        if: { properties: { type: { const: 'tap' } }, required: ['type'] },
-        then: { oneOf: [{ required: ['target'] }, { required: ['x', 'y'] }] },
+        type: 'string',
+        description: '时间轴动作简写：手势字符串（如 "tap:@btn"），或动态 Mock（"mock:{...}"、"mock-replace:{...}"、"mock:@file.json"、"mock_clear"）',
       },
       {
-        if: { properties: { type: { const: 'longpress' } }, required: ['type'] },
-        then: { oneOf: [{ required: ['target'] }, { required: ['x', 'y'] }] },
-      },
-      {
-        if: { properties: { type: { const: 'swipe' } }, required: ['type'] },
-        then: { oneOf: [{ required: ['target', 'dir'] }, { required: ['x1', 'y1', 'x2', 'y2'] }] },
-      },
-      {
-        if: { properties: { type: { const: 'drag' } }, required: ['type'] },
-        then: {
-          oneOf: [
-            { required: ['target', 'dir'], not: { required: ['percent'] } },
-            { required: ['target', 'percent'], not: { required: ['dir'] } },
-            { required: ['x1', 'y1', 'x2', 'y2'], not: { required: ['target'] } },
-          ],
+        type: 'object',
+        required: ['type'],
+        additionalProperties: false,
+        properties: {
+          type: { type: 'string', const: 'mock' },
+          mock: MOCK_ARG,
+          merge: { type: 'boolean' },
         },
       },
       {
-        if: { properties: { type: { const: 'wait' } }, required: ['type'] },
-        then: { anyOf: [{ required: ['waitMs'] }, { required: ['waitFrames'] }] },
+        type: 'object',
+        required: ['type'],
+        additionalProperties: false,
+        properties: {
+          type: { type: 'string', const: 'mock_clear' },
+        },
       },
       {
-        if: { properties: { type: { const: 'key' } }, required: ['type'] },
-        then: { required: ['key'] },
+        type: 'object',
+        required: ['type', 'gesture'],
+        additionalProperties: false,
+        properties: {
+          type: { type: 'string', const: 'gesture' },
+          gesture: { oneOf: [{ type: 'string' }, { type: 'object' }] },
+        },
       },
       {
-        if: { properties: { type: { const: 'enc' } }, required: ['type'] },
-        then: { required: ['action'] },
+        type: 'object',
+        required: ['type'],
+        additionalProperties: false,
+        properties: {
+          type: { type: 'string', enum: ['tap', 'longpress', 'swipe', 'drag', 'wait', 'key', 'enc'] },
+          target: { type: 'string', pattern: '^@[A-Za-z0-9_.-]{1,64}$' },
+          dir: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+          percent: { type: 'integer', minimum: 0, maximum: 100 },
+          key: { type: 'string', enum: KEY_NAMES },
+          action: { type: 'string', enum: ENC_ACTIONS },
+          steps: { type: 'integer', minimum: -MAX_ENC_STEPS, maximum: MAX_ENC_STEPS },
+          x: { type: 'integer', minimum: 0 },
+          y: { type: 'integer', minimum: 0 },
+          x1: { type: 'integer', minimum: 0 },
+          y1: { type: 'integer', minimum: 0 },
+          x2: { type: 'integer', minimum: 0 },
+          y2: { type: 'integer', minimum: 0 },
+          holdFrames: { type: 'integer', minimum: 1, maximum: GESTURE_DURATION_MAX_FRAMES },
+          holdMs: { type: 'integer', minimum: 1, maximum: MAX_TOTAL_MS },
+          durationFrames: { type: 'integer', minimum: 1, maximum: GESTURE_DURATION_MAX_FRAMES },
+          durationMs: { type: 'integer', minimum: 1, maximum: MAX_TOTAL_MS },
+          waitFrames: { type: 'integer', minimum: 0, maximum: GESTURE_DURATION_MAX_FRAMES },
+          waitMs: { type: 'integer', minimum: 0, maximum: MAX_TOTAL_MS },
+        },
+        allOf: [
+          { not: { required: ['holdFrames', 'holdMs'] } },
+          { not: { required: ['durationFrames', 'durationMs'] } },
+          { not: { required: ['waitFrames', 'waitMs'] } },
+          {
+            if: { properties: { type: { const: 'tap' } }, required: ['type'] },
+            then: { oneOf: [{ required: ['target'] }, { required: ['x', 'y'] }] },
+          },
+          {
+            if: { properties: { type: { const: 'longpress' } }, required: ['type'] },
+            then: { oneOf: [{ required: ['target'] }, { required: ['x', 'y'] }] },
+          },
+          {
+            if: { properties: { type: { const: 'swipe' } }, required: ['type'] },
+            then: { oneOf: [{ required: ['target', 'dir'] }, { required: ['x1', 'y1', 'x2', 'y2'] }] },
+          },
+          {
+            if: { properties: { type: { const: 'drag' } }, required: ['type'] },
+            then: {
+              oneOf: [
+                { required: ['target', 'dir'], not: { required: ['percent'] } },
+                { required: ['target', 'percent'], not: { required: ['dir'] } },
+                { required: ['x1', 'y1', 'x2', 'y2'], not: { required: ['target'] } },
+              ],
+            },
+          },
+          {
+            if: { properties: { type: { const: 'wait' } }, required: ['type'] },
+            then: { anyOf: [{ required: ['waitMs'] }, { required: ['waitFrames'] }] },
+          },
+          {
+            if: { properties: { type: { const: 'key' } }, required: ['type'] },
+            then: { required: ['key'] },
+          },
+          {
+            if: { properties: { type: { const: 'enc' } }, required: ['type'] },
+            then: { required: ['action'] },
+          },
+        ],
       },
     ],
   },
@@ -315,6 +358,12 @@ const TOOLS = [
         height: HEIGHT_ARG,
         shape: SHAPE_ARG,
         frames: { type: 'number', description: '截图前跑几帧（默认 12 × 33ms）' },
+        seed: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 4294967295,
+          description: '可选 uint32 随机种子（默认 1，保证 UI 内 rand() 确定性重放）',
+        },
         rebuild: {
           type: 'boolean',
           description: '默认不传时按源码/配置指纹智能增量编译（无改动直接跳过构建）；显式 true 强制重新编译；false 跳过编译复用已有 shot.exe',
@@ -359,6 +408,16 @@ const TOOLS = [
         expect: EXPECT_ARG,
         mock: MOCK_ARG,
         mockFile: MOCK_FILE_ARG,
+        saveScene: {
+          type: 'string',
+          minLength: 1,
+          description: '可选：渲染完成后将场景剧本保存为 lvglui-scene-v1 JSON（名称或路径；不能与 allPages 同用）',
+        },
+        saveOnFail: {
+          type: 'string',
+          minLength: 1,
+          description: '可选：当 expect 断言或 maxHeapPct 预算失败时自动保存失败现场剧本（不能与 allPages 同用）',
+        },
         maxHeapPct: {
           type: 'number',
           description: 'LVGL 堆使用率上限（1-100）；超过时返回 budget.exceeded=true，应先优化界面',
@@ -411,6 +470,35 @@ const TOOLS = [
         name: { type: 'string', description: '生成的字模符号名' },
       },
       required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'replay_scene',
+    description:
+      '确定性重放、回溯（toStep）或分叉（branchSteps/branchMock）已保存的 lvglui-scene-v1 场景剧本，' +
+      '或传 list:true 列出工程全部剧本。复用 Fast Skip（buildMs === 0）并对比源码指纹、像素 SHA-256 与虚拟时间。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: PROJECT_ARG,
+        list: { type: 'boolean', description: '设为 true 时仅列出 .lvglui/scenes/ 下全部剧本，无需传 scene' },
+        scene: { type: 'string', minLength: 1, description: '剧本名称或路径（list:true 时不可传）' },
+        toStep: { type: 'integer', minimum: 0, description: '可选：只重放到第 N 步（0..steps.length）' },
+        branchSteps: {
+          type: 'array',
+          description: '可选：在 toStep 分叉点追加的步骤（支持字符串简写或结构化手势/mock 对象）',
+          items: { oneOf: [{ type: 'string' }, { type: 'object' }] },
+        },
+        branchMock: MOCK_ARG,
+        expect: EXPECT_ARG,
+        maxHeapPct: { type: 'number', description: 'LVGL 堆使用率上限（1-100）' },
+        verify: { type: 'boolean', description: '严格校验指纹匹配时的像素 SHA-256、虚拟时间、断言与堆预算' },
+        saveAs: { type: 'string', minLength: 1, description: '可选：将本次重放/分叉结果保存为新剧本' },
+        includeImage: { type: 'boolean', description: '是否附带 base64 PNG 图片块（默认 true）' },
+        treeMode: { type: 'string', enum: TREE_MODES, description: '控件树返回模式（默认 compact）' },
+        noBuild: { type: 'boolean', description: '跳过编译直接复用已有 shot.exe' },
+      },
       additionalProperties: false,
     },
   },
@@ -510,6 +598,7 @@ const FRAMES_MAX = 10000;
 export function renderToolOptions(args = {}) {
   return {
     frames: args.frames,
+    seed: args.seed,
     rebuild: args.rebuild === false ? false : undefined,
     forceRebuild: args.rebuild === true,
     outDir: args.outDir,
@@ -596,6 +685,29 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     if (args.frames !== undefined
       && (!Number.isSafeInteger(args.frames) || args.frames < 1 || args.frames > FRAMES_MAX)) {
       return errorResult(`frames 必须是 1..${FRAMES_MAX} 的整数`);
+    }
+    if (args.seed !== undefined) {
+      try {
+        validateSeed(args.seed);
+      } catch (e) {
+        return errorResult(e.message);
+      }
+    }
+    if (args.saveScene !== undefined) {
+      if (typeof args.saveScene !== 'string' || args.saveScene.trim() === '') {
+        return errorResult('saveScene 必须是非空字符串');
+      }
+      if (args.allPages === true) {
+        return errorResult('saveScene 不能与 allPages 同用');
+      }
+    }
+    if (args.saveOnFail !== undefined) {
+      if (typeof args.saveOnFail !== 'string' || args.saveOnFail.trim() === '') {
+        return errorResult('saveOnFail 必须是非空字符串');
+      }
+      if (args.allPages === true) {
+        return errorResult('saveOnFail 不能与 allPages 同用');
+      }
     }
     if (args.maxHeapPct !== undefined
       && (typeof args.maxHeapPct !== 'number'
@@ -687,6 +799,44 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       });
     }
 
+    let savedScene;
+    const hasFailure = assertions?.ok === false || r.budget?.exceeded === true;
+    const saveTarget = args.saveScene ?? (hasFailure ? args.saveOnFail : undefined);
+    if (saveTarget) {
+      try {
+        const scenePath = resolveScenePath(ctx, saveTarget, { baseDir: ctx.root });
+        const failure = hasFailure
+          ? {
+              ...(assertions?.ok === false ? { expectFailed: assertions.results.filter((x) => !x.ok) } : {}),
+              ...(r.budget?.exceeded === true ? { heapBudgetExceeded: true } : {}),
+            }
+          : null;
+        const rawSteps = args.gestures ?? (args.taps ?? []).map((t) => ({ type: 'tap', ...t }));
+        const sceneObj = buildSceneFromRender(ctx, r, {
+          scenePath,
+          baseDir: ctx.root,
+          page: args.page ?? r.meta?.page ?? 0,
+          frames: args.frames,
+          seed: args.seed,
+          mock: r.mock ?? null,
+          steps: rawSteps,
+          maxHeapPct: args.maxHeapPct,
+          expect: args.expect,
+          failure,
+        });
+        saveScene(scenePath, sceneObj);
+        savedScene = {
+          name: sceneObj.name,
+          path: scenePath,
+          stepCount: sceneObj.steps.length,
+          fingerprint: sceneObj.fingerprint,
+          ...(failure ? { failure } : {}),
+        };
+      } catch (e) {
+        return errorResult(`保存剧本失败: ${e.message}`);
+      }
+    }
+
     const payload = {
       ok: true,
       width: r.meta?.display?.width ?? ctx.display?.width,
@@ -704,6 +854,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       ...(r.interaction ? { interaction: r.interaction } : {}),
       ...(stepDiffs ? { stepDiffs } : {}),
       ...(assertions ? { assertions } : {}),
+      ...(savedScene ? { savedScene } : {}),
       memory: r.meta?.memory ?? null,
       budget: r.meta?.budget ?? null,
       meta: r.meta,
@@ -787,6 +938,138 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       return toolResult(r, !r.ok);
     }
     return errorResult('font 需要 action: add | off | status');
+  }
+
+  if (name === 'replay_scene') {
+    if (args.list !== undefined && typeof args.list !== 'boolean') {
+      return errorResult('list 必须是 boolean');
+    }
+    if (args.includeImage !== undefined && typeof args.includeImage !== 'boolean') {
+      return errorResult('includeImage 必须是 boolean（true 或 false）');
+    }
+    if (args.treeMode !== undefined && !TREE_MODES.includes(args.treeMode)) {
+      return errorResult(`treeMode 必须是 ${TREE_MODES.join(' | ')} 之一`);
+    }
+    if (args.verify !== undefined && typeof args.verify !== 'boolean') {
+      return errorResult('verify 必须是 boolean');
+    }
+    if (args.noBuild !== undefined && typeof args.noBuild !== 'boolean') {
+      return errorResult('noBuild 必须是 boolean');
+    }
+    if (args.toStep !== undefined && (!Number.isSafeInteger(args.toStep) || args.toStep < 0)) {
+      return errorResult('toStep 必须是 >= 0 的整数');
+    }
+    if (args.saveAs !== undefined && (typeof args.saveAs !== 'string' || args.saveAs.trim() === '')) {
+      return errorResult('saveAs 必须是非空字符串');
+    }
+    if (args.branchSteps !== undefined && !Array.isArray(args.branchSteps)) {
+      return errorResult('branchSteps 必须是数组');
+    }
+    if (args.branchMock !== undefined) {
+      try {
+        validateMockObject(args.branchMock, 'branchMock');
+      } catch (e) {
+        return errorResult(e.message);
+      }
+    }
+    if (args.maxHeapPct !== undefined
+      && (typeof args.maxHeapPct !== 'number'
+        || !Number.isInteger(args.maxHeapPct)
+        || args.maxHeapPct < 1
+        || args.maxHeapPct > 100)) {
+      return errorResult('maxHeapPct 必须是 1..100 的整数');
+    }
+    if (args.expect !== undefined) {
+      try {
+        validateExpectations(args.expect);
+      } catch (e) {
+        return errorResult(e.message);
+      }
+    }
+    if (args.list === true) {
+      if (args.scene !== undefined || args.toStep !== undefined
+        || args.branchSteps !== undefined || args.branchMock !== undefined
+        || args.saveAs !== undefined || args.verify !== undefined) {
+        return errorResult('list: true 不能与 scene / toStep / branchSteps / branchMock / saveAs / verify 同时传入');
+      }
+      const ctx = load(project, true, args);
+      if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
+      return toolResult({ ok: true, scenes: listScenes(ctx) }, false);
+    }
+    if (typeof args.scene !== 'string' || args.scene.trim() === '') {
+      return errorResult('replay_scene 需要非空字符串 scene（或传 list: true 列出剧本）');
+    }
+
+    const ctx = load(project, true, args);
+    if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
+
+    let res;
+    try {
+      res = replayScene(ctx, {
+        scene: args.scene,
+        baseDir: ctx.root,
+        toStep: args.toStep,
+        branchSteps: args.branchSteps,
+        branchMock: args.branchMock,
+        expect: args.expect,
+        maxHeapPct: args.maxHeapPct,
+        verify: args.verify === true,
+        saveAs: args.saveAs,
+        noBuild: args.noBuild === true,
+      });
+    } catch (e) {
+      return errorResult(e.message);
+    }
+
+    if (!res.ok) {
+      return toolResult(
+        {
+          ok: false,
+          stage: res.error?.stage ?? 'render',
+          message: res.error?.message ?? 'replay render failed',
+          scenePath: res.scenePath,
+          diagnostics: res.diagnostics,
+        },
+        true,
+      );
+    }
+
+    const r = res.render;
+    const includeImage = args.includeImage !== false;
+    const treeMode = args.treeMode ?? 'compact';
+    const rawTree = treeMode === 'interactive' ? (readTree(r.treePath) ?? r.tree) : null;
+    let treeField = {};
+    if (treeMode === 'compact') {
+      treeField = { tree: r.tree };
+    } else if (treeMode === 'interactive') {
+      treeField = { tree: buildInteractiveTree(rawTree) };
+    }
+
+    const payload = {
+      ok: res.verifyOk,
+      verifyOk: res.verifyOk,
+      ...(res.verifyOk ? {} : { message: (res.replay.verifyReasons ?? []).join('; ') }),
+      replay: res.replay,
+      pngPath: r.pngPath,
+      treePath: r.treePath,
+      metaPath: r.metaPath,
+      meta: r.meta,
+      ...(r.interaction ? { interaction: r.interaction } : {}),
+      ...(r.interaction?.stepDiffs ? { stepDiffs: r.interaction.stepDiffs } : {}),
+      ...(res.assertions ? { assertions: res.assertions } : {}),
+      ...(res.savedAs ? { savedScene: res.savedAs } : {}),
+      warnings: res.warnings,
+      ...treeField,
+      diagnostics: res.diagnostics,
+    };
+
+    const content = [];
+    if (includeImage && r.pngPath) {
+      const image = readFileSync(r.pngPath).toString('base64');
+      content.push({ type: 'image', data: image, mimeType: 'image/png' });
+    }
+    content.push(jsonText(payload));
+    return { content, isError: !res.verifyOk };
   }
 
   if (name === 'preview_ui') {

@@ -1228,6 +1228,12 @@ int ui_tick(uint32_t ms)
     return 1;
 }
 
+uint32_t ui_tick_get(void)
+{
+    if(!s_attached) return 0;
+    return lv_tick_get();
+}
+
 const void * ui_pixels(int * w, int * h, uint32_t * version)
 {
     if(!s_attached) return NULL;
