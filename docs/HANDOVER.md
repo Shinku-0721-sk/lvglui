@@ -6,7 +6,7 @@
 
 ## 1. 项目概览与当前状态
 
-- **项目名称 / 版本**：`lvglui` v1.3.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
+- **项目名称 / 版本**：`lvglui` v1.4.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
 - **运行平台与前提**：Windows 10/11、Linux、macOS；Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、C 编译器（Windows 自动按 `MinGW-w64 GCC → Clang → zig cc → MSVC` 探测，提供 `lvglui setup` 一键下载校验安装绿色 WinLibs MinGW-w64 GCC；Linux/macOS 自动探测宿主 `gcc`/`clang`/`cc`/`zig`）+ CMake + Ninja。原生 Win32 预览窗（`preview.exe` + `ui.dll`）仅限 Windows，Linux/macOS 支持完整无头渲染/手势断言/MCP 与 `lvglui serve` 浏览器热预览。
 - **CI 矩阵**：`.github/workflows/ci.yml` 覆盖三端（`windows-latest` / `ubuntu-latest` / `macos-latest`）单测与 `npm pack --dry-run`，以及三端无头真编译集成测试（POSIX 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例）。
 - **目标对象**：已有的 **ESP-IDF 5.x / 6.x + LVGL 9.x（16-bit RGB565）** 工程
@@ -14,7 +14,7 @@
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
   - 对外接口：CLI（`cli/lvglui.mjs`）、通用标准 MCP stdio Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）、通用 AI Skill（`skills/lvglui/SKILL.md`）以及可选的 DeepSeek Harness 薄适配层（`dsh/`）。
-- **当前仓库状态**（已合入至 M19a，版本 v1.3.0）：
+- **当前仓库状态**（已合入至 M19c，版本 v1.4.0）：
   - **M19a（场景剧本存档与确定性重放）**：新增 `core/scene.mjs`（schema `lvglui-scene-v1`）、`host/shot_main.c` 支持 `--seed <uint32>`、精确 LVGL 虚拟时钟 `virtualTimeMs`（`ui_tick_get()` 仅无头链接，保持 `ui.def` 17/17 导出不变）与时间轴动态 `mock:<path>` / `mock_clear`；CLI 新增 `replay` / `scenes` 与 `render --seed / --save / --save-on-fail / --expect`；MCP 新增第 8 个工具 `replay_scene` 并扩展 `render_ui`；动态 Mock 临时文件隔离在 OS 临时目录，热路径 Fast Skip 保持 `buildMs === 0`。
   - 主分支已支持 **ESP-IDF 5.x（≥ 5.0）与 6.x**、**GCC / Clang / `zig cc` / MSVC** 四种编译器后端（默认 `auto` 自动探测，环境变量优先于 `lvglui.json` 配置）以及 **Windows / Linux / macOS** 跨平台无头编译、渲染、手势断言与 MCP；公共 CI 在 `windows-latest` / `ubuntu-latest` / `macos-latest` 三端跑通全量单测与 `npm pack --dry-run`，并在三端运行真实无头编译集成测试（POSIX 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例）。
   - **M16（v1.3.0）摘要**：ESP-IDF 5.x/6.x 双代兼容；多工具链解耦（MinGW-w64 GCC / Clang / `zig cc` / MSVC 兜底，GCC 与 MSVC 像素零差）；Windows 一键 `lvglui setup`（固定版本 + SHA-256 校验 + Zip Slip 防护与静默解压，自动命中内置 `cmake`/`ninja`）；Linux/macOS 跨平台无头支持与三端 GitHub Actions CI；Win32 预览窗鼠标左键点击/长按/拖拽、高 DPI 与多屏适配、非 MSVC 轻量 `build-ui.cmd` 热重载与滚轮/横滚修复；AI 视觉与布局静态诊断（`low-contrast` / `overlap` / `tiny-target` / `duplicate-name`）；圆屏表圈遮罩与 `round-clip` 越界诊断、物理按键/旋钮编码器模拟；`ui_port` 零重编运行时场景假数据注入；中英 README 重写与发版前盲审安全/契约加固。
@@ -195,7 +195,7 @@ npm pack --dry-run
 
 ## 6. 后续开发与 2.0 演进参考
 
-根据 `CHANGELOG.md` 与当前 1.3.0 架构，后续迭代可重点关注以下方向：
+根据 `CHANGELOG.md` 与当前 1.4.0 架构，后续迭代可重点关注以下方向：
 
 - **交互能力增强（2.0 方向）**：
   - （已完成：`ui_port` 运行时假数据注入 `--mock`/`--mock-file` 与预览窗 0ms 热切换；实时 `preview.exe` 鼠标左键点击/长按/拖拽滑块与列表交互；基于控件名 `@name` 的无头点击/手势定位；圆屏 `display.shape: "round"` 表圈遮罩与 `round-clip` 诊断；物理按键/旋钮编码器 `key:`/`enc:` 无头模拟与预览窗快捷交互。）

@@ -412,7 +412,7 @@ test('MCP doctor returns full check table before init and reports ok:false when 
 
 test('package.json files ships README.en.md and excludes docs/superpowers', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.3.0');
+  assert.equal(pkg.version, '1.4.0');
   assert.equal(pkg.private, true);
   assert.ok(pkg.files.includes('README.en.md'));
   assert.ok(pkg.files.includes('!docs/superpowers') || pkg.files.includes('!docs/superpowers/**'));

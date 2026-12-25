@@ -132,7 +132,7 @@ test('saveScene / loadScene / listScenes round-trip atomically and validate sche
       schema: SCENE_SCHEMA,
       name: 'alpha',
       createdAt: '2026-12-24T10:00:00.000Z',
-      lvgluiVersion: '1.3.0',
+      lvgluiVersion: '1.4.0',
       fingerprint: fp,
       setup: { page: 0, frames: 4, seed: 7, mock: { temp: 25 } },
       steps: [

@@ -4,6 +4,29 @@ All notable changes to lvglui are documented here.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-25
+
+Cross-platform build robustness and deterministic scene replay release. Fixes
+three-platform CI / POSIX path handling and Windows non-ASCII 8.3 short paths,
+rewrites the bilingual READMEs as plain documentation, and adds recordable,
+replayable, branchable scene scripts plus the eighth MCP tool.
+
+### Added
+
+- **场景剧本存档与确定性重放（`lvglui-scene-v1`）**：新增 `core/scene.mjs`，`render` 支持 `--seed <uint32>` 固定 `rand()` 随机种子（默认 `1`）、`--save <name|path>` 保存场景剧本（`.lvglui/scenes/<name>.json`）与 `--save-on-fail <n>` 在断言或堆预算失败时自动保存失败现场；`host/shot_main.c` 提供精确 LVGL 虚拟时钟 `virtualTimeMs`；时间轴 `--gesture` 支持中途动态 Mock（`mock:<json|@file>`、`mock-replace:<json|@file>`、`mock_clear`）。
+- **场景回溯、节点分叉与回归对比**：CLI 新增 `replay <name|path>` 与 `scenes` 命令（`replay --list` 列出全部剧本）；`replay` 支持 `--to-step <n>` 任意步读档回溯、`--branch-gesture` / `--branch-mock` 分叉并用 `--save <new>` 另存分支，`--verify` 严格校验指纹、像素 SHA-256、虚拟时间、断言与堆预算（失败退出非零），并自动对比源码变更指纹、像素/虚拟时间基线、告警与堆变化。
+- **MCP 第 8 个工具 `replay_scene`**：支持确定性重放、回溯、分叉与剧本列表查询；`render_ui` 扩展 `seed`、`saveScene`、`saveOnFail` 与场景相关参数。
+
+### Changed
+
+- **三端 CI 跨平台修复（M17）**：修复 POSIX 宿主上的单元测试与构建路径处理（`core/platform.mjs` 新增 `hasNonAscii` / `isWindowsAbsolutePath` / `resolveHostPath` / `resolveHostPathUnder`，`core/buildstamp.mjs` 与 `core/build.mjs` 透传目标平台并保留 Windows 盘符/UNC 绝对路径）。
+- **Windows 非 ASCII 8.3 短路径修复（M17）**：`core/platform.mjs` 的 `windowsAsciiPath` 将含非 ASCII 字符的 Windows 工程与构建路径转换为纯 ASCII 8.3 短路径供 CMake/Ninja/编译器参数使用，`buildTempDir` 为仍含非 ASCII 的构建目录提供 ASCII 安全的 `TMP`/`TEMP` 兜底，使 GCC `as`/`ld`/`ar` 与 MSVC 均可在中文/Unicode 路径下构建；集成测试改用 `unicode-项目-한글-<pid>` 路径覆盖。
+- **平实版中英 README 重写（M17）**：`README.md` 与 `README.en.md` 精简重写为平实文档，并补充 `replay` / `scenes`、`--seed` / `--save` / `--save-on-fail`、时间轴动态 Mock 与 `replay_scene` 说明。
+
+### Verified
+
+- Windows 本地验证：467 个单元测试、35 个真实双后端（MinGW-w64 GCC + MSVC）集成测试与 `npm pack --dry-run`（洁净 `lvglui-1.4.0.tgz`）全绿。
+
 ## [1.3.0] - 2026-12-24
 
 Cross-platform, multi-toolchain and static-diagnostics release. Extends lvglui
