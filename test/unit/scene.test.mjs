@@ -132,7 +132,7 @@ test('saveScene / loadScene / listScenes round-trip atomically and validate sche
       schema: SCENE_SCHEMA,
       name: 'alpha',
       createdAt: '2026-12-24T10:00:00.000Z',
-      lvgluiVersion: '1.4.0',
+      lvgluiVersion: '1.4.1',
       fingerprint: fp,
       setup: { page: 0, frames: 4, seed: 7, mock: { temp: 25 } },
       steps: [
@@ -456,7 +456,7 @@ test('P0-4: resolveScenePath/saveScene/loadScene/listScenes block .lvglui/scenes
       schema: SCENE_SCHEMA,
       name: 'ext',
       createdAt: '2026-12-27T00:00:00.000Z',
-      lvgluiVersion: '1.4.0',
+      lvgluiVersion: '1.4.1',
       fingerprint: computeSceneFingerprint(ctx),
       setup: { page: null, frames: 2, seed: 1, mock: null },
       steps: [],

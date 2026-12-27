@@ -4,6 +4,40 @@ All notable changes to lvglui are documented here.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-27
+
+Security, boundary-hardening and audit-cleanup release. Resolves 33 findings from
+the M22 security audit and the M23a–c cleanup passes across filesystem and
+credential boundaries, CLI/MCP contracts, diagnostics and scanners, host C
+code, build locks and documentation.
+
+### Security & Safety
+
+- **字体与 FreeType 边界**：`fontAdd` 增加 FreeType 同文件重跑保护，`removeConfiguredFontFile` 阻止经软链接逃逸工程根。
+- **`vcvars` v2 最小纯净环境增量缓存**：仅增量缓存白名单环境变量，防止凭据落盘；合并时保留调用方 `CFLAGS`/`PATH` 不被覆盖，并对 `Path` 做大小写不敏感校验。
+- **`init` / `scene` 全路径链接防护**：`init` 写入与 `scene` 剧本读写全路径使用 `lstatSync`/`realpathSync` 校验，拒绝软链接/NTFS junction 导致的工程根外读写逃逸。
+- **`setup` 归档链接拦截**：解压前以 `tar -tvf` 拦截含链接条目，解压后递归扫描再次确认无链接逃逸。
+- **POSIX `stopPreview` 进程组保护**：仅当 `pid > 0` 时才终止进程，避免畸形 PID 记录误杀进程组。
+
+### Fixes
+
+- **场景重放**：`replayScene --verify` 校验失败时禁止自覆盖黄金基线剧本。
+- **CLI 参数校验**：拒绝布尔 flag 的 `=value` 写法；为各子命令建立 flag 白名单（拦截 `init`/`font --dry-run`、`watch --no-build` 等不适用选项）；完善 `font add` 预置名与位置参数冲突及非空字符串校验。
+- **MCP 契约**：`render_ui` 拒绝 `allPages` 与 `page` 同时传入；`preview_ui` 严格布尔校验；收紧工具 Schema 整数边界（`enc` 步数与 `wait` 时长非零等）。
+- **控件树与渲染诊断**：`tree` 的 `[clip]` 跳过 `hidden` 子树；`[overlap]` 排除全屏背景图；`[round-clip]` 遵循父容器裁剪区；`render` 的 `scrollInfo`/`memInfo` 改为末尾匹配，防止 UI `printf` 伪输出劫持解析。
+- **扫描器**：`kconfig` 修正水平空白导致的覆盖行吞并以及空值/BOM 处理；`font` 词法状态机正确跳过 `'"'` 字符常量；`display` 复用 `stripCComments`；`cscan` 剥离 `#if 0` 块且 `pages` 改用 `readText` 兼容 GBK 编码源码。
+- **`doctor`**：补全 `nvs` 平台头检查。
+- **C 宿主**：`png_write` 增加 `fclose()` 返回值检查与尺寸/溢出防御；`ui_entry` 的 `ui_tap`/`ui_longpress`/`ui_swipe` 增加活跃屏判空；`preview_main` 修复 `reload_mock` 热循环、启动恢复以及编码器/键盘按键卡死。
+- **并发构建锁**：`buildlock` 增加 owner 令牌校验，使用原子 `renameSync` 抢占并回收陈旧锁，为孤儿空锁目录设置短宽限期，消除 TOCTOU 窗口。
+
+### Documentation
+
+- 补全 `examples/demo-sensor/README.md` 的 `demo_avatar.{h,c}`；统一多处文案的 `--json`（`font` / `dsh install`）与 `--scroll`（`top|bottom`）；对齐 `mcp.example.json` 占位符与 README 输出目录清单（`.lvglui/scenes/`、`.lvglui/backup/`）；`SKILL.md` 补列 `replay_scene` 及 `shape` 参数。
+
+### Verified
+
+- Windows 本地验证：498 个单元测试、35/35 个真实双后端（MinGW-w64 GCC + MSVC）集成测试与 `npm pack --dry-run`（洁净 `lvglui-1.4.1.tgz`）全绿。
+
 ## [1.4.0] - 2026-12-25
 
 Cross-platform build robustness and deterministic scene replay release. Fixes
