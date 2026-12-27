@@ -9,9 +9,12 @@
 #include "png_write.h"
 #include "path_utf8.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define PNG_MAX_CHUNK_LEN 0x7FFFFFFFUL
 
 /* ---- checksums ------------------------------------------------------- */
 static unsigned long crc_table[256];
@@ -56,6 +59,8 @@ static void put32(unsigned char *p, unsigned long v)
 
 static int write_chunk(FILE *f, const char *type, const unsigned char *data, size_t len)
 {
+    if(!f || !type || (len > 0 && !data)) return -1;
+    if(len > PNG_MAX_CHUNK_LEN || len > SIZE_MAX - 4u) return -1;
     unsigned char buf[4];
     put32(buf, (unsigned long)len);
     if(fwrite(buf, 1, 4, f) != 4) return -1;
@@ -76,7 +81,10 @@ static int write_chunk(FILE *f, const char *type, const unsigned char *data, siz
 /* ---- public ---------------------------------------------------------- */
 int png_write_rgb565(const char *path, const unsigned char *fb, int w, int h)
 {
+    if(!path || !fb || w <= 0 || h <= 0) return -1;
+    if((size_t)w > (SIZE_MAX - 1u) / 3u) return -1;
     const size_t row_raw = (size_t)w * 3u + 1u;      /* filter byte + RGB */
+    if((size_t)h > SIZE_MAX / row_raw) return -1;
     const size_t raw_len = row_raw * (size_t)h;
     unsigned char *raw = (unsigned char *)malloc(raw_len);
     if(!raw) return -1;
@@ -96,8 +104,14 @@ int png_write_rgb565(const char *path, const unsigned char *fb, int w, int h)
     }
 
     /* zlib stream: 2-byte header + stored blocks + adler32 */
+    if(raw_len > SIZE_MAX - 65534u) { free(raw); return -1; }
     const size_t blocks = (raw_len + 65534u) / 65535u;
+    if(raw_len > SIZE_MAX - 6u || blocks > (SIZE_MAX - 6u - raw_len) / 5u) {
+        free(raw);
+        return -1;
+    }
     const size_t zlen = 2u + blocks * 5u + raw_len + 4u;
+    if(zlen > PNG_MAX_CHUNK_LEN) { free(raw); return -1; }
     unsigned char *z = (unsigned char *)malloc(zlen);
     if(!z) { free(raw); return -1; }
 
@@ -138,7 +152,7 @@ int png_write_rgb565(const char *path, const unsigned char *fb, int w, int h)
     if(rc == 0 && write_chunk(f, "IDAT", z, zi) != 0) rc = -1;
     if(rc == 0 && write_chunk(f, "IEND", NULL, 0) != 0) rc = -1;
 
-    fclose(f);
+    if(fclose(f) != 0) rc = -1;
     free(raw);
     free(z);
     return rc;

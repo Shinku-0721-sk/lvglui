@@ -78,7 +78,7 @@ node cli/lvglui.mjs serve --project D:/my_project
 - `--seed <uint32>` / `--save <name|path>` / `--save-on-fail <name|path>`：`render` 可固定 `rand()` 随机种子（默认 `1`），并把本次交互与基线摘要存为 `lvglui-scene-v1` JSON 剧本（`.lvglui/scenes/<name>.json`）；`--save` 与 `--save-on-fail` 不能和 `--all-pages` 同时使用。用 `lvglui replay <name|path>` 支持 `--to-step <n>` 回溯、`--branch-gesture` / `--branch-mock` 分叉、`--verify` 严格校验、`--save <new>` 另存分支，或用 `lvglui scenes` / `replay --list` 查看列表。
 - `--shape round`：按圆屏渲染，叠加表圈遮罩并启用 `[round-clip]` 诊断；`rect` 为默认值。
 - `--frames <n>`（默认 12，每帧 33 ms 虚拟时间）、`--out <dir>`（默认 `<project>/.lvglui/out`）、`--no-build`（复用已有 `shot.exe`）、`--rebuild`（强制重新编译）、`--scroll <spec>`（`<y>` / `<name>=<y>` / `<name>=top|bottom`）、`--max-heap-pct <1-100>`（超出时设置 `meta.budget.exceeded`）。
-- `--topmost` / `--stop`（`preview` 窗口置顶或关闭）、`--json`（仅 `render` / `replay` / `scenes` / `build` / `doctor` / `setup` / `new` / `preview` 向 stdout 输出 JSON，日志走 stderr）。
+- `--topmost` / `--stop`（`preview` 窗口置顶或关闭）、`--json`（仅 `render` / `replay` / `scenes` / `build` / `doctor` / `setup` / `new` / `preview` / `font` / `dsh install` 向 stdout 输出 JSON，日志走 stderr）。
 
 `--gesture`、`--tap`、`--scroll` 不能和 `--all-pages` 同时使用。手势和 `--tap` 可按命令行顺序混排，单轮最多 32 步，总时长不超过 330000 ms。
 
@@ -151,7 +151,7 @@ node cli/lvglui.mjs new settings --project D:/my_project
 
 1. 业务数据和控制命令统一通过 `components/ui_port/include/ui_port.h` 声明；固件实现放在 `components/ui_port/ui_port_impl.c`，不要放进 `main/`；PC 预览桩放在 `<uiDir>/src/ui_port_stub.c` 的 `#ifdef LVGLUI_HOST` 中。
 2. `<uiDir>` 下的 `.c` 只 include LVGL 和 UI 自己的头文件，不引用 `driver/`、`esp_`、`freertos/`。需要被控件树核对或 `@name` 定位的控件用 `lv_obj_set_name()` 命名。
-3. 渲染产物只写入 `<project>/.lvglui/build/` 和 `<project>/.lvglui/out/`；不烧录固件，不访问串口、eFuse 或分区表。
+3. 渲染产物只写入 `<project>/.lvglui/build/`、`<project>/.lvglui/out/`、`<project>/.lvglui/scenes/` 和 `<project>/.lvglui/backup/`；不烧录固件，不访问串口、eFuse 或分区表。
 4. 当前仅支持 ESP-IDF 5.x/6.x、LVGL 9.x 与 16-bit RGB565。
 
 </details>

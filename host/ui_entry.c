@@ -719,7 +719,8 @@ int ui_tap(int x, int y)
     if(!ensure_pointer()) return -1;
 
     /* Hit-test current layout; dispatch both samples without elapsed time. */
-    lv_obj_update_layout(lv_screen_active());
+    lv_obj_t * scr = lv_screen_active();
+    if(scr) lv_obj_update_layout(scr);
     s_pointer_point.x = x;
     s_pointer_point.y = y;
     s_pointer_state = LV_INDEV_STATE_PRESSED;
@@ -736,7 +737,8 @@ int ui_longpress(int x, int y, int hold_ms)
     if(hold_ms <= 0) return -1;
     if(!ensure_pointer()) return -1;
 
-    lv_obj_update_layout(lv_screen_active());
+    lv_obj_t * scr = lv_screen_active();
+    if(scr) lv_obj_update_layout(scr);
     s_pointer_point.x = x;
     s_pointer_point.y = y;
     s_pointer_state = LV_INDEV_STATE_PRESSED;
@@ -765,7 +767,8 @@ int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms)
     if(duration_ms <= 0 || settle_ms < 0) return -1;
     if(!ensure_pointer()) return -1;
 
-    lv_obj_update_layout(lv_screen_active());
+    lv_obj_t * scr = lv_screen_active();
+    if(scr) lv_obj_update_layout(scr);
     s_pointer_point.x = x1;
     s_pointer_point.y = y1;
     s_pointer_state = LV_INDEV_STATE_PRESSED;

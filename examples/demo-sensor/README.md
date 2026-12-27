@@ -23,7 +23,7 @@ cp examples/demo-sensor/lvglui.example.json ./lvglui.json
 
 If your LVGL component is managed as `lvgl__lvgl`, change the `REQUIRES` line in
 `components/app_ui/CMakeLists.txt` accordingly, or let `lvglui init` generate the
-component first and copy the two source files into it.
+component first and copy the three source files into it.
 
 Generate the Chinese font subset:
 
@@ -39,5 +39,7 @@ digits still render; Chinese labels fall back to the project's LVGL fonts.
 
 - `include/ui.h` — `ui_start(lv_obj_t *parent)`
 - `include/demo_page.h` — demo page constructor
+- `include/demo_avatar.h` — example RGB565 avatar image declaration
 - `src/ui.c` — entry point, returns the root object
 - `src/demo_page.c` — the page layout and styles
+- `src/demo_avatar.c` — example RGB565 avatar image data

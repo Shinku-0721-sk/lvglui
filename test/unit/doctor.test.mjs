@@ -258,6 +258,21 @@ test('platformHeaders ignores commented and string-embedded includes', (t) => {
   assert.equal(r.checks.find((c) => c.id === 'platformHeaders').status, 'ok');
 });
 
+test('P2-22: platformHeaders rejects nvs.h and nvs_flash.h but allows unrelated names', (t) => {
+  for (const header of ['nvs.h', 'nvs_flash.h']) {
+    const project = ctx(t, `#include "${header}"\nvoid ui_start(void){}\n`);
+    const r = doctor(project, { toolchain: { ok: true } });
+    assert.equal(r.ok, false, `${header} must fail doctor`);
+    const check = r.checks.find((c) => c.id === 'platformHeaders');
+    assert.equal(check.status, 'fail', `${header} must fail platformHeaders`);
+    assert.ok(check.message.includes(header), `expected ${header} in message: ${check.message}`);
+  }
+
+  const allowed = ctx(t, '#include "my_nvs_helper.h"\n#include "lvgl.h"\nvoid ui_start(void){}\n');
+  const okRes = doctor(allowed, { toolchain: { ok: true } });
+  assert.equal(okRes.checks.find((c) => c.id === 'platformHeaders').status, 'ok');
+});
+
 test('doctor accepts ESP-IDF 5.0, 5.3 and 5.5 and rejects < 5.0 and 7.x', (t) => {
   for (const version of [
     { major: 5, minor: 0 },

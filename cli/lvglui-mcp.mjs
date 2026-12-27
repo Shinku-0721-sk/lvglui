@@ -399,7 +399,7 @@ const TOOLS = [
         },
         scroll: {
           type: 'string',
-          description: '先滚动再截图：<y>、<name>=<y>、<name>=bottom（不能与 allPages 同用）',
+          description: '先滚动再截图：<y>、<name>=<y>、<name>=top|bottom（不能与 allPages 同用）',
         },
         taps: {
           type: 'array', minItems: 1, maxItems: MAX_TAPS,

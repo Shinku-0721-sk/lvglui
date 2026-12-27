@@ -209,7 +209,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --stop           关闭本工具启动的预览窗口（只用于 preview）
   --page <name|n>   render 只渲染某一页（数字页号从 0 开始，与 --all-pages 顺序一致）；
                     preview 用它作为启动页（数字页号从 1 开始，与标题栏和 1-9 键一致）
-  --scroll <spec>   render 先滚动再截图：<y>、<name>=<y>、<name>=bottom（不能和 --all-pages 同用）
+  --scroll <spec>   render 先滚动再截图：<y>、<name>=<y>、<name>=top|bottom（不能和 --all-pages 同用）
   --tap <x,y[,Nf|Nms]>  render 按绝对坐标点击后等待并截图；可按顺序重复，不能与 --all-pages 同用
   --gesture <spec>  render 执行手势或动态 Mock 后等待并截图：tap:<x>,<y>|@<name>[,<wait>]、
                    longpress:<x>,<y>|@<name>[,<hold>][,<wait>]、
@@ -236,7 +236,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --sha256 <hex>    setup 预期 SHA-256 校验值（也可用 LVGLUI_SETUP_SHA256）
   --dir <target>    setup 自定义安装目录（默认 %LOCALAPPDATA%\\lvglui\\toolchains\\...）
   --version         打印工具版本与 CLI 路径后退出
-  --json            render / replay / scenes / build / doctor / setup / new / preview 只向 stdout 输出结果 JSON，日志走 stderr
+  --json            render / replay / scenes / build / doctor / setup / new / preview / font / dsh install 只向 stdout 输出结果 JSON，日志走 stderr
   --force           init 兼容参数（不覆盖已有文件）；setup 强制重新安装
   --no-render       init 后不做空白页渲染
   --port <n>        serve 起始端口（默认 8765）
@@ -736,7 +736,7 @@ export function validationProblem(command, flags, positionals) {
     return '--scroll 与 --all-pages 不能同时使用';
   }
   if (flags.scroll !== undefined && (typeof flags.scroll !== 'string' || flags.scroll === '')) {
-    return '--scroll 需要一个值: <y>、<name>=<y> 或 <name>=bottom';
+    return '--scroll 需要一个值: <y>、<name>=<y> 或 <name>=top|bottom';
   }
   if (flags.tap !== undefined && command !== 'render') return '--tap 只用于 render';
   if (flags.gesture !== undefined && command !== 'render') return '--gesture 只用于 render';

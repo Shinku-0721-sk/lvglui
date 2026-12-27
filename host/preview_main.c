@@ -67,6 +67,7 @@ static int      g_ptr_last_x;
 static int      g_ptr_last_y;
 static int      g_enc_down;
 static uint32_t g_key_down;
+static WPARAM   g_key_vk;
 static int      g_round_mask;
 static int      g_win_dragging;
 static POINT g_win_drag_start;
@@ -95,6 +96,8 @@ static unsigned long long g_mock_stamp;
 static unsigned long long g_mock_pending_stamp;
 static int     g_mock_stamp_valid;
 static int     g_mock_change_pending;
+static int     g_mock_init_failed;
+static int     g_mock_init_retries;
 static DWORD   g_mock_change_tick;
 static unsigned g_live_seq;
 
@@ -805,6 +808,7 @@ static void release_inputs(void)
     if(g_key_down) {
         uint32_t k = g_key_down;
         g_key_down = 0;
+        g_key_vk = 0;
         if(p_key) p_key(k, 0);
     }
     if(g_enc_down) {
@@ -843,7 +847,7 @@ static void refresh_now(HWND hwnd)
 static void start_window_drag(HWND hwnd)
 {
     RECT wr;
-    if(g_ptr_down || g_win_dragging) return;
+    if(g_ptr_down || g_enc_down || g_win_dragging) return;
     if(!GetWindowRect(hwnd, &wr)) return;
     if(!GetCursorPos(&g_win_drag_start)) return;
     g_win_origin.x = wr.left;
@@ -1027,9 +1031,11 @@ static int load_ui(void)
     }
     if(requested >= 0 && set_page) set_page(requested);
 
+    int mock_init_ok = 1;
     if(g_mock_file_utf8[0] && mock_load) {
         if(mock_load(g_mock_file_utf8) != 0) {
-            printf("[host] failed to load mock file %ls\n", g_mock_file);
+            mock_init_ok = 0;
+            fprintf(stderr, "[host] failed to load mock file %ls; will retry\n", g_mock_file);
         }
     }
 
@@ -1094,6 +1100,19 @@ static int load_ui(void)
         g_mock_stamp = mock_stamp();
         g_mock_stamp_valid = 1;
         g_mock_change_pending = 0;
+        if(mock_init_ok) {
+            g_mock_init_failed = 0;
+            g_mock_init_retries = 0;
+        }
+        else {
+            /* Keep track of the failed initial load so poll_files performs
+               bounded retries (or retries immediately on any file change)
+               instead of locking in the failed state as loaded. */
+            g_mock_init_failed = 1;
+            g_mock_init_retries = 0;
+            g_mock_pending_stamp = g_mock_stamp;
+            g_mock_change_tick = GetTickCount();
+        }
     }
     InvalidateRect(g_hwnd, NULL, FALSE);
     return 0;
@@ -1372,9 +1391,9 @@ static int reload_mock(void)
     p_detach();
     if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
     if(p_attach(g_w, g_h) != 0) {
-        printf("[host] ui_attach failed after mock reload\n");
+        fprintf(stderr, "[host] ui_attach failed after mock reload; waiting for mock file change\n");
         set_title(L"mock reload failed");
-        return -1;
+        return -2;
     }
     log_memory();
     refresh_now(g_hwnd);
@@ -1448,8 +1467,31 @@ static void poll_files(void)
             }
             else if(mtick - g_mock_change_tick >= DEBOUNCE_MS) {
                 g_mock_change_pending = 0;
-                if(reload_mock() == 0) {
+                int r = reload_mock();
+                if(r == 0 || r == -2) {
                     g_mock_stamp = mstamp;
+                    g_mock_init_failed = 0;
+                    g_mock_init_retries = 0;
+                }
+            }
+        }
+        else if(g_mock_init_failed) {
+            DWORD mtick = GetTickCount();
+            if(mtick - g_mock_change_tick >= DEBOUNCE_MS * 3) {
+                int r = reload_mock();
+                if(r == 0 || r == -2) {
+                    g_mock_stamp = mstamp;
+                    g_mock_init_failed = 0;
+                    g_mock_init_retries = 0;
+                }
+                else {
+                    g_mock_init_retries++;
+                    g_mock_change_tick = mtick;
+                    if(g_mock_init_retries >= 3) {
+                        fprintf(stderr, "[host] initial mock load failed after %d retries; waiting for mock file change\n",
+                                g_mock_init_retries);
+                        g_mock_init_failed = 0;
+                    }
                 }
             }
         }
@@ -1760,7 +1802,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             uint32_t k = map_preview_key(wp, alt_down, shift_down);
             if(k != 0) {
                 if(p_key) {
+                    if(g_key_down && g_key_vk != wp) {
+                        p_key(g_key_down, 0);
+                    }
                     g_key_down = k;
+                    g_key_vk = wp;
                     p_key(k, 1);
                     refresh_now(hwnd);
                 }
@@ -1776,14 +1822,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_KEYUP:
         case WM_SYSKEYUP: {
-            int alt_down = (msg == WM_SYSKEYUP) || ((GetKeyState(VK_MENU) & 0x8000) != 0);
-            int shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            uint32_t k = map_preview_key(wp, alt_down, shift_down);
-            if(!k && g_key_down && (wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT || wp == VK_TAB)) {
-                k = g_key_down;
-            }
-            if(k != 0 && (g_key_down == k || p_key)) {
-                if(g_key_down == k) g_key_down = 0;
+            if(g_key_down != 0 && wp == g_key_vk) {
+                uint32_t k = g_key_down;
+                g_key_down = 0;
+                g_key_vk = 0;
                 if(p_key) {
                     p_key(k, 0);
                     refresh_now(hwnd);

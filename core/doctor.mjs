@@ -20,7 +20,7 @@ import {
 } from './cscan.mjs';
 
 const OBJ_NAME_KEY = 'LV_USE_OBJ_NAME';
-const PLATFORM_INCLUDES = /^(?:driver\/|esp_|freertos\/|sdkconfig\.h$)/;
+const PLATFORM_INCLUDES = /^(?:driver\/|esp_|freertos\/|nvs(?:_|\.)|sdkconfig\.h$)/;
 const ENTRY_RE = /^[A-Za-z_]\w*$/;
 
 function isPlainObject(value) {

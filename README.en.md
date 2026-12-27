@@ -78,7 +78,7 @@ Common flags:
 - `--seed <uint32>` / `--save <name|path>` / `--save-on-fail <name|path>`: pin the `rand()` seed (default `1`) in `render` and save the timeline and baseline digest as an `lvglui-scene-v1` JSON script (`.lvglui/scenes/<name>.json`); `--save` and `--save-on-fail` cannot be combined with `--all-pages`. `lvglui replay <name|path>` supports `--to-step <n>`, `--branch-gesture`, `--branch-mock`, `--verify`, and `--save <new>`; `lvglui scenes` / `replay --list` lists saved scenes.
 - `--shape round`: render as a round display with a bezel mask and `[round-clip]` diagnostics; `rect` is the default.
 - `--frames <n>` (default 12, 33 ms of virtual time per frame), `--out <dir>` (default `<project>/.lvglui/out`), `--no-build` (reuse an existing `shot.exe`), `--rebuild` (force a rebuild), `--scroll <spec>` (`<y>` / `<name>=<y>` / `<name>=top|bottom`), `--max-heap-pct <1-100>` (sets `meta.budget.exceeded` when exceeded).
-- `--topmost` / `--stop` (keep the `preview` window on top or close it), `--json` (stdout carries JSON only for `render` / `replay` / `scenes` / `build` / `doctor` / `setup` / `new` / `preview`; logs go to stderr).
+- `--topmost` / `--stop` (keep the `preview` window on top or close it), `--json` (stdout carries JSON only for `render` / `replay` / `scenes` / `build` / `doctor` / `setup` / `new` / `preview` / `font` / `dsh install`; logs go to stderr).
 
 `--gesture`, `--tap`, and `--scroll` cannot be combined with `--all-pages`. Gestures and `--tap` can be interleaved in command-line order; a run allows up to 32 steps and 330000 ms of total virtual time.
 
@@ -151,7 +151,7 @@ Project conventions:
 
 1. Declare business data and control commands in `components/ui_port/include/ui_port.h`; implement firmware logic in `components/ui_port/ui_port_impl.c`, never under `main/`; put PC preview stubs in the `#ifdef LVGLUI_HOST` block of `<uiDir>/src/ui_port_stub.c`.
 2. `.c` files under `<uiDir>` include only LVGL and UI headers, never `driver/`, `esp_`, or `freertos/`. Name widgets that the tree check or `@name` targets need with `lv_obj_set_name()`.
-3. Render artifacts are written only to `<project>/.lvglui/build/` and `<project>/.lvglui/out/`; the tool never flashes firmware and never touches serial ports, eFuse, or partition tables.
+3. Render artifacts are written only to `<project>/.lvglui/build/`, `<project>/.lvglui/out/`, `<project>/.lvglui/scenes/`, and `<project>/.lvglui/backup/`; the tool never flashes firmware and never touches serial ports, eFuse, or partition tables.
 4. Only ESP-IDF 5.x/6.x, LVGL 9.x, and 16-bit RGB565 are supported.
 
 </details>

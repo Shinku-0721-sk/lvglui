@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-import { parseArgs, validationProblem } from '../../cli/lvglui.mjs';
+import { parseArgs, USAGE, validationProblem } from '../../cli/lvglui.mjs';
 
 const CLI = path.resolve(import.meta.dirname, '../../cli/lvglui.mjs');
 
@@ -113,7 +113,7 @@ test('validationProblem gates scroll and heap budget before any work starts', ()
     validationProblem('render', { ...base, scroll: '120', allPages: true }, []),
     /不能同时使用/,
   );
-  assert.match(validationProblem('render', { ...base, scroll: '' }, []), /需要一个值/);
+  assert.match(validationProblem('render', { ...base, scroll: '' }, []), /需要一个值.*top\|bottom/);
 
   assert.equal(validationProblem('render', { ...base, maxHeapPct: 70 }, []), null);
   assert.match(validationProblem('preview', { ...base, maxHeapPct: 70 }, []), /只用于 render/);
@@ -267,4 +267,15 @@ test('P1-34: string flags reject missing/empty values and font add rejects --pre
   });
   assert.equal(run.status, 2, run.stderr);
   assert.match(run.stderr, /--font/);
+});
+
+test('P2-19/P2-20: USAGE lists font and dsh install under --json and top|bottom under --scroll', () => {
+  const jsonLine = USAGE.split(/\r?\n/).find((line) => line.includes('--json'));
+  assert.ok(jsonLine, 'missing --json line in USAGE');
+  assert.match(jsonLine, /\bfont\b/);
+  assert.match(jsonLine, /\bdsh install\b/);
+
+  const scrollLine = USAGE.split(/\r?\n/).find((line) => line.includes('--scroll'));
+  assert.ok(scrollLine, 'missing --scroll line in USAGE');
+  assert.match(scrollLine, /<name>=top\|bottom/);
 });

@@ -7,14 +7,17 @@
 // permission problem rather than a concurrency problem.
 //
 // The lock is a directory, because mkdir is atomic on every platform. The
-// owner file inside carries the pid and purpose so a waiting caller can say
-// who is holding it instead of guessing.
+// owner file inside carries the pid, purpose, and a unique token so release()
+// only removes a lock this holder still owns, and stale reclamation uses an
+// atomic rename into a graveyard directory to eliminate TOCTOU races.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const BUILD_LOCK_NAME = '.build-lock';
 const STALE_MS = 10 * 60 * 1000;
+const ORPHAN_GRACE_MS = 5 * 1000;
 
 function sleepSync(ms) {
   const view = new Int32Array(new SharedArrayBuffer(4));
@@ -31,6 +34,22 @@ function readOwner(lockDir) {
   }
 }
 
+function writeOwnerAtomic(lockDir, owner) {
+  const ownerPath = path.join(lockDir, 'owner.json');
+  const tmpPath = path.join(lockDir, `owner.${process.pid}.${owner.token}.tmp`);
+  fs.writeFileSync(tmpPath, JSON.stringify(owner));
+  try {
+    fs.renameSync(tmpPath, ownerPath);
+  } catch (e) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Best-effort cleanup of temp file.
+    }
+    throw e;
+  }
+}
+
 function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -43,24 +62,38 @@ function processAlive(pid) {
 
 // A lock dir left behind by a crashed build would otherwise block everyone
 // until the stale timeout; a dead pid is enough evidence to reclaim it.
-function reclaimable(lockDir, owner) {
+// An empty lock dir (creator crashed between mkdir and writing owner.json)
+// gets a short orphan grace period instead of blocking for STALE_MS.
+function lockState(lockDir, owner, orphanGraceMs) {
+  let ageMs;
   try {
     const stat = fs.statSync(lockDir);
-    if (Date.now() - stat.mtimeMs > STALE_MS) return true;
-  } catch {
-    return true;
+    ageMs = Date.now() - stat.mtimeMs;
+  } catch (e) {
+    return e?.code === 'ENOENT' ? 'gone' : 'busy';
   }
-  if (!owner) return false;
-  return !processAlive(owner.pid);
+  if (ageMs > STALE_MS) return 'stale';
+  if (!owner) return ageMs >= orphanGraceMs ? 'stale' : 'busy';
+  return processAlive(owner.pid) ? 'busy' : 'stale';
 }
 
-function tryRemove(lockDir) {
+// Atomically claim ownership of a stale lock directory by renaming it to a
+// unique graveyard path before deleting it. If another process already moved
+// or replaced it, rename fails and we simply retry on the next iteration.
+function tryReclaimAtomic(lockDir) {
+  const graveyard = `${lockDir}.stale.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
   try {
-    fs.rmSync(lockDir, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
+    fs.renameSync(lockDir, graveyard);
+  } catch (e) {
+    if (e?.code === 'ENOENT') return 'gone';
+    return 'busy';
   }
+  try {
+    fs.rmSync(graveyard, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup after atomic unlink of the active lock path.
+  }
+  return 'reclaimed';
 }
 
 export function lockDirFor(buildDir) {
@@ -76,21 +109,36 @@ export function lockDirFor(buildDir) {
 export function acquireBuildLock(buildDir, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 10_000;
   const pollMs = Number.isFinite(options.pollMs) ? options.pollMs : 150;
+  const orphanGraceMs = Number.isFinite(options.orphanGraceMs) && options.orphanGraceMs >= 0
+    ? options.orphanGraceMs
+    : ORPHAN_GRACE_MS;
   const purpose = typeof options.purpose === 'string' ? options.purpose : 'build';
   const dir = lockDirFor(buildDir);
   const started = Date.now();
+  let reclaimedOnce = false;
 
   fs.mkdirSync(path.resolve(buildDir), { recursive: true });
 
   for (;;) {
     try {
       fs.mkdirSync(dir);
+      const token = crypto.randomBytes(8).toString('hex');
       const owner = {
         pid: process.pid,
         purpose,
         startedAt: new Date().toISOString(),
+        token,
       };
-      fs.writeFileSync(path.join(dir, 'owner.json'), JSON.stringify(owner));
+      try {
+        writeOwnerAtomic(dir, owner);
+      } catch (e) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup when initial owner write fails.
+        }
+        throw e;
+      }
       let released = false;
       return {
         ok: true,
@@ -98,7 +146,9 @@ export function acquireBuildLock(buildDir, options = {}) {
         release() {
           if (released) return;
           released = true;
-          tryRemove(dir);
+          const current = readOwner(dir);
+          if (!current || current.token !== token) return;
+          tryReclaimAtomic(dir);
         },
       };
     } catch (e) {
@@ -106,8 +156,18 @@ export function acquireBuildLock(buildDir, options = {}) {
     }
 
     const owner = readOwner(dir);
-    if (reclaimable(dir, owner)) {
-      if (tryRemove(dir)) continue;
+    const state = lockState(dir, owner, orphanGraceMs);
+    if (state === 'gone') {
+      continue;
+    }
+    if (state === 'stale') {
+      const reclaimed = tryReclaimAtomic(dir);
+      if (reclaimed === 'reclaimed' || reclaimed === 'gone') {
+        if (!reclaimedOnce || Date.now() - started < timeoutMs) {
+          reclaimedOnce = true;
+          continue;
+        }
+      }
     }
 
     if (Date.now() - started >= timeoutMs) {

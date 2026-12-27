@@ -11,7 +11,7 @@
  *
  *   shot.exe [--out preview.png] [--frames 12] [--tree tree.json]
  *            [--raw frame.bin] [--page N] [--list-pages pages.txt]
- *            [--scroll <y>|<name>=<y>|<...>=bottom]
+ *            [--scroll <y>|<name>=<y>|<...>=top|bottom]
  *            [--tap x,y,waitMs ... --tap-out <scratch-directory>]
  *            [--gesture <spec> ... --gesture-out <scratch-directory>]
  *
