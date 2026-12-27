@@ -232,3 +232,212 @@ test('treeWarnings detects round-clip outside inscribed circle and skips safe ar
   assert.match(roundWarnings[0], /^\[round-clip\] lv_label "@lbl_corner"/);
   assert.match(roundWarnings[0], /top-left/);
 });
+
+test('P1-25: clipWarnings skips hidden widgets and their hidden subtrees', () => {
+  const t = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 100,
+      h: 100,
+      children: [
+        { cls: 'lv_label', name: 'hidden_wide', hidden: true, absX: 0, absY: 0, w: 40, h: 20, selfW: 200, selfH: 20 },
+        {
+          cls: 'lv_obj',
+          name: 'hidden_parent',
+          hidden: true,
+          absX: 0,
+          absY: 0,
+          w: 80,
+          h: 80,
+          scrollable: false,
+          children: [
+            { cls: 'lv_label', name: 'hidden_child', absX: 500, absY: 500, w: 40, h: 20 },
+          ],
+        },
+        { cls: 'lv_label', name: 'visible_wide', absX: 0, absY: 30, w: 80, h: 20, selfW: 220, selfH: 20 },
+      ],
+    },
+  };
+  const warnings = clipWarnings(t);
+  assert.equal(warnings.length, 1, JSON.stringify(warnings));
+  assert.match(warnings[0], /visible_wide/);
+  const treeClip = treeWarnings(t).filter((w) => w.startsWith('[clip]'));
+  assert.equal(treeClip.length, 1, JSON.stringify(treeClip));
+  assert.match(treeClip[0], /visible_wide/);
+});
+
+test('P1-26: overlap excludes wallpaper/parent-covering lv_image backgrounds but keeps icons and clickable images', () => {
+  const screen = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 320,
+      children: [
+        { cls: 'lv_image', name: 'wallpaper', absX: 0, absY: 0, w: 240, h: 320 },
+        { cls: 'lv_label', name: 'title', text: 'Header', absX: 10, absY: 10, w: 80, h: 20 },
+        { cls: 'lv_button', name: 'btn_hit', clickable: true, absX: 50, absY: 12, w: 60, h: 24 },
+      ],
+    },
+  };
+  const screenOverlaps = treeWarnings(screen).filter((w) => w.startsWith('[overlap]'));
+  assert.equal(screenOverlaps.length, 1, JSON.stringify(screenOverlaps));
+  assert.match(screenOverlaps[0], /@title.*@btn_hit/);
+  assert.ok(!screenOverlaps.some((w) => w.includes('wallpaper')));
+
+  const card = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 320,
+      children: [
+        {
+          cls: 'lv_obj',
+          name: 'card',
+          absX: 20,
+          absY: 20,
+          w: 200,
+          h: 120,
+          children: [
+            { cls: 'lv_image', name: 'card_bg', absX: 20, absY: 20, w: 200, h: 120 },
+            { cls: 'lv_label', name: 'card_label', text: 'Hi', absX: 30, absY: 30, w: 60, h: 20 },
+            { cls: 'lv_button', name: 'card_btn', clickable: true, absX: 40, absY: 32, w: 60, h: 24 },
+          ],
+        },
+      ],
+    },
+  };
+  const cardOverlaps = treeWarnings(card).filter((w) => w.startsWith('[overlap]'));
+  assert.equal(cardOverlaps.length, 1, JSON.stringify(cardOverlaps));
+  assert.match(cardOverlaps[0], /@card_label.*@card_btn/);
+  assert.ok(!cardOverlaps.some((w) => w.includes('card_bg')));
+
+  const icons = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 320,
+      children: [
+        { cls: 'lv_image', name: 'icon_a', absX: 10, absY: 10, w: 32, h: 32 },
+        { cls: 'lv_img', name: 'icon_b', absX: 20, absY: 20, w: 32, h: 32 },
+      ],
+    },
+  };
+  const iconOverlaps = treeWarnings(icons).filter((w) => w.startsWith('[overlap]'));
+  assert.equal(iconOverlaps.length, 1, JSON.stringify(iconOverlaps));
+  assert.match(iconOverlaps[0], /@icon_a.*@icon_b/);
+
+  const clickable = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 320,
+      children: [
+        { cls: 'lv_image', name: 'full_click', clickable: true, absX: 0, absY: 0, w: 240, h: 320 },
+        { cls: 'lv_button', name: 'btn_on_top', clickable: true, absX: 80, absY: 120, w: 60, h: 24 },
+      ],
+    },
+  };
+  const clickableOverlaps = treeWarnings(clickable).filter((w) => w.startsWith('[overlap]'));
+  assert.equal(clickableOverlaps.length, 1, JSON.stringify(clickableOverlaps));
+  assert.match(clickableOverlaps[0], /@full_click.*@btn_on_top/);
+});
+
+test('P1-29: round-clip respects ancestor clipping from scroll viewports and non-overflow containers', () => {
+  const roundClips = (tree) => treeWarnings(tree, { w: 240, h: 240, shape: 'round' })
+    .filter((w) => w.startsWith('[round-clip]'));
+
+  // Scroll viewport clips its child: the off-viewport button is not visible.
+  const viewport = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 240,
+      children: [
+        {
+          cls: 'lv_obj',
+          name: 'viewport',
+          absX: 60,
+          absY: 60,
+          w: 120,
+          h: 120,
+          scrollable: true,
+          children: [
+            { cls: 'lv_button', name: 'btn_offscreen', clickable: true, absX: 10, absY: 10, w: 40, h: 30 },
+          ],
+        },
+      ],
+    },
+  };
+  assert.deepEqual(roundClips(viewport), []);
+
+  // Clipping narrows the tested rectangle: (20,20)-(120,120) crosses the round
+  // corner, but inside a panel at (40,40)-(200,200) only (40,40)-(120,120) is
+  // painted, which stays inside the inscribed circle.
+  const makePartial = (overflow) => ({
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 240,
+      children: [
+        {
+          cls: 'lv_obj',
+          name: 'panel',
+          absX: 40,
+          absY: 40,
+          w: 160,
+          h: 160,
+          ...(overflow ? { overflow: true } : {}),
+          children: [
+            { cls: 'lv_button', name: 'btn_partial', clickable: true, absX: 20, absY: 20, w: 100, h: 100 },
+          ],
+        },
+      ],
+    },
+  });
+  assert.deepEqual(roundClips(makePartial(false)), []);
+  const overflowWarnings = roundClips(makePartial(true));
+  assert.equal(overflowWarnings.length, 1, JSON.stringify(overflowWarnings));
+  assert.match(overflowWarnings[0], /@btn_partial/);
+  assert.match(overflowWarnings[0], /box \(20,20\)-\(120,120\)/);
+  assert.match(overflowWarnings[0], /top-left/);
+
+  // A child completely clipped away by a non-overflow parent is skipped even
+  // when its raw box sits in the round corner.
+  const fullyClipped = {
+    root: {
+      cls: 'lv_obj',
+      absX: 0,
+      absY: 0,
+      w: 240,
+      h: 240,
+      children: [
+        {
+          cls: 'lv_obj',
+          name: 'panel',
+          absX: 80,
+          absY: 80,
+          w: 80,
+          h: 80,
+          children: [
+            { cls: 'lv_button', name: 'btn_clipped', clickable: true, absX: 0, absY: 0, w: 40, h: 30 },
+          ],
+        },
+      ],
+    },
+  };
+  assert.deepEqual(roundClips(fullyClipped), []);
+});

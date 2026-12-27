@@ -154,3 +154,117 @@ test('validationProblem rejects --page for build, watch, and serve', () => {
     assert.match(validationProblem(cmd, base, []), /--page 只用于 render 或 preview/);
   }
 });
+
+test('P1-32: boolean flags reject inline =value instead of treating "false" as truthy', () => {
+  for (const arg of ['--json=false', '--no-render=false', '--dry-run=false', '--verify=false', '--help=false']) {
+    const parsed = parseArgs(['render', arg]);
+    assert.notEqual(parsed.command, 'help', `${arg} must not switch to help`);
+    assert.equal(parsed.flags.json, undefined, `${arg} must not set json`);
+    assert.equal(parsed.flags.noRender, undefined, `${arg} must not set noRender`);
+    assert.equal(parsed.flags.dryRun, undefined, `${arg} must not set dryRun`);
+    assert.equal(parsed.flags.verify, undefined, `${arg} must not set verify`);
+    const problem = validationProblem(parsed.command, parsed.flags, parsed.positionals);
+    assert.ok(problem, `${arg} must be rejected`);
+    assert.match(problem, /does not take a value/);
+  }
+  // The CLI entry exits 2 for both a normal subcommand and --help=false.
+  for (const argv of [['render', '--json=false'], ['--help=false']]) {
+    const run = spawnSync(process.execPath, [CLI, ...argv], {
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+    assert.equal(run.status, 2, `${argv.join(' ')}: ${run.stderr}`);
+    assert.match(run.stderr, /does not take a value/);
+    assert.equal(run.stdout, '');
+  }
+});
+
+test('P1-33: validationProblem rejects flags outside the per-command allowlist', () => {
+  const rejected = [
+    [['init', '--dry-run', '--width', '240', '--height', '320'], /--dry-run/],
+    [['font', 'off', '--dry-run'], /--dry-run/],
+    [['font', 'add', '--dry-run'], /--dry-run/],
+    [['dsh', 'install', '--dry-run'], /--dry-run/],
+    [['watch', '--no-build'], /--no-build/],
+    [['replay', '--list', '--frames', '99'], /--frames/],
+    [['render', '--topmost'], /--topmost/],
+    [['render', '--no-render'], /--no-render/],
+    [['init', '--json'], /--json/],
+    [['build', '--no-build'], /--no-build/],
+    [['font', 'status', '--preset', 'noto-sans-sc'], /--preset/],
+  ];
+  for (const [argv, pattern] of rejected) {
+    const parsed = parseArgs(argv);
+    const problem = validationProblem(parsed.command, parsed.flags, parsed.positionals);
+    assert.ok(problem, `${argv.join(' ')} must be rejected`);
+    assert.match(problem, pattern);
+  }
+
+  const accepted = [
+    ['render', ['render', '--json', '--width', '240', '--height', '320', '--shape', 'round', '--frames', '2', '--seed', '1', '--out', 'out', '--no-build', '--page', 'home', '--max-heap-pct', '80', '--mock', 'a=1', '--mock-file', 's.json', '--expect', '{"target":"@a","exists":true}', '--save', 's1', '--save-on-fail', 'f1']],
+    ['render (gestures)', ['render', '--gesture', 'tap:@btn', '--tap', '1,2', '--scroll', '10', '--rebuild', '--force-build']],
+    ['replay', ['replay', 's1', '--json', '--verify', '--no-build', '--out', 'out', '--to-step', '1', '--save', 's2', '--branch-gesture', 'tap:@btn', '--branch-mock', '{"a":1}', '--max-heap-pct', '80', '--width', '240', '--height', '320', '--shape', 'round']],
+    ['replay --list', ['replay', '--list', '--json']],
+    ['scenes', ['scenes', '--json']],
+    ['build', ['build', '--json', '--width', '240', '--height', '320']],
+    ['watch', ['watch', '--width', '240', '--height', '320', '--frames', '2', '--out', 'out']],
+    ['serve', ['serve', '--port', '8765', '--no-build', '--out', 'out', '--frames', '2', '--width', '240', '--height', '320']],
+    ['preview', ['preview', '--json', '--topmost', '--stop', '--page', 'home', '--shape', 'round', '--mock', 'a=1', '--mock-file', 's.json']],
+    ['init', ['init', '--width', '240', '--height', '320', '--shape', 'round', '--force', '--no-render', '--frames', '2', '--out', 'out']],
+    ['new', ['new', 'about', '--json', '--dry-run']],
+    ['doctor', ['doctor', '--json']],
+    ['font add', ['font', 'add', '--json', '--preset', 'noto-sans-sc', '--size', '16', '--chars', '你好', '--name', 'ui_font_x', '--dynamic', 'labels', '--fs-path', 'A:/x.ttf', '--freetype-dir', 'C:/ft']],
+    ['font off', ['font', 'off', '--json']],
+    ['font status', ['font', 'status', '--json']],
+    ['setup', ['setup', '--json', '--yes', '--force', '--dry-run', '--url', 'https://x/y.zip', '--sha256', 'a'.repeat(64), '--dir', 'D:/t']],
+    ['dsh install', ['dsh', 'install', '--json']],
+  ];
+  for (const [label, argv] of accepted) {
+    const parsed = parseArgs(argv);
+    assert.equal(
+      validationProblem(parsed.command, parsed.flags, parsed.positionals),
+      null,
+      `${label} must be accepted (${argv.join(' ')})`,
+    );
+  }
+});
+
+test('P1-34: string flags reject missing/empty values and font add rejects --preset with a positional', () => {
+  for (const flag of ['--font', '--preset', '--dynamic', '--name', '--fs-path', '--freetype-dir', '--chars']) {
+    const parsed = parseArgs(['font', 'add', flag]);
+    const problem = validationProblem(parsed.command, parsed.flags, parsed.positionals);
+    assert.ok(problem, `font add ${flag} without a value must be rejected`);
+    assert.match(problem, new RegExp(`${flag} `));
+    assert.match(problem, /非空字符串/);
+  }
+  for (const argv of [
+    ['font', 'add', '--font='],
+    ['font', 'add', '--preset='],
+    ['font', 'add', '--chars', ''],
+    ['font', 'add', '--dynamic', '   '],
+  ]) {
+    const parsed = parseArgs(argv);
+    const problem = validationProblem(parsed.command, parsed.flags, parsed.positionals);
+    assert.ok(problem, `${argv.join(' ')} must be rejected`);
+    assert.match(problem, /非空字符串/);
+  }
+  const positionalPreset = parseArgs(['font', 'add', 'custom.ttf', '--preset', 'noto-sans-sc']);
+  assert.match(
+    validationProblem(positionalPreset.command, positionalPreset.flags, positionalPreset.positionals),
+    /--preset/,
+  );
+  const fontAndPreset = parseArgs(['font', 'add', '--font', 'custom.ttf', '--preset', 'noto-sans-sc']);
+  assert.match(
+    validationProblem(fontAndPreset.command, fontAndPreset.flags, fontAndPreset.positionals),
+    /--preset/,
+  );
+
+  const run = spawnSync(process.execPath, [CLI, 'font', 'add', '--project', process.cwd(), '--font'], {
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+  });
+  assert.equal(run.status, 2, run.stderr);
+  assert.match(run.stderr, /--font/);
+});

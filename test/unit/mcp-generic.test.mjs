@@ -417,3 +417,85 @@ test('package.json files ships README.en.md and excludes docs/superpowers', () =
   assert.ok(pkg.files.includes('README.en.md'));
   assert.ok(pkg.files.includes('!docs/superpowers') || pkg.files.includes('!docs/superpowers/**'));
 });
+
+test('P1-37: render_ui rejects allPages+page and boolean parameters must be real booleans', async () => {
+  const conflict = await callTool('render_ui', { allPages: true, page: 'home' });
+  assert.equal(conflict.isError, true);
+  assert.match(toolBody(conflict).message, /allPages/);
+  assert.match(toolBody(conflict).message, /page/);
+
+  const boolCases = [
+    ['preview_ui', { stop: 'true' }, /stop/],
+    ['preview_ui', { topmost: 'true' }, /topmost/],
+    ['preview_ui', { stop: 1 }, /stop/],
+    ['init_ui', { force: 'yes' }, /force/],
+    ['render_ui', { allPages: 'true' }, /allPages/],
+    ['render_ui', { rebuild: 1 }, /rebuild/],
+    ['render_ui', { includeImage: 'false' }, /includeImage/],
+    ['replay_scene', { list: 'true' }, /list/],
+    ['replay_scene', { verify: 'true' }, /verify/],
+    ['replay_scene', { noBuild: 0 }, /noBuild/],
+  ];
+  for (const [toolName, args, pattern] of boolCases) {
+    const r = await callTool(toolName, args);
+    assert.equal(r.isError, true, `${toolName} ${JSON.stringify(args)} must be rejected`);
+    assert.match(toolBody(r).message, pattern);
+    assert.match(toolBody(r).message, /boolean/);
+  }
+
+  // A real boolean still reaches normal argument handling: stop:true with a
+  // directory that is not a project fails during context loading, not on the
+  // type check (and never launches a preview window).
+  const empty = tempDir('lvglui-mcp-bool-');
+  try {
+    const stopped = await callTool('preview_ui', { project: empty, stop: true });
+    assert.equal(stopped.isError, true);
+    assert.doesNotMatch(toolBody(stopped).message ?? '', /boolean/);
+  } finally {
+    fs.rmSync(empty, { recursive: true, force: true });
+  }
+});
+
+test('P1-37: tools/list schemas use integer bounds and disallow runtime-rejected zeros', async () => {
+  const srv = startServer([], { cwd: ROOT, env: process.env });
+  try {
+    const list = await srv.request('tools/list', {});
+    const tools = new Map(list.result.tools.map((tool) => [tool.name, tool]));
+    const render = tools.get('render_ui').inputSchema.properties;
+    const replay = tools.get('replay_scene').inputSchema.properties;
+    const font = tools.get('font').inputSchema.properties;
+
+    assert.deepEqual(
+      { type: render.frames.type, minimum: render.frames.minimum, maximum: render.frames.maximum },
+      { type: 'integer', minimum: 1, maximum: 10000 },
+    );
+    assert.deepEqual(
+      { type: render.maxHeapPct.type, minimum: render.maxHeapPct.minimum, maximum: render.maxHeapPct.maximum },
+      { type: 'integer', minimum: 1, maximum: 100 },
+    );
+    assert.deepEqual(
+      { type: replay.maxHeapPct.type, minimum: replay.maxHeapPct.minimum, maximum: replay.maxHeapPct.maximum },
+      { type: 'integer', minimum: 1, maximum: 100 },
+    );
+    assert.deepEqual(
+      { type: font.size.type, minimum: font.size.minimum, maximum: font.size.maximum },
+      { type: 'integer', minimum: 8, maximum: 64 },
+    );
+    assert.equal(render.seed.type, 'integer');
+    assert.equal(render.seed.minimum, 0);
+    assert.equal(render.seed.maximum, 4294967295);
+
+    const gestureBranches = render.gestures.items.oneOf
+      .filter((branch) => branch.type === 'object' && branch.properties?.type?.enum?.includes('wait'));
+    assert.equal(gestureBranches.length, 1);
+    const gestureProps = gestureBranches[0].properties;
+    assert.deepEqual(gestureProps.steps.not, { const: 0 });
+    const waitRule = gestureBranches[0].allOf.find(
+      (rule) => rule.if?.properties?.type?.const === 'wait',
+    );
+    assert.equal(waitRule.then.properties.waitMs.minimum, 1);
+    assert.equal(waitRule.then.properties.waitFrames.minimum, 1);
+  } finally {
+    await srv.close();
+  }
+});

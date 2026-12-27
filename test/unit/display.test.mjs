@@ -321,3 +321,22 @@ test('resolves display.shape with cli > config > rect default and rejects invali
   assert.equal(badCfg.ok, false);
   assert.match(badCfg.problem, /display\.shape/);
 });
+
+test('P1-19: a string literal containing "/*" does not swallow later #define resolution macros', () => {
+  const r = detect({
+    config: { display: { colorDepth: 16 } },
+    sourceText: 'const char *p = "/*";\n#define LCD_H_RES 320\n#define LCD_V_RES 240\n',
+  });
+  assert.equal(r.ok, true, r.problem);
+  assert.equal(r.source, 'source');
+  assert.deepEqual([r.width, r.height], [320, 240]);
+
+  // Comment markers inside strings are not comments; real comments are still stripped.
+  const r2 = detect({
+    config: { display: { colorDepth: 16 } },
+    sdkconfig: sdk16,
+    sourceText: 'const char *p = "/* LCD_H_RES 800 */";\n/* #define LCD_H_RES 800 */\n#define LCD_H_RES 320\n#define LCD_V_RES 240\n',
+  });
+  assert.equal(r2.ok, true, r2.problem);
+  assert.deepEqual([r2.width, r2.height], [320, 240]);
+});

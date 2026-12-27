@@ -8,6 +8,7 @@ import {
   applyOverrides,
   loadTemplateOptions,
   parseSdkconfig,
+  parseValue,
   translate,
   writeLvConf,
 } from '../../core/kconfig.mjs';
@@ -303,4 +304,48 @@ test('parseSdkconfig + translate keeps Windows paths as valid C strings', (t) =>
 
   assert.match(res.text, /^#define LV_ASSERT_HANDLER_INCLUDE "C:\\\\path\\\\x"$/m);
   assert.doesNotMatch(res.text, /"C:\\path\\x"/);
+});
+
+test('P1-14: applyOverrides does not swallow the next #define for value-less macros', () => {
+  const out = applyOverrides('#define LV_USE_OS\n#define LV_KEEP 1\n', { LV_USE_OS: '0' });
+  assert.equal(out, '#define LV_USE_OS 0\n#define LV_KEEP 1\n');
+
+  const withValue = applyOverrides(
+    '#define LV_USE_OS\t1\n#define LV_USE_OS_EXTRA 1\n',
+    { LV_USE_OS: '0' },
+  );
+  assert.equal(withValue, '#define LV_USE_OS 0\n#define LV_USE_OS_EXTRA 1\n');
+
+  // Both an empty macro and a valued macro in one document still replace only themselves.
+  const both = applyOverrides('#define LV_USE_OS\n#define LV_KEEP 1\n#define LV_USE_OS 1\n', { LV_USE_OS: '0' });
+  assert.equal(both, '#define LV_USE_OS 0\n#define LV_KEEP 1\n#define LV_USE_OS 0\n');
+});
+
+test('P1-15: parseValue keeps empty/whitespace values empty and rejects single-quote strings', () => {
+  assert.equal(parseValue(''), '');
+  assert.equal(parseValue('   '), '');
+  assert.equal(parseValue('\t'), '');
+  assert.equal(parseValue('"'), '"');
+  assert.equal(parseValue('""'), '');
+  assert.equal(parseValue('y'), 1);
+  assert.equal(parseValue('n'), 0);
+  assert.equal(parseValue('42'), 42);
+  assert.equal(parseValue('"a\\"b"'), 'a"b');
+});
+
+test('P1-15: parseSdkconfig strips UTF-8 BOM and translate drops empty values', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'sdkconfig');
+  write(file, '\uFEFFCONFIG_LV_USE_LABEL=y\nCONFIG_LV_USE_ARC=y\nCONFIG_LV_FOO=\n');
+
+  const map = parseSdkconfig(file);
+  assert.equal(map.get('LV_USE_LABEL'), 1);
+  assert.equal(map.get('LV_USE_ARC'), 1);
+  assert.equal(map.get('LV_FOO'), '');
+
+  const res = translate(map, null);
+  assert.match(res.text, /^#define LV_USE_LABEL 1$/m);
+  assert.match(res.text, /^#define LV_USE_ARC 1$/m);
+  assert.doesNotMatch(res.text, /^#define LV_FOO\b/m);
+  assert.deepEqual(res.droppedEmpty, ['LV_FOO']);
 });

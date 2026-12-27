@@ -138,3 +138,44 @@ test('page contract accepts int ui_page_count() without void, unnamed int, and e
   assert.equal(privRes.supported, false);
   assert.deepEqual(privRes.found, []);
 });
+
+test('P1-20: #if 0 disabled ui_page_* definitions are ignored while #else branches stay active', (t) => {
+  const dir = tempDir(t);
+  const source = writeSource(dir, 'ui.c', `
+    #if 0
+    int ui_page_count(void) { return 1; }
+    const char *ui_page_name(int index) { return "disabled"; }
+    #endif
+    #if 0
+    lv_obj_t *ui_page_show(int index, lv_obj_t *parent) { return parent; }
+    #else
+    int ui_page_count(void) { return 2; }
+    #endif
+  `);
+  const result = detectPages([source]);
+  assert.equal(result.supported, false);
+  assert.deepEqual(result.found, ['count']);
+  assert.deepEqual(result.missing, ['name', 'show']);
+  assert.equal(result.problems.length, 1);
+  assert.match(result.problems[0], /missing const char \*ui_page_name\(int index\)/);
+  assert.match(result.problems[0], /lv_obj_t \*ui_page_show\(int index, lv_obj_t \*parent\)/);
+});
+
+test('P1-20: GBK-encoded sources decode correctly and do not let trail bytes break parsing', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'ui_gbk.c');
+  // 0x81 0x5C is GBK '乗'. Decoded as UTF-8 the trail byte becomes a
+  // backslash before the newline, which would extend the // comment and
+  // swallow ui_page_name() without the GBK fallback.
+  const gbkChar = Buffer.from([0x81, 0x5c]);
+  const buf = Buffer.concat([
+    Buffer.from('int ui_page_count(void) { return 1; }\n// ', 'ascii'),
+    gbkChar,
+    Buffer.from('\nconst char *ui_page_name(int index) { return "主页"; }\nlv_obj_t *ui_page_show(int index, lv_obj_t *parent) { return NULL; }\n', 'ascii'),
+  ]);
+  fs.writeFileSync(file, buf);
+  const result = detectPages([file]);
+  assert.equal(result.supported, true, result.problems.join('; '));
+  assert.deepEqual(result.found, ['count', 'name', 'show']);
+  assert.deepEqual(result.problems, []);
+});

@@ -116,8 +116,11 @@ export function clipWarnings(compact, { tolerance = 1, limit = 20 } = {}) {
     const label = node.name ? `${node.cls} "${node.name}"` : node.cls || 'widget';
     out.push(`[clip] ${label}: ${message}`);
   };
-  const walk = (node, parent) => {
+  const walk = (node, parent, ancestorHidden) => {
     if (!isObject(node)) return;
+    // Hidden widgets and every descendant are not drawn; their geometry must
+    // not raise `[clip]` warnings (matches treeWarnings()).
+    if (ancestorHidden || node.hidden === true) return;
     const w = Number(node.w);
     const h = Number(node.h);
     const selfW = Number(node.selfW);
@@ -144,9 +147,9 @@ export function clipWarnings(compact, { tolerance = 1, limit = 20 } = {}) {
       }
     }
     const children = Array.isArray(node.children) ? node.children : [];
-    for (const child of children) walk(child, node);
+    for (const child of children) walk(child, node, false);
   };
-  walk(root, null);
+  walk(root, null, false);
   if (out.length >= limit) out.push(`[clip] ... more clipped widgets were not listed (limit ${limit})`);
   return out;
 }
@@ -240,6 +243,19 @@ function isOverlapParticipant(node) {
   return OVERLAP_SEMANTIC_TYPES.has(normalizedType(node));
 }
 
+// Non-clickable full-screen (or parent-covering) `lv_image` nodes are almost
+// always wallpapers/backgrounds; treating them as overlap participants makes
+// every sibling collide with the backdrop at 100%.
+function isBackgroundImage(node, box, parentBox, screenW, screenH) {
+  const kind = normalizedType(node);
+  if (kind !== 'image' && kind !== 'img') return false;
+  if (node.clickable === true) return false;
+  if (typeof node.text === 'string' && node.text.length > 0) return false;
+  if (screenW > 0 && screenH > 0 && box.w >= screenW && box.h >= screenH) return true;
+  if (!parentBox) return false;
+  return box.w >= parentBox.w && box.h >= parentBox.h;
+}
+
 /**
  * Full static visual & layout diagnostics over the raw widget tree.
  *
@@ -293,7 +309,7 @@ export function treeWarnings(tree, {
     return nx * nx + ny * ny > 1.0;
   };
 
-  const walk = (node, ancestorHidden, isRoot) => {
+  const walk = (node, ancestorHidden, isRoot, clipBox) => {
     if (!isObject(node)) return;
     const isHidden = ancestorHidden || node.hidden === true;
     if (isHidden) return;
@@ -332,10 +348,12 @@ export function treeWarnings(tree, {
         || node.clickable === true
         || OVERLAP_SEMANTIC_TYPES.has(kind);
       if (!isFullScreenBg && isRoundTarget) {
-        const x0 = Math.max(0, box.x0);
-        const y0 = Math.max(0, box.y0);
-        const x1 = Math.min(screenW, box.x1);
-        const y1 = Math.min(screenH, box.y1);
+        // Only the part of the widget that survives ancestor clipping (and the
+        // screen bounds) is actually painted, so test that visible rectangle.
+        const x0 = Math.max(clipBox.x0, box.x0);
+        const y0 = Math.max(clipBox.y0, box.y0);
+        const x1 = Math.min(clipBox.x1, box.x1);
+        const y1 = Math.min(clipBox.y1, box.y1);
         if (x1 > x0 && y1 > y0) {
           const corners = [];
           if (outsideRound(x0, y0)) corners.push('top-left');
@@ -355,12 +373,14 @@ export function treeWarnings(tree, {
 
     const children = Array.isArray(node.children) ? node.children : [];
     if (!COMPOSITE_PARENTS.has(kind) && children.length > 1) {
+      const parentBox = nodeBox(node);
       const candidates = [];
       for (const child of children) {
         if (!isObject(child) || child.hidden === true) continue;
         if (!isOverlapParticipant(child)) continue;
         const cbox = nodeBox(child);
         if (!cbox || !isBoxOnScreen(cbox, rootBox)) continue;
+        if (isBackgroundImage(child, cbox, parentBox, screenW, screenH)) continue;
         candidates.push({ node: child, box: cbox });
       }
       for (let i = 0; i < candidates.length; i++) {
@@ -386,10 +406,24 @@ export function treeWarnings(tree, {
       }
     }
 
-    for (const child of children) walk(child, false, false);
+    // Containers clip children unless they explicitly let content overflow.
+    // Intersect progressively so scroll viewports and nested wrappers narrow
+    // the visible rectangle passed down the tree.
+    let childClip = clipBox;
+    if (node.overflow !== true && box) {
+      const cx0 = Math.max(clipBox.x0, box.x0);
+      const cy0 = Math.max(clipBox.y0, box.y0);
+      const cx1 = Math.min(clipBox.x1, box.x1);
+      const cy1 = Math.min(clipBox.y1, box.y1);
+      childClip = cx1 > cx0 && cy1 > cy0
+        ? { x0: cx0, y0: cy0, x1: cx1, y1: cy1 }
+        : { x0: 0, y0: 0, x1: 0, y1: 0 };
+    }
+
+    for (const child of children) walk(child, false, false, childClip);
   };
 
-  walk(root, false, true);
+  walk(root, false, true, { x0: 0, y0: 0, x1: screenW, y1: screenH });
 
   const duplicates = [];
   for (const name of [...nameCounts.keys()].sort()) {

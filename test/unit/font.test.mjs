@@ -473,6 +473,24 @@ test('collectUiCharacters strips comments so stray quotes in comments do not des
   assert.ok(!result.chars.includes('废'));
 });
 
+test('P1-18: collectUiCharacters skips char literals so a quote character cannot desync strings', () => {
+  const { uiDir } = fixture();
+  fs.writeFileSync(path.join(uiDir, 'screen.c'), [
+    'void f(char c, char q) {',
+    `    if (c == '"' || q == '\\\\' || c == '\\'') { return; }`,
+    '    if (c == \'"\') { return; }',
+    '    lv_label_set_text(lv_label_create(NULL), "温度");',
+    '}',
+    '',
+  ].join('\n'), 'utf8');
+  const result = collectUiCharacters(uiDir);
+  assert.ok(result.chars.includes('温'), JSON.stringify(result.chars));
+  assert.ok(result.chars.includes('度'), JSON.stringify(result.chars));
+  for (const junk of ['{', '}', ';', '=', 'r', 'e', 't', 'u', 'n', 's', '*']) {
+    assert.ok(!result.chars.includes(junk), `C code char ${JSON.stringify(junk)} leaked into charset`);
+  }
+});
+
 test('fontAdd failure leaves existing font files, theme, CMakeLists and config intact', () => {
   const { root, uiDir, ctx } = fixture();
   const okRun = (args) => {

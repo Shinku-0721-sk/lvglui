@@ -20,7 +20,7 @@ import { FRAME_MS, MAX_TAPS, MAX_WAIT_MS } from '../core/taps.mjs';
 import { ENC_ACTIONS, KEY_NAMES, MAX_ENC_STEPS, MAX_STEPS, MAX_TOTAL_MS } from '../core/gestures.mjs';
 import { buildInteractiveTree, readTree } from '../core/tree.mjs';
 import { MAX_EXPECTATIONS, evaluateExpectations, validateExpectations } from '../core/stepdiff.mjs';
-import { fontAddWithChanges, fontOff, fontStatus } from '../core/font.mjs';
+import { fontAddWithChanges, fontOff, fontStatus, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../core/font.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { validateMockObject } from '../core/mock.mjs';
@@ -161,6 +161,7 @@ const MOCK_FILE_ARG = {
 };
 
 const GESTURE_DURATION_MAX_FRAMES = MAX_TOTAL_MS / FRAME_MS;
+const FRAMES_MAX = 10000;
 const TREE_MODES = ['compact', 'interactive', 'none'];
 
 const EXPECT_ARG = {
@@ -257,7 +258,13 @@ const GESTURES_ARG = {
           percent: { type: 'integer', minimum: 0, maximum: 100 },
           key: { type: 'string', enum: KEY_NAMES },
           action: { type: 'string', enum: ENC_ACTIONS },
-          steps: { type: 'integer', minimum: -MAX_ENC_STEPS, maximum: MAX_ENC_STEPS },
+          steps: {
+            type: 'integer',
+            minimum: -MAX_ENC_STEPS,
+            maximum: MAX_ENC_STEPS,
+            not: { const: 0 },
+            description: `enc action=turn 的步数，非零整数（-${MAX_ENC_STEPS}..${MAX_ENC_STEPS}）`,
+          },
           x: { type: 'integer', minimum: 0 },
           y: { type: 'integer', minimum: 0 },
           x1: { type: 'integer', minimum: 0 },
@@ -299,7 +306,13 @@ const GESTURES_ARG = {
           },
           {
             if: { properties: { type: { const: 'wait' } }, required: ['type'] },
-            then: { anyOf: [{ required: ['waitMs'] }, { required: ['waitFrames'] }] },
+            then: {
+              anyOf: [{ required: ['waitMs'] }, { required: ['waitFrames'] }],
+              properties: {
+                waitMs: { minimum: 1 },
+                waitFrames: { minimum: 1 },
+              },
+            },
           },
           {
             if: { properties: { type: { const: 'key' } }, required: ['type'] },
@@ -359,7 +372,12 @@ const TOOLS = [
         width: WIDTH_ARG,
         height: HEIGHT_ARG,
         shape: SHAPE_ARG,
-        frames: { type: 'number', description: '截图前跑几帧（默认 12 × 33ms）' },
+        frames: {
+          type: 'integer',
+          minimum: 1,
+          maximum: FRAMES_MAX,
+          description: `截图前跑几帧（1..${FRAMES_MAX}，默认 12 × 33ms）`,
+        },
         seed: {
           type: 'integer',
           minimum: 0,
@@ -421,7 +439,9 @@ const TOOLS = [
           description: '可选：当 expect 断言或 maxHeapPct 预算失败时自动保存失败现场剧本（不能与 allPages 同用）',
         },
         maxHeapPct: {
-          type: 'number',
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
           description: 'LVGL 堆使用率上限（1-100）；超过时返回 budget.exceeded=true，应先优化界面',
         },
       },
@@ -459,7 +479,12 @@ const TOOLS = [
         action: { type: 'string', enum: ['add', 'off', 'status'], description: 'add / off / status' },
         project: PROJECT_ARG,
         preset: { type: 'string', description: '字体预设，当前仅 noto-sans-sc（默认）' },
-        size: { type: 'number', description: '字号 8-64，默认 16' },
+        size: {
+          type: 'integer',
+          minimum: FONT_SIZE_MIN,
+          maximum: FONT_SIZE_MAX,
+          description: `字号 ${FONT_SIZE_MIN}-${FONT_SIZE_MAX}，默认 16`,
+        },
         dynamic: {
           type: 'string',
           enum: ['labels', 'common', 'freetype'],
@@ -497,7 +522,12 @@ const TOOLS = [
         },
         branchMock: MOCK_ARG,
         expect: EXPECT_ARG,
-        maxHeapPct: { type: 'number', description: 'LVGL 堆使用率上限（1-100）' },
+        maxHeapPct: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description: 'LVGL 堆使用率上限（1-100）',
+        },
         verify: { type: 'boolean', description: '严格校验指纹匹配时的像素 SHA-256、虚拟时间、断言与堆预算' },
         saveAs: { type: 'string', minLength: 1, description: '可选：将本次重放/分叉结果保存为新剧本' },
         includeImage: { type: 'boolean', description: '是否附带 base64 PNG 图片块（默认 true）' },
@@ -596,8 +626,6 @@ function resolveToolchain(ctx) {
   }
 }
 
-const FRAMES_MAX = 10000;
-
 // Map render_ui arguments to renderProject options. Omitted `rebuild` uses the
 // smart Fast Skip default; explicit `true` forces buildHost; `false` skips it.
 export function renderToolOptions(args = {}) {
@@ -631,6 +659,13 @@ export async function callTool(name, args = {}, serverOptions = {}) {
   const unknownKeys = Object.keys(args).filter((key) => !Object.prototype.hasOwnProperty.call(props, key));
   if (unknownKeys.length > 0) {
     return errorResult(`${name} 包含未知参数: ${unknownKeys.join(', ')}`);
+  }
+  // Boolean parameters must be real booleans: `{ stop: "true" }` used to slip
+  // through `=== true` and fall through to opening a new preview window.
+  for (const [key, schema] of Object.entries(props)) {
+    if (schema?.type === 'boolean' && args[key] !== undefined && typeof args[key] !== 'boolean') {
+      return errorResult(`${key} 必须是 boolean（true 或 false），收到 ${JSON.stringify(args[key])}`);
+    }
   }
   for (const dim of ['width', 'height']) {
     if (Object.prototype.hasOwnProperty.call(props, dim) && args[dim] !== undefined) {
@@ -729,6 +764,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     }
     if (args.treeMode !== undefined && !TREE_MODES.includes(args.treeMode)) {
       return errorResult(`treeMode 必须是 ${TREE_MODES.join(' | ')} 之一`);
+    }
+    if (args.allPages === true && args.page !== undefined) {
+      return errorResult('allPages 与 page 不能同时使用；请去掉 page 渲染全部页，或去掉 allPages 只渲染单页');
     }
     if (args.taps !== undefined && args.gestures !== undefined) {
       return toolResult(

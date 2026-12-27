@@ -216,6 +216,84 @@ export function stripCComments(src) {
   return stripCCommentsAndStrings(src, { keepStrings: true });
 }
 
+const PREPROCESSOR_LINE_RE = /^[ \t]*#[ \t]*([A-Za-z_][A-Za-z0-9_]*)(.*)$/;
+
+/**
+ * Blank lines inside definitely-inactive `#if 0` branches of a comment and
+ * string stripped C source. Nested `#if`/`#ifdef`/`#ifndef` frames are tracked
+ * with `#else`/`#elif`/`#endif`; only the `#if 0` branch is removed, while an
+ * `#else` or non-zero `#elif` branch stays intact. Every stripped character is
+ * replaced with an ASCII space and `\r`/`\n` are preserved, so offsets and line
+ * numbers remain 1:1 with the original source.
+ *
+ * @param {string} clean output of `stripCCommentsAndStrings`
+ * @returns {string}
+ */
+export function stripDisabledConditionalBlocks(clean) {
+  const src = String(clean ?? '');
+  const stack = [];
+  const isDisabled = () => stack.length > 0 && stack[stack.length - 1].disabled;
+  let out = '';
+  let pos = 0;
+  const len = src.length;
+
+  while (pos < len) {
+    let end = src.indexOf('\n', pos);
+    const hasNewline = end !== -1;
+    if (end === -1) end = len;
+    const rawLine = src.slice(pos, end);
+    const directive = PREPROCESSOR_LINE_RE.exec(rawLine);
+    let blank = false;
+
+    if (directive) {
+      const keyword = directive[1];
+      const rest = directive[2].trim();
+      const parentDisabled = isDisabled();
+      if (keyword === 'if' || keyword === 'ifdef' || keyword === 'ifndef') {
+        const zeroBranch = keyword === 'if' && rest === '0';
+        stack.push({
+          kind: zeroBranch ? 'if0' : 'other',
+          parentDisabled,
+          disabled: parentDisabled || zeroBranch,
+          sawActive: false,
+        });
+      } else if (keyword === 'elif') {
+        const top = stack[stack.length - 1];
+        if (top && !top.parentDisabled) {
+          if (top.kind === 'if0' && !top.sawActive) {
+            if (rest === '0') {
+              top.disabled = true;
+            } else {
+              top.disabled = false;
+              top.sawActive = true;
+            }
+          } else {
+            top.disabled = false;
+            top.sawActive = true;
+          }
+        }
+      } else if (keyword === 'else') {
+        const top = stack[stack.length - 1];
+        if (top && !top.parentDisabled) {
+          top.disabled = false;
+          top.sawActive = true;
+        }
+      } else if (keyword === 'endif') {
+        stack.pop();
+      }
+      // Structural directive lines stay in place; only branch content is blanked.
+    } else {
+      blank = isDisabled();
+    }
+
+    out += blank ? rawLine.replace(/[^\r\n]/g, ' ') : rawLine;
+    if (hasNewline) out += '\n';
+    pos = hasNewline ? end + 1 : len;
+  }
+
+  return out;
+}
+
 /**
  * Strip CMake `#` line comments without touching `#` inside double-quoted
  * strings. Optionally blank double-quoted string contents as well.
@@ -449,7 +527,11 @@ function findParamClose(clean, openParen) {
 
 function scanCFunctions(src, kind, options = {}) {
   const input = String(src ?? '');
-  const clean = stripCCommentsAndStrings(input, { keepStrings: false });
+  // Strip comments/strings first so `#if 0` text inside literals is ignored,
+  // then blank inactive conditional branches before scanning signatures.
+  const clean = stripDisabledConditionalBlocks(
+    stripCCommentsAndStrings(input, { keepStrings: false }),
+  );
   const terminator = kind === 'definition' ? '{' : ';';
   const namePattern = options?.namePattern instanceof RegExp
     ? options.namePattern
@@ -516,7 +598,7 @@ function scanCFunctions(src, kind, options = {}) {
 /**
  * Scan C function definitions (headers followed by `{ ... }`), excluding
  * control-flow keywords (`if`, `while`, `for`, `switch`, `else`, `return`,
- * etc.) and ignoring comments and string literals.
+ * etc.) and ignoring comments, string literals, and `#if 0` disabled blocks.
  *
  * @param {string} src
  * @param {{name?: string, namePattern?: RegExp}} [options]

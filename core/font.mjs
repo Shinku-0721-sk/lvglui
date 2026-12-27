@@ -114,6 +114,64 @@ function walkCFiles(dir, out, depth = 0) {
   }
 }
 
+// Extract the raw contents of double-quoted string literals from C source that
+// already had comments stripped. Character literals ('a', '\'', '"', '\\') are
+// skipped as a unit: a quote inside `'"'` must never pair with the next string.
+function extractCStringLiterals(source) {
+  const literals = [];
+  const text = String(source ?? '');
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const ch = text[i];
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        const c = text[i];
+        if (c === '\\' && i + 1 < len) {
+          const next = text[i + 1];
+          if (next === '\r' && text[i + 2] === '\n') i += 3;
+          else i += 2;
+          continue;
+        }
+        if (c === '\n' || c === '\r') {
+          i += 1;
+          break;
+        }
+        i += 1;
+        if (c === "'") break;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      let raw = '';
+      while (i < len) {
+        const c = text[i];
+        if (c === '\\' && i + 1 < len) {
+          const next = text[i + 1];
+          if (next === '\r' && text[i + 2] === '\n') { i += 3; continue; }
+          if (next === '\n' || next === '\r') { i += 2; continue; }
+          raw += `\\${next}`;
+          i += 2;
+          continue;
+        }
+        if (c === '\n' || c === '\r') {
+          i += 1;
+          break;
+        }
+        i += 1;
+        if (c === '"') break;
+        raw += c;
+      }
+      literals.push(raw);
+      continue;
+    }
+    i += 1;
+  }
+  return literals;
+}
+
 /**
  * Collect the characters that appear in C string literals under the UI dir.
  * C comments (`//` and `/* ... *\/`) are stripped first so stray quotes or
@@ -136,8 +194,8 @@ export function collectUiCharacters(uiDir) {
       continue;
     }
     const stripped = stripCComments(source);
-    for (const match of stripped.matchAll(/"((?:\\.|[^"\\])*)"/g)) {
-      for (const ch of decodeCString(match[1])) {
+    for (const literal of extractCStringLiterals(stripped)) {
+      for (const ch of decodeCString(literal)) {
         const cp = ch.codePointAt(0);
         if (cp === undefined || cp < 0x20 || cp === 0x7f) continue;
         chars.add(ch);

@@ -3,7 +3,10 @@
 // Precedence is cli > config.display > sdkconfig > sourceText. There is no
 // 240x320 default: when no source yields a complete pair the caller gets a
 // problem naming the inputs to set instead. Pure function: no filesystem
-// access, no imports; `root` is only used in diagnostics.
+// access; the only import is the pure C comment stripper from cscan.mjs.
+// `root` is only used in diagnostics.
+
+import { stripCComments } from './cscan.mjs';
 
 const RESOLUTION_FAMILIES = [
   { width: 'LV_DISPLAY_DEFAULT_WIDTH', height: 'LV_DISPLAY_DEFAULT_HEIGHT' },
@@ -68,41 +71,6 @@ function sdkPresent(value) {
   return isGiven(value) && value !== '' && String(value) !== '0';
 }
 
-// Replace // and /* */ comments with whitespace, preserving newlines so line
-// numbers and "#define" line starts survive. Strings are not special-cased:
-// only #define lines matter here and their values are decimal integers.
-function stripComments(text) {
-  let out = '';
-  let inBlock = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (inBlock) {
-      if (ch === '*' && next === '/') {
-        inBlock = false;
-        i += 1;
-      } else if (ch === '\n') {
-        out += '\n';
-      } else {
-        out += ' ';
-      }
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      inBlock = true;
-      i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < text.length && text[i] !== '\n') i += 1;
-      if (i < text.length) out += '\n';
-      continue;
-    }
-    out += ch;
-  }
-  return out;
-}
-
 /**
  * Parse display size macros from concatenated C source text. Pure: the caller
  * reads the files. Only `#define NAME <decimal>` lines count; commented-out
@@ -115,7 +83,9 @@ function stripComments(text) {
 function parseSourceText(sourceText) {
   const text = typeof sourceText === 'string' ? sourceText : '';
   const defines = new Map();
-  for (const line of stripComments(text).split('\n')) {
+  // stripCComments keeps string/char literals intact, so a string like "/*"
+  // cannot swallow the following #define lines.
+  for (const line of stripCComments(text).split('\n')) {
     const match = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+)$/.exec(line);
     if (!match) continue;
     const name = match[1];

@@ -386,11 +386,12 @@ function lastResultLine(stdout) {
 }
 
 // Parse the `scroll <target|-> <x> <y>` line shot.exe prints after --scroll.
-function scrollInfo(stdout) {
-  const line = String(stdout ?? '')
+// Match from the end (like lastResultLine) so UI debug prints cannot hijack it.
+export function scrollInfo(stdout) {
+  const lines = String(stdout ?? '')
     .split(/\r?\n/)
-    .map((value) => value.trim())
-    .find((value) => /^scroll\s/.test(value));
+    .map((value) => value.trim());
+  const line = [...lines].reverse().find((value) => /^scroll\s/.test(value));
   if (!line) return null;
   const [, target, xText, yText] = line.split(/\s+/);
   const x = Number(xText);
@@ -428,10 +429,12 @@ function memorySummary(info) {
 }
 
 export function memInfo(stdout) {
-  const line = String(stdout ?? '')
+  const lines = String(stdout ?? '')
     .split(/\r?\n/)
-    .map((value) => value.trim())
-    .find((value) => /^mem\s/.test(value));
+    .map((value) => value.trim());
+  // Last matching line wins: shot.exe prints its own line after the frames, so
+  // an earlier `printf("mem ...")` from the UI must not hijack the heap budget.
+  const line = [...lines].reverse().find((value) => /^mem\s/.test(value));
   if (!line) return null;
   const fields = {};
   for (const token of line.split(/\s+/).slice(1)) {

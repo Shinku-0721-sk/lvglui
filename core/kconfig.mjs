@@ -52,7 +52,9 @@ export const DEFAULT_OVERRIDES = {
 
 export function parseSdkconfig(file) {
   const map = new Map();
-  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+  // Strip a leading UTF-8 BOM so the first CONFIG_* line still matches ^CONFIG_.
+  const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  for (const line of text.split(/\r?\n/)) {
     let m = line.match(SET_RE);
     if (m) { map.set(m[1], parseValue(m[2])); continue; }
     m = line.match(UNSET_RE);
@@ -62,11 +64,15 @@ export function parseSdkconfig(file) {
 }
 
 export function parseValue(raw) {
+  if (raw === '') return '';
   if (raw === 'y') return 1;
   if (raw === 'n') return 0;
-  if (raw.startsWith('"') && raw.endsWith('"')) {
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
     return raw.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
   }
+  // Number('') and Number('   ') are 0; an empty value must stay '' so
+  // translate() drops it instead of emitting `#define LV_FOO 0`.
+  if (raw.trim() === '') return '';
   const n = Number(raw);
   return Number.isFinite(n) ? n : raw;
 }
@@ -155,11 +161,11 @@ export function applyOverrides(text, overrides = {}) {
 
   for (const [key, value] of Object.entries(overrides)) {
     const escaped = escapeRegExp(key);
-    if (new RegExp(`^#define\\s+${escaped}\\s+.*$`, 'm').test(out)) {
-      out = out.replace(
-        new RegExp(`^#define\\s+${escaped}\\s+.*$`, 'gm'),
-        () => `#define ${key} ${value}`,
-      );
+    // Horizontal whitespace only: `\s+` would match a newline and swallow the
+    // following `#define` line when the overridden macro has no value.
+    const pattern = `^#define[ \\t]+${escaped}(?:[ \\t]+.*)?$`;
+    if (new RegExp(pattern, 'm').test(out)) {
+      out = out.replace(new RegExp(pattern, 'gm'), () => `#define ${key} ${value}`);
     } else {
       missing.push([key, value]);
     }

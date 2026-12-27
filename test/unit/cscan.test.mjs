@@ -11,6 +11,7 @@ import {
   stripCComments,
   stripCCommentsAndStrings,
   stripCMakeComments,
+  stripDisabledConditionalBlocks,
 } from '../../core/cscan.mjs';
 
 function assertOffsetInvariant(src, cleaned) {
@@ -201,4 +202,64 @@ test('cscan handles leading UTF-8 BOM with 1:1 offset alignment for C and CMake'
   assert.ok(kw);
   assert.equal(cmakeSrc.slice(kw.index, kw.index + 4), 'SRCS');
   assert.equal(lineAtOffset(cmakeSrc, kw.index), 1);
+});
+
+test('P1-20: scanCFunctionDefinitions skips #if 0 blocks, keeps #else/#elif branches and preserves offsets', () => {
+  const src = [
+    '#if 0',
+    'int ui_port_disabled(void) { return 1; }',
+    '#if 1',
+    'int ui_port_nested_disabled(void) { return 2; }',
+    '#else',
+    'int ui_port_nested_disabled2(void) { return 3; }',
+    '#endif',
+    '#else',
+    'int ui_port_active_else(void) { return 4; }',
+    '#endif',
+    '#if 0',
+    'int ui_port_disabled_elif(void) { return 5; }',
+    '#elif 1',
+    'int ui_port_active_elif(void) { return 6; }',
+    '#endif',
+    '#ifdef FEATURE',
+    'int ui_port_unknown_ifdef(void) { return 7; }',
+    '#if 0',
+    'int ui_port_disabled_in_ifdef(void) { return 8; }',
+    '#endif',
+    '#endif',
+    '',
+  ].join('\n');
+
+  const defs = scanCFunctionDefinitions(src, { namePattern: /^ui_port_/ });
+  assert.deepEqual(
+    defs.map((d) => d.name),
+    ['ui_port_active_else', 'ui_port_active_elif', 'ui_port_unknown_ifdef'],
+  );
+  assert.deepEqual(defs.map((d) => d.line), [9, 14, 17]);
+  for (const def of defs) {
+    assert.equal(src[def.open], '{');
+    assert.equal(src[def.close], '}');
+    assert.ok(def.headerStart < def.nameStart && def.nameStart < def.open);
+  }
+
+  const masked = stripDisabledConditionalBlocks(stripCCommentsAndStrings(src));
+  assertOffsetInvariant(src, masked);
+  assert.doesNotMatch(masked, /ui_port_disabled|ui_port_nested_disabled/);
+  assert.match(masked, /ui_port_active_else/);
+  assert.match(masked, /ui_port_active_elif/);
+  assert.match(masked, /ui_port_unknown_ifdef/);
+
+  // `#if 0` text inside string literals or comments is not a directive.
+  const literal = [
+    'const char *s = "line1',
+    '#if 0',
+    'line3";',
+    '/* #if 0 */',
+    'int ui_port_after_string(void) { return 9; }',
+    'int ui_port_after_comment(void) { return 10; }',
+    '',
+  ].join('\n');
+  const literalDefs = scanCFunctionDefinitions(literal, { namePattern: /^ui_port_/ });
+  assert.deepEqual(literalDefs.map((d) => d.name), ['ui_port_after_string', 'ui_port_after_comment']);
+  assert.deepEqual(literalDefs.map((d) => d.line), [5, 6]);
 });

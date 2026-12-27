@@ -13,7 +13,7 @@
 // defines only some of them gets a precise problem list instead of a link
 // error at build time.
 
-import fs from 'node:fs';
+import { readText } from './fsutil.mjs';
 import { scanCFunctionDefinitions, stripCCommentsAndStrings } from './cscan.mjs';
 
 function normalizeType(text) {
@@ -70,7 +70,13 @@ export function detectPages(sources) {
 
   for (const file of files) {
     try {
-      const source = fs.readFileSync(file, 'utf8');
+      // readText decodes UTF-8 and falls back to GBK, so Chinese comments in
+      // GBK sources cannot corrupt string/comment scanning.
+      const source = readText(file);
+      if (source === null) {
+        problems.push(`cannot read ${file}: file not found`);
+        continue;
+      }
       for (const def of scanCFunctionDefinitions(source, { namePattern: /^ui_page_(?:count|name|show)$/ })) {
         defs.push(def);
       }

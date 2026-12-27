@@ -122,6 +122,53 @@ const KNOWN_FLAGS = new Set([
   'help',
 ]);
 
+// Non-enumerable carrier for parseArgs() errors so validationProblem() can
+// reject them without polluting the public flags object.
+const PARSE_ERRORS = Symbol('parseErrors');
+
+function flagLabel(key) {
+  return `--${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+}
+
+// Single-valued string flags: when present they must be non-empty strings.
+// Numeric flags go through NUMBER_FLAGS and repeatable flags are validated by
+// their own parsers.
+const STRING_VALUE_FLAGS = new Set([
+  'project', 'shape', 'out', 'preset', 'chars', 'name', 'font', 'dynamic',
+  'fsPath', 'freetypeDir', 'page', 'scroll', 'mockFile', 'save', 'saveOnFail',
+  'branchMock', 'url', 'sha256', 'dir',
+]);
+const BOOLEAN_FLAGS = new Set([
+  'json', 'yes', 'force', 'noBuild', 'rebuild', 'forceBuild', 'noRender',
+  'topmost', 'stop', 'verify', 'list', 'allPages', 'dryRun', 'help',
+]);
+
+// Per-command allowlist of flags that the command actually reads. Anything
+// else is rejected instead of being silently ignored (e.g. `init --dry-run`
+// must never create files, `watch --no-build` must not pretend to skip builds).
+const COMMON_FLAGS = ['project', 'help'];
+export const COMMAND_ALLOWED_FLAGS = {
+  render: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'noBuild', 'rebuild', 'forceBuild', 'page', 'allPages', 'scroll', 'tap', 'gesture', 'maxHeapPct', 'mock', 'mockFile', 'save', 'saveOnFail', 'expect'],
+  replay: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'out', 'noBuild', 'verify', 'list', 'toStep', 'branchGesture', 'branchMock', 'save', 'expect', 'maxHeapPct'],
+  scenes: [...COMMON_FLAGS, 'json', 'width', 'height'],
+  build: [...COMMON_FLAGS, 'json', 'width', 'height'],
+  watch: [...COMMON_FLAGS, 'width', 'height', 'frames', 'out'],
+  serve: [...COMMON_FLAGS, 'width', 'height', 'frames', 'out', 'noBuild', 'port'],
+  preview: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'stop', 'topmost', 'page', 'mock', 'mockFile'],
+  init: [...COMMON_FLAGS, 'width', 'height', 'shape', 'force', 'noRender', 'frames', 'out'],
+  new: [...COMMON_FLAGS, 'json', 'dryRun'],
+  doctor: [...COMMON_FLAGS, 'json', 'width', 'height'],
+  'font add': [...COMMON_FLAGS, 'json', 'width', 'height', 'font', 'preset', 'size', 'chars', 'name', 'dynamic', 'fsPath', 'freetypeDir'],
+  'font off': [...COMMON_FLAGS, 'json', 'width', 'height'],
+  'font status': [...COMMON_FLAGS, 'json', 'width', 'height'],
+  setup: [...COMMON_FLAGS, 'json', 'yes', 'force', 'dryRun', 'url', 'sha256', 'dir'],
+  'dsh install': [...COMMON_FLAGS, 'json'],
+  help: [...COMMON_FLAGS],
+};
+const COMMAND_ALLOWED_FLAG_SETS = new Map(
+  Object.entries(COMMAND_ALLOWED_FLAGS).map(([command, list]) => [command, new Set(list)]),
+);
+
 const FRAMES_MAX = 10000;
 const PORT_MAX = 65535;
 
@@ -218,6 +265,7 @@ function camelCase(key) {
 export function parseArgs(argv = []) {
   const flags = {};
   const positionals = [];
+  const errors = [];
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -259,6 +307,10 @@ export function parseArgs(argv = []) {
         : NUMBER_FLAGS.has(key)
           ? Number(value)
           : value;
+    } else if (inline !== undefined && KNOWN_FLAGS.has(name)) {
+      // Boolean flags never take inline values: `--json=false` used to become
+      // the truthy string "false" and silently invert the option.
+      errors.push(`${flagLabel(key)} does not take a value`);
     } else {
       flags[name] = value === undefined ? true : value;
     }
@@ -287,7 +339,18 @@ export function parseArgs(argv = []) {
   }
   if (flags.help === true) command = 'help';
 
-  return { command, flags, positionals };
+  Object.defineProperty(flags, PARSE_ERRORS, {
+    value: errors,
+    enumerable: false,
+    configurable: false,
+  });
+  const result = { command, flags, positionals };
+  Object.defineProperty(result, 'errors', {
+    value: errors,
+    enumerable: false,
+    configurable: false,
+  });
+  return result;
 }
 
 function writeJson(value) {
@@ -502,11 +565,20 @@ function parseStrictNonNegInt(raw, label) {
 
 export function validationProblem(command, flags, positionals) {
   if (!COMMANDS.has(command)) return `未知命令: ${command}`;
+  const parseErrors = flags && typeof flags === 'object' ? flags[PARSE_ERRORS] : null;
+  if (Array.isArray(parseErrors) && parseErrors.length > 0) return parseErrors[0];
+  if (flags && typeof flags === 'object') {
+    for (const key of BOOLEAN_FLAGS) {
+      if (flags[key] !== undefined && typeof flags[key] !== 'boolean') {
+        return `${flagLabel(key)} does not take a value`;
+      }
+    }
+  }
   if (command === 'help') return null;
 
   for (const key of Object.keys(flags)) {
     if (key === 'interactions' && Array.isArray(flags.interactions)) continue;
-    if (!KNOWN_FLAGS.has(key)) return `未知选项: --${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    if (!KNOWN_FLAGS.has(key)) return `未知选项: ${flagLabel(key)}`;
   }
   if (command === 'new') {
     if (positionals.length === 0) return 'new 需要一个页名: lvglui new <name>';
@@ -540,6 +612,9 @@ export function validationProblem(command, flags, positionals) {
   if (command === 'font add') {
     if (flags.font !== undefined && flags.preset !== undefined) {
       return '--font 与 --preset 不能同时使用';
+    }
+    if (positionals.length > 0 && flags.preset !== undefined) {
+      return '字体路径与 --preset 不能同时使用';
     }
     if (flags.size !== undefined
       && (!Number.isInteger(flags.size) || flags.size < FONT_SIZE_MIN || flags.size > FONT_SIZE_MAX)) {
@@ -732,6 +807,20 @@ export function validationProblem(command, flags, positionals) {
   }
   if (flags.dir !== undefined && (typeof flags.dir !== 'string' || flags.dir.trim() === '')) {
     return '--dir 需要一个目标目录路径';
+  }
+  const allowed = COMMAND_ALLOWED_FLAG_SETS.get(command);
+  if (allowed) {
+    for (const key of Object.keys(flags)) {
+      if (key === 'interactions' && Array.isArray(flags.interactions)) continue;
+      if (!allowed.has(key)) return `${flagLabel(key)} 不适用于 ${command}`;
+    }
+  }
+  for (const key of STRING_VALUE_FLAGS) {
+    const value = flags[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || value.trim() === '') {
+      return `${flagLabel(key)} 需要一个非空字符串值`;
+    }
   }
   return null;
 }
@@ -1458,6 +1547,13 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const { command, flags, positionals } = parseArgs(argv);
+  const parseErrors = flags[PARSE_ERRORS];
+  if (Array.isArray(parseErrors) && parseErrors.length > 0) {
+    console.error(`[lvglui] ${parseErrors[0]}`);
+    console.error(USAGE);
+    process.exitCode = 2;
+    return 2;
+  }
 
   if (command === 'help') {
     console.log(USAGE);

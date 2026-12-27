@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { memInfo, renderProject } from '../../core/render.mjs';
+import { memInfo, renderProject, scrollInfo } from '../../core/render.mjs';
 
 const TOOL_DIR = path.resolve(import.meta.dirname, '../..');
 
@@ -149,4 +149,28 @@ test('memInfo reads the line shot.exe prints after the frames', () => {
 test('memInfo summary derives the percentage when used_pct is absent', () => {
   const parsed = memInfo('mem total=65536 free=32768\n');
   assert.equal(parsed.summary, 'LVGL heap 64.0 KB: 50% used (32.0 KB), 32.0 KB free');
+});
+
+test('P1-30: memInfo takes the last mem line so UI printf cannot spoof heap stats', () => {
+  const parsed = memInfo([
+    'mem total=100 free=1 used_pct=99',
+    'mem total=65536 free=32768 max_used=40000 used_cnt=10 used_pct=50 frag_pct=2',
+    '',
+  ].join('\n'));
+  assert.equal(parsed.total, 65536);
+  assert.equal(parsed.free, 32768);
+  assert.equal(parsed.maxUsed, 40000);
+  assert.equal(parsed.usedPct, 50);
+  assert.equal(parsed.fragPct, 2);
+});
+
+test('P1-30: scrollInfo takes the last scroll line so UI printf cannot spoof scroll state', () => {
+  const parsed = scrollInfo([
+    'scroll fake_target 9 99',
+    'scroll list 0 120',
+    '',
+  ].join('\n'));
+  assert.deepEqual(parsed, { target: 'list', x: 0, y: 120 });
+  assert.deepEqual(scrollInfo('scroll - 12 34\n'), { target: null, x: 12, y: 34 });
+  assert.equal(scrollInfo('mem total=1\n'), null);
 });
