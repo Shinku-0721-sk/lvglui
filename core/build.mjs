@@ -845,7 +845,7 @@ export function buildHost(ctx, options = {}) {
         freetypeDir: baseValues.freetypeDir,
       }, {
         env,
-        compilerEnv: snapshot ? snapshot.env : env,
+        compilerEnv: snapshot ? mergeEnv(env, snapshot.env) : env,
       });
       if (keyResult) {
         cacheKey = keyResult.key;

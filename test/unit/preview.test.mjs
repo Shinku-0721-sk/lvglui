@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LAUNCHER_SOURCES, previewArgs, previewProject } from '../../core/preview.mjs';
+import { LAUNCHER_SOURCES, previewArgs, previewPidPath, previewProject, stopPreview } from '../../core/preview.mjs';
 
 // Absolute paths on purpose: previewArgs must pass project/UI paths through
 // unchanged and never reconstruct them from the executable location.
@@ -311,6 +311,34 @@ test('previewProject triggers ui.dll rebuild when ui.dll is missing or stale (P0
     assert.equal(fresh.error?.stage, 'spawn');
     assert.equal(fs.existsSync(path.join(buildDir, 'build.log')), false);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-7: stopPreview rejects non-positive or malformed pid without calling process.kill', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-preview-pid-'));
+  const buildDir = path.join(dir, 'build');
+  fs.mkdirSync(buildDir, { recursive: true });
+  const ctx = projectCtx({ root: dir, buildDir });
+  const pidFile = previewPidPath(ctx);
+  const origKill = process.kill;
+  const killed = [];
+  process.kill = (pid, sig) => {
+    killed.push({ pid, sig });
+    throw new Error('process.kill must not be called for invalid pid');
+  };
+  try {
+    for (const bad of [0, -1, -42, 1.5, '123', null]) {
+      fs.writeFileSync(pidFile, JSON.stringify({ pid: bad }), 'utf8');
+      const res = stopPreview(ctx, { platform: 'linux' });
+      assert.equal(res.ok, true, String(bad));
+      assert.equal(res.stopped, false, String(bad));
+      assert.equal(res.pid, null, String(bad));
+      assert.equal(fs.existsSync(pidFile), false, `pid file must be removed for ${String(bad)}`);
+    }
+    assert.deepEqual(killed, []);
+  } finally {
+    process.kill = origKill;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

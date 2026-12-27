@@ -161,27 +161,139 @@ function isTarGzArchive(filePath) {
   return lower.endsWith('.tar.gz') || lower.endsWith('.tgz');
 }
 
-function validateArchiveEntries(stdout) {
+function validateSingleArchivePath(entry) {
+  if (entry.startsWith('/') || entry.startsWith('\\')) {
+    return { ok: false, reason: `不安全的绝对路径条目: ${entry}` };
+  }
+  if (/^[A-Za-z]:/.test(entry)) {
+    return { ok: false, reason: `不安全的盘符路径条目: ${entry}` };
+  }
+  if (entry.split(/[\\/]+/).includes('..')) {
+    return { ok: false, reason: `不安全的上级目录逃逸条目: ${entry}` };
+  }
+  return { ok: true };
+}
+
+export function validateArchiveEntries(stdout) {
   const lines = String(stdout ?? '').split(/\r?\n/);
   const entries = [];
   for (const raw of lines) {
     const entry = raw.trim();
     if (!entry) continue;
     entries.push(entry);
-    if (entry.startsWith('/') || entry.startsWith('\\')) {
-      return { ok: false, reason: `不安全的绝对路径条目: ${entry}` };
-    }
-    if (/^[A-Za-z]:/.test(entry)) {
-      return { ok: false, reason: `不安全的盘符路径条目: ${entry}` };
-    }
-    if (entry.split(/[\\/]+/).includes('..')) {
-      return { ok: false, reason: `不安全的上级目录逃逸条目: ${entry}` };
-    }
+    const check = validateSingleArchivePath(entry);
+    if (!check.ok) return check;
   }
   if (entries.length === 0) {
     return { ok: false, reason: '归档内容为空或无法列出条目' };
   }
   return { ok: true, entries };
+}
+
+const VERBOSE_MODE_RE = /^([\-dlhcbps])([rwxstST\-]{9})[.+]?\s+/;
+const GNU_TIME_PATH_RE = /\s\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/;
+const BSD_TIME_PATH_RE = /\s\S+\s+\d{1,2}\s+(?:\d{2}:\d{2}(?::\d{2})?|\d{4})\s+(.+)$/;
+
+/**
+ * Validate verbose `tar -tvf` / `tar -tzvf` output (supporting both BSD tar on
+ * Windows/macOS and GNU tar on Linux, as well as plain path fallback). Rejects
+ * symlinks, hardlinks, special device/fifo entries, and path-traversal entries.
+ */
+export function validateArchiveListing(stdout) {
+  const lines = String(stdout ?? '').split(/\r?\n/);
+  const entries = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const modeMatch = VERBOSE_MODE_RE.exec(line);
+    if (modeMatch) {
+      const kind = modeMatch[1];
+      if (kind === 'l') {
+        return { ok: false, reason: `不安全的符号链接条目: ${line}` };
+      }
+      if (kind === 'h') {
+        return { ok: false, reason: `不安全的硬链接条目: ${line}` };
+      }
+      if (kind !== '-' && kind !== 'd') {
+        return { ok: false, reason: `不支持的特殊归档条目: ${line}` };
+      }
+      if (line.includes(' -> ') || line.includes(' link to ')) {
+        return { ok: false, reason: `不安全的链接条目: ${line}` };
+      }
+      const gnuMatch = GNU_TIME_PATH_RE.exec(line);
+      const bsdMatch = gnuMatch ? null : BSD_TIME_PATH_RE.exec(line);
+      const entryPath = (gnuMatch ? gnuMatch[1] : (bsdMatch ? bsdMatch[1] : '')).trim();
+      if (!entryPath) {
+        return { ok: false, reason: `无法解析归档条目路径: ${line}` };
+      }
+      const pathCheck = validateSingleArchivePath(entryPath);
+      if (!pathCheck.ok) return pathCheck;
+      entries.push(entryPath);
+      continue;
+    }
+    if (line.includes(' -> ') || line.includes(' link to ')) {
+      return { ok: false, reason: `不安全的链接条目: ${line}` };
+    }
+    const pathCheck = validateSingleArchivePath(line);
+    if (!pathCheck.ok) return pathCheck;
+    entries.push(line);
+  }
+  if (entries.length === 0) {
+    return { ok: false, reason: '归档内容为空或无法列出条目' };
+  }
+  return { ok: true, entries };
+}
+
+/**
+ * Recursively inspect an extracted directory using `lstatSync` and
+ * `realpathSync`. Rejects any symlink or any entry whose real path escapes
+ * `extractDir`.
+ */
+export function scanExtractedTree(extractDir) {
+  let realExtract;
+  try {
+    realExtract = fs.realpathSync(extractDir);
+  } catch (e) {
+    return { ok: false, reason: `无法解析解压根目录 (${extractDir}): ${e.message}` };
+  }
+  const cmpRoot = process.platform === 'win32' ? realExtract.toLowerCase() : realExtract;
+  const stack = [extractDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let dirents;
+    try {
+      dirents = fs.readdirSync(current, { withFileTypes: true });
+    } catch (e) {
+      return { ok: false, reason: `无法扫描解压目录 (${current}): ${e.message}` };
+    }
+    for (const dirent of dirents) {
+      const full = path.join(current, dirent.name);
+      let stat;
+      try {
+        stat = fs.lstatSync(full);
+      } catch (e) {
+        return { ok: false, reason: `无法检查解压条目 (${full}): ${e.message}` };
+      }
+      if (stat.isSymbolicLink()) {
+        return { ok: false, reason: `解压结果包含符号链接，已拒绝安装: ${full}` };
+      }
+      let realFull;
+      try {
+        realFull = fs.realpathSync(full);
+      } catch (e) {
+        return { ok: false, reason: `无法校验解压条目真实路径 (${full}): ${e.message}` };
+      }
+      const cmpFull = process.platform === 'win32' ? realFull.toLowerCase() : realFull;
+      const rel = path.relative(cmpRoot, cmpFull);
+      if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        return { ok: false, reason: `解压条目真实路径越界，已拒绝安装: ${full}` };
+      }
+      if (stat.isDirectory()) {
+        stack.push(full);
+      }
+    }
+  }
+  return { ok: true };
 }
 
 async function downloadAndHash(url, destFile, fetchImpl, timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS) {
@@ -498,7 +610,7 @@ export async function setupToolchain(options = {}) {
 
     const tarCmd = resolveTarCommand(platform, env);
     const isTgz = isTarGzArchive(archiveFile);
-    const listArgs = isTgz ? ['-tzf', archiveFile] : ['-tf', archiveFile];
+    const listArgs = isTgz ? ['-tzvf', archiveFile] : ['-tvf', archiveFile];
     const listRes = run(tarCmd, listArgs, {
       encoding: 'utf8',
       windowsHide: true,
@@ -516,7 +628,7 @@ export async function setupToolchain(options = {}) {
         message: `归档校验失败（${tarCmd} ${listArgs[0]}）：${detail}`,
       };
     }
-    const validatedEntries = validateArchiveEntries(listRes.stdout);
+    const validatedEntries = validateArchiveListing(listRes.stdout);
     if (!validatedEntries.ok) {
       return {
         ok: false,
@@ -546,6 +658,18 @@ export async function setupToolchain(options = {}) {
         platform,
         plan: spec,
         message: `解压失败（${tarCmd} ${extractArgs[0]}）：${detail}`,
+      };
+    }
+
+    const treeScan = scanExtractedTree(extractDir);
+    if (!treeScan.ok) {
+      return {
+        ok: false,
+        action: 'error',
+        stage: 'extract',
+        platform,
+        plan: spec,
+        message: `解压安全扫描失败（检测到路径逃逸风险）：${treeScan.reason}`,
       };
     }
 

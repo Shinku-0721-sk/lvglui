@@ -112,10 +112,12 @@ function mkdirTracked(rootAbs, dirAbs, createdDirs) {
   for (const part of rel.split(path.sep)) {
     if (part === '') continue;
     current = path.join(current, part);
-    const stat = statOrNull(current);
+    const stat = lstatOrNull(current);
     if (stat === null) {
       fs.mkdirSync(current);
       createdDirs.push(current);
+    } else if (stat.isSymbolicLink()) {
+      throw new Error(`路径包含符号链接或目录联接，拒绝写入: ${current}`);
     } else if (!stat.isDirectory()) {
       // Let mkdirSync raise the same OS error for an occupied path segment.
       fs.mkdirSync(current);
@@ -231,7 +233,14 @@ function checkTarget({ problems, rootAbs, abs, rel, files, label }) {
     problems.push(`${label} 路径包含符号链接，拒绝写入: ${toPosix(path.relative(rootAbs, linked))} (${abs})`);
     return;
   }
-  const stat = statOrNull(abs);
+  for (const name of files) {
+    const dest = path.join(abs, name);
+    const destLinked = findLinkedSegment(rootAbs, dest);
+    if (destLinked !== null) {
+      problems.push(`${label} 目标路径包含符号链接，拒绝写入: ${toPosix(path.relative(rootAbs, destLinked))} (${dest})`);
+    }
+  }
+  const stat = lstatOrNull(abs);
   if (stat === null) return;
   if (!stat.isDirectory()) {
     problems.push(`${label} 已存在且不是目录，拒绝覆盖: ${abs}`);
@@ -247,7 +256,7 @@ function checkTarget({ problems, rootAbs, abs, rel, files, label }) {
   }
   for (const name of files) {
     const dest = path.join(abs, name);
-    if (statOrNull(dest) !== null) {
+    if (lstatOrNull(dest) !== null) {
       problems.push(`目标文件已存在，拒绝覆盖: ${toPosix(path.relative(rootAbs, dest))}`);
     }
   }
@@ -283,7 +292,7 @@ export function initProject(ctx, { width, height, shape, force = false } = {}) {
     rootAbs = path.resolve(typeof ctx.root === 'string' && ctx.root !== '' ? ctx.root : '.');
     configFile = path.join(rootAbs, CONFIG_FILE);
 
-    if (statOrNull(configFile) !== null) {
+    if (lstatOrNull(configFile) !== null) {
       problems.push(CONFIG_EXISTS_PROBLEM);
     }
 
@@ -380,6 +389,10 @@ export function initProject(ctx, { width, height, shape, force = false } = {}) {
       for (const rel of target.files) {
         const source = target.sources.get(rel);
         const dest = path.join(target.abs, rel);
+        const destLinked = findLinkedSegment(rootAbs, dest);
+        if (destLinked !== null) {
+          throw new Error(`目标路径包含符号链接或目录联接，拒绝写入: ${toPosix(path.relative(rootAbs, destLinked))}`);
+        }
         mkdirTracked(rootAbs, path.dirname(dest), createdDirs);
         if (rel === 'CMakeLists.txt') {
           const text = fs.readFileSync(source, 'utf8').replaceAll(LVGL_COMPONENT_TOKEN, componentName);

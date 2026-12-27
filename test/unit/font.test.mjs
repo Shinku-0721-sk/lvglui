@@ -525,3 +525,98 @@ test('fontOff removes generated font from single-line multi-file SRCS without de
     'idf_component_register(SRCS "screen.c" "extra.c" # keep comment\n    INCLUDE_DIRS ".")\n',
   );
 });
+
+test('P0-1: fontAdd freetype preserves file on same-file rerun and failed replacement copy', () => {
+  const { root, uiDir, ctx } = fixture();
+  try {
+    const ttf = path.join(root, 'Same.ttf');
+    fs.writeFileSync(ttf, 'original-ttf-bytes', 'utf8');
+
+    const first = fontAdd(ctx, { fontPath: ttf, dynamic: 'freetype', size: 16 });
+    assert.equal(first.ok, true, JSON.stringify(first.problems));
+    const copied = path.join(uiDir, 'fonts', 'Same.ttf');
+    assert.equal(fs.readFileSync(copied, 'utf8'), 'original-ttf-bytes');
+
+    // Re-run pointing directly at the already-configured font file in <uiDir>/fonts.
+    const rerun = fontAdd({ ...ctx, config: first.config }, { fontPath: copied, dynamic: 'freetype', size: 22 });
+    assert.equal(rerun.ok, true, JSON.stringify(rerun.problems));
+    assert.equal(fs.existsSync(copied), true, 'same-file rerun must not delete the font');
+    assert.equal(fs.readFileSync(copied, 'utf8'), 'original-ttf-bytes');
+    assert.equal(rerun.config.font.size, 22);
+
+    // Replacement whose copy fails (a directory named *.ttf passes existsSync
+    // but fails copyFileSync on Windows/Linux/macOS) must preserve the old font.
+    const badSource = path.join(root, 'Broken.ttf');
+    fs.mkdirSync(badSource);
+    const failed = fontAdd({ ...ctx, config: rerun.config }, { fontPath: badSource, dynamic: 'freetype', size: 20 });
+    assert.equal(failed.ok, false);
+    assert.equal(fs.existsSync(copied), true, 'failed replacement must keep old font');
+    assert.equal(fs.readFileSync(copied, 'utf8'), 'original-ttf-bytes');
+    assert.equal(fs.existsSync(path.join(uiDir, 'fonts', 'Broken.ttf')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P0-5: fontOff and fontAdd refuse symlink/junction <uiDir>/fonts pointing outside uiDir', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-font-junc-'));
+  try {
+    const outside = path.join(base, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    const extFont = path.join(outside, 'Keep.ttf');
+    const extGen = path.join(outside, 'ui_font_keep.c');
+    fs.writeFileSync(extFont, 'external-ttf', 'utf8');
+    fs.writeFileSync(extGen, '/* external */\n', 'utf8');
+
+    const { root, uiDir, ctx } = fixture();
+    const fontsLink = path.join(uiDir, 'fonts');
+    try {
+      fs.symlinkSync(outside, fontsLink, 'junction');
+    } catch (e) {
+      fs.rmSync(root, { recursive: true, force: true });
+      if (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'UNKNOWN') {
+        t.skip(`junction creation not permitted: ${e.code}`);
+        return;
+      }
+      throw e;
+    }
+
+    try {
+      const freetypeCtx = {
+        ...ctx,
+        config: {
+          ...ctx.config,
+          font: { mode: 'freetype', dynamic: 'freetype', file: 'components/app_ui/fonts/Keep.ttf', size: 16, name: '', cjk: false, fsPath: '', freetypeDir: '' },
+        },
+      };
+      const off = fontOff(freetypeCtx);
+      assert.equal(off.ok, true);
+      assert.equal(fs.existsSync(extFont), true, 'fontOff must not delete outside font via junction');
+      assert.equal(fs.readFileSync(extFont, 'utf8'), 'external-ttf');
+      assert.equal(fs.existsSync(extGen), true, 'fontOff must not delete outside generated font via junction');
+
+      const newSrc = path.join(root, 'NewFont.ttf');
+      fs.writeFileSync(newSrc, 'new-ttf', 'utf8');
+      const addFt = fontAdd(freetypeCtx, { fontPath: newSrc, dynamic: 'freetype', size: 18 });
+      assert.equal(addFt.ok, false);
+      assert.match(addFt.problems.join('\n'), /符号链接|目录联接|越界/);
+      assert.equal(fs.existsSync(path.join(outside, 'NewFont.ttf')), false);
+
+      const addLabel = fontAdd(ctx, {
+        preset: FONT_PRESET,
+        size: 16,
+        run: (args) => {
+          fs.writeFileSync(args[args.indexOf('--output') + 1], '/* U+4FDD */\n', 'utf8');
+          return { status: 0 };
+        },
+      });
+      assert.equal(addLabel.ok, false);
+      assert.match(addLabel.problems.join('\n'), /符号链接|目录联接|越界/);
+      assert.equal(fs.existsSync(path.join(outside, 'ui_font_noto_sc_16.c')), false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

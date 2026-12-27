@@ -13,7 +13,12 @@ import zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
-import { DEFAULT_WINDOWS_TOOLCHAIN, setupToolchain } from '../../core/setup.mjs';
+import {
+  DEFAULT_WINDOWS_TOOLCHAIN,
+  scanExtractedTree,
+  setupToolchain,
+  validateArchiveListing,
+} from '../../core/setup.mjs';
 import { clearToolchainCache, findToolchain } from '../../core/toolchain.mjs';
 import { parseArgs, validationProblem } from '../../cli/lvglui.mjs';
 
@@ -38,24 +43,25 @@ function resolveTestTar() {
 // identically on Windows bsdtar, macOS bsdtar, and Ubuntu GNU tar.
 function buildTarGz(entries) {
   const blocks = [];
-  for (const { name, content } of entries) {
+  for (const { name, content = '', typeflag = '0', linkname = '' } of entries) {
     const data = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
     const header = Buffer.alloc(512, 0);
     header.write(name, 0, Math.min(Buffer.byteLength(name), 100), 'utf8');
     header.write('0000755\0', 100, 8, 'ascii');
     header.write('0000000\0', 108, 8, 'ascii');
     header.write('0000000\0', 116, 8, 'ascii');
-    header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+    header.write(`${(typeflag === '0' ? data.length : 0).toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
     header.write('00000000000\0', 136, 12, 'ascii');
     header.write('        ', 148, 8, 'ascii');
-    header[156] = '0'.charCodeAt(0);
+    header[156] = String(typeflag).charCodeAt(0);
+    if (linkname) header.write(linkname, 157, Math.min(Buffer.byteLength(linkname), 100), 'utf8');
     header.write('ustar\0', 257, 6, 'ascii');
     header.write('00', 263, 2, 'ascii');
     let sum = 0;
     for (let i = 0; i < 512; i += 1) sum += header[i];
     header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
     blocks.push(header);
-    if (data.length > 0) {
+    if (typeflag === '0' && data.length > 0) {
       blocks.push(data);
       const rem = data.length % 512;
       if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
@@ -516,4 +522,80 @@ test('CLI parseArgs and validationProblem accept setup flags and gate them to se
   assert.equal(parsed.flags.json, true);
   assert.equal(validationProblem('setup', parsed.flags, []), null);
   assert.match(validationProblem('render', { project: 'D:/p', yes: true }, []), /只用于 setup/);
+});
+
+test('P0-6: validateArchiveListing rejects symlinks/hardlinks/specials and accepts BSD/GNU tar output', () => {
+  const okBsd = validateArchiveListing([
+    'drwxrwxrwx  0 0      0           0 12月 27 15:41 mingw64/',
+    '-rwxrwxrwx  0 0      0           3 12月 27 15:41 mingw64/bin/gcc.exe',
+  ].join('\n'));
+  assert.equal(okBsd.ok, true);
+  assert.deepEqual(okBsd.entries, ['mingw64/', 'mingw64/bin/gcc.exe']);
+
+  const okGnu = validateArchiveListing([
+    'drwxr-xr-x root/root         0 2026-12-27 15:41 mingw64/',
+    '-rwxr-xr-x root/root       123 2026-12-27 15:41 mingw64/bin/gcc.exe',
+  ].join('\n'));
+  assert.equal(okGnu.ok, true);
+
+  for (const bad of [
+    'lrwxrwxrwx  0 0 0 0 12月 27 15:41 mingw64/evil -> /etc/passwd',
+    'lrwxrwxrwx root/root 0 2026-12-27 15:41 mingw64/evil -> ../../etc/passwd',
+    'hrwxrwxrwx  0 0 0 0 12月 27 15:41 mingw64/hard link to /etc/passwd',
+    'hrw-r--r-- root/root 0 2026-12-27 15:41 mingw64/hard link to ../../secret',
+    'prw-r--r-- root/root 0 2026-12-27 15:41 mingw64/fifo',
+    'crw-r--r-- root/root 0 2026-12-27 15:41 mingw64/dev',
+    'mingw64/link -> ../outside',
+    '-rwxrwxrwx  0 0 0 0 Dec 27 15:41 ../escape.exe',
+  ]) {
+    assert.equal(validateArchiveListing(bad).ok, false, `expected rejection: ${bad}`);
+  }
+});
+
+test('P0-6: setup rejects real .tar.gz containing a symlink entry and scanExtractedTree blocks nested symlinks', async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const symlinkArchive = buildTarGz([
+    { name: 'mingw64/bin/gcc.exe', content: 'fake-gcc' },
+    { name: 'mingw64/evil', typeflag: '2', linkname: '../../outside.txt' },
+  ]);
+  const srv = await startArchiveServer(symlinkArchive.bytes, 'symlink.tar.gz');
+  t.after(() => srv.close());
+
+  const installParent = path.join(tmpDir, 'install');
+  const targetDir = path.join(installParent, 'winlibs');
+  const res = await setupToolchain({
+    platform: 'win32',
+    yes: true,
+    isTTY: false,
+    url: srv.url,
+    sha256: symlinkArchive.sha256,
+    dir: targetDir,
+    detectToolchain: () => ({ ok: false, problems: ['missing'] }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.stage, 'extract');
+  assert.match(res.message, /符号链接|链接|路径逃逸/);
+  assert.equal(fs.existsSync(targetDir), false);
+  assert.deepEqual(fs.readdirSync(installParent), []);
+
+  // Post-extraction recursive lstat scan detects nested junction/symlink.
+  const extractDir = path.join(tmpDir, 'extract');
+  const nested = path.join(extractDir, 'mingw64');
+  const outside = path.join(tmpDir, 'outside');
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const nestedLink = path.join(nested, 'bad-link');
+  try {
+    fs.symlinkSync(outside, nestedLink, 'junction');
+  } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'UNKNOWN') {
+      t.skip(`junction creation not permitted: ${e.code}`);
+      return;
+    }
+    throw e;
+  }
+  const scan = scanExtractedTree(extractDir);
+  assert.equal(scan.ok, false);
+  assert.match(scan.reason, /符号链接/);
 });

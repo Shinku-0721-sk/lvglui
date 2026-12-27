@@ -388,13 +388,110 @@ function cString(value) {
   return JSON.stringify(value);
 }
 
+function sameRealPath(a, b) {
+  let ra;
+  let rb;
+  try { ra = fs.realpathSync(a); } catch { ra = path.resolve(a); }
+  try { rb = fs.realpathSync(b); } catch { rb = path.resolve(b); }
+  return process.platform === 'win32'
+    ? ra.toLowerCase() === rb.toLowerCase()
+    : ra === rb;
+}
+
+function findLinkedSegment(rootAbs, targetAbs) {
+  const rel = path.relative(rootAbs, targetAbs);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return null;
+  }
+  let current = rootAbs;
+  for (const part of rel.split(path.sep)) {
+    if (part === '') continue;
+    current = path.join(current, part);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+      throw e;
+    }
+    if (stat.isSymbolicLink()) return current;
+  }
+  return null;
+}
+
+function checkNoLinkedPath(rootAbs, targetAbs) {
+  const normRootAbs = path.resolve(rootAbs);
+  const normTargetAbs = path.resolve(targetAbs);
+  const rel = path.relative(normRootAbs, normTargetAbs);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return { ok: false, reason: `目标路径越界: ${normTargetAbs}` };
+  }
+  let linked;
+  try {
+    linked = findLinkedSegment(normRootAbs, normTargetAbs);
+  } catch (e) {
+    return { ok: false, reason: `无法校验路径 (${normTargetAbs}): ${e.message}` };
+  }
+  if (linked !== null) {
+    return { ok: false, reason: `路径包含符号链接或目录联接，拒绝操作: ${toPosix(path.relative(normRootAbs, linked))}` };
+  }
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(normRootAbs);
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return { ok: true };
+    return { ok: false, reason: `无法校验根目录真实路径 (${normRootAbs}): ${e.message}` };
+  }
+  const cmpRootAbs = process.platform === 'win32' ? normRootAbs.toLowerCase() : normRootAbs;
+  let probe = normTargetAbs;
+  while (true) {
+    const cmpProbeAbs = process.platform === 'win32' ? probe.toLowerCase() : probe;
+    if (cmpProbeAbs === cmpRootAbs) break;
+    try {
+      const realProbe = fs.realpathSync(probe);
+      const cmpRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+      const cmpProbe = process.platform === 'win32' ? realProbe.toLowerCase() : realProbe;
+      const realRel = path.relative(cmpRoot, cmpProbe);
+      if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+        return { ok: false, reason: `真实路径逃逸出工程目录: ${normTargetAbs}` };
+      }
+      break;
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') {
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+        continue;
+      }
+      return { ok: false, reason: `无法校验真实路径 (${probe}): ${e.message}` };
+    }
+  }
+  return { ok: true };
+}
+
+function checkUiPathSafe(rootAbs, uiDirAbs, targetAbs) {
+  const uiRel = path.relative(rootAbs, uiDirAbs);
+  if (uiRel !== '' && uiRel !== '..' && !uiRel.startsWith(`..${path.sep}`) && !path.isAbsolute(uiRel)) {
+    const uiCheck = checkNoLinkedPath(rootAbs, uiDirAbs);
+    if (!uiCheck.ok) return uiCheck;
+  }
+  return checkNoLinkedPath(uiDirAbs, targetAbs);
+}
+
 function removeConfiguredFontFile(uiDir, root, font) {
   if (!font || font.mode !== 'freetype' || text(font.file) === '') return null;
   const abs = path.resolve(root, font.file);
   const rel = path.relative(uiDir, abs);
-  if (rel === '' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
   if (!/\.(ttf|otf)$/i.test(abs)) return null;
-  if (!fs.existsSync(abs)) return null;
+  if (!checkUiPathSafe(root, uiDir, abs).ok) return null;
+  let stat;
+  try {
+    stat = fs.lstatSync(abs);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return null;
   fs.rmSync(abs, { force: true });
   return abs;
 }
@@ -404,17 +501,20 @@ function removeConfiguredFontFile(uiDir, root, font) {
 function removeGeneratedArtifacts(uiDir) {
   const removed = new Set();
   const cmakePath = path.join(uiDir, 'CMakeLists.txt');
-  let cmake = fs.existsSync(cmakePath) ? fs.readFileSync(cmakePath, 'utf8') : null;
+  let cmake = fs.existsSync(cmakePath) && checkNoLinkedPath(uiDir, cmakePath).ok
+    ? fs.readFileSync(cmakePath, 'utf8')
+    : null;
   const drop = (abs) => {
     if (cmake !== null) cmake = removeCMakeLine(cmake, toPosix(path.relative(uiDir, abs)));
     removed.add(abs);
   };
 
   const fontsDir = path.join(uiDir, FONT_DIR);
-  if (fs.existsSync(fontsDir)) {
+  if (fs.existsSync(fontsDir) && checkNoLinkedPath(uiDir, fontsDir).ok) {
     for (const entry of fs.readdirSync(fontsDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !/^ui_font_[A-Za-z0-9_]+\.c$/.test(entry.name)) continue;
+      if (!entry.isFile() || entry.isSymbolicLink() || !/^ui_font_[A-Za-z0-9_]+\.c$/.test(entry.name)) continue;
       const abs = path.join(fontsDir, entry.name);
+      if (!checkNoLinkedPath(uiDir, abs).ok) continue;
       drop(abs);
       fs.rmSync(abs, { force: true });
     }
@@ -426,19 +526,21 @@ function removeGeneratedArtifacts(uiDir) {
   }
 
   const applyPath = path.join(uiDir, 'src', 'ui_font_apply.c');
-  if (fs.existsSync(applyPath) && fs.readFileSync(applyPath, 'utf8').includes('Generated by lvglui font add')) {
+  if (fs.existsSync(applyPath) && checkNoLinkedPath(uiDir, applyPath).ok
+    && fs.readFileSync(applyPath, 'utf8').includes('Generated by lvglui font add')) {
     drop(applyPath);
     fs.rmSync(applyPath, { force: true });
   }
 
   const header = path.join(uiDir, 'include', HEADER_NAME);
-  if (fs.existsSync(header) && fs.readFileSync(header, 'utf8').includes('Generated by lvglui font add')) {
+  if (fs.existsSync(header) && checkNoLinkedPath(uiDir, header).ok
+    && fs.readFileSync(header, 'utf8').includes('Generated by lvglui font add')) {
     fs.rmSync(header, { force: true });
     removed.add(header);
   }
 
   const themePath = path.join(uiDir, 'src', 'ui_theme.c');
-  if (fs.existsSync(themePath)) {
+  if (fs.existsSync(themePath) && checkNoLinkedPath(uiDir, themePath).ok) {
     const original = fs.readFileSync(themePath, 'utf8');
     const stripped = stripFontMarkers(original).replace(/[ \t]+$/gm, '');
     if (stripped !== original) {
@@ -549,6 +651,12 @@ export function fontAdd(ctx, options = {}) {
     return null;
   };
 
+  // Reject symlink/NTFS junction escapes on target paths before touching disk.
+  for (const target of [fontsDir, header, applyPath, ...(hasTheme ? [themePath] : []), ...(cmakeSource !== null ? [cmakePath] : [])]) {
+    const check = checkUiPathSafe(root, uiDir, target);
+    if (!check.ok) return fontFailure(check.reason);
+  }
+
   if (dynamic === 'freetype') {
     const base = path.basename(sourceFont);
     if (!/\.(ttf|otf)$/i.test(base)) return fontFailure(`FreeType 需要 .ttf/.otf 字体文件: ${sourceFont}`);
@@ -557,11 +665,44 @@ export function fontAdd(ctx, options = {}) {
     const cmakeIssue = cmakeProblem([toPosix(path.relative(uiDir, applyPath))]);
     if (cmakeIssue) return fontFailure(cmakeIssue);
 
-    removeGeneratedArtifacts(uiDir);
-    removeConfiguredFontFile(uiDir, root, ctx.config?.font);
-    fs.mkdirSync(fontsDir, { recursive: true });
     const dest = path.join(fontsDir, base);
-    if (path.resolve(sourceFont) !== dest) fs.copyFileSync(sourceFont, dest);
+    const destCheck = checkUiPathSafe(root, uiDir, dest);
+    if (!destCheck.ok) return fontFailure(destCheck.reason);
+
+    const oldFontAbs = (ctx.config?.font?.mode === 'freetype' && text(ctx.config?.font?.file) !== '')
+      ? path.resolve(root, ctx.config.font.file)
+      : null;
+    const sameAsOld = oldFontAbs !== null && sameRealPath(sourceFont, oldFontAbs);
+    const sameAsDest = fs.existsSync(dest) && sameRealPath(sourceFont, dest);
+
+    // Stage the new font safely BEFORE removing any existing font/artifacts so
+    // a copy failure never destroys the previous font configuration.
+    if (!sameAsDest) {
+      const fontsDirExisted = fs.existsSync(fontsDir);
+      let tmpFont = null;
+      try {
+        fs.mkdirSync(fontsDir, { recursive: true });
+        tmpFont = path.join(fontsDir, `.${base}.tmp-${process.pid}-${Date.now()}`);
+        fs.copyFileSync(sourceFont, tmpFont);
+        fs.renameSync(tmpFont, dest);
+        tmpFont = null;
+      } catch (e) {
+        if (tmpFont) {
+          try { fs.rmSync(tmpFont, { force: true }); } catch { /* best effort */ }
+        }
+        if (!fontsDirExisted) {
+          try {
+            if (fs.existsSync(fontsDir) && fs.readdirSync(fontsDir).length === 0) fs.rmdirSync(fontsDir);
+          } catch { /* best effort */ }
+        }
+        return fontFailure(`拷贝字体文件失败: ${e.message}`);
+      }
+    }
+
+    removeGeneratedArtifacts(uiDir);
+    if (oldFontAbs !== null && !sameAsOld && !sameRealPath(oldFontAbs, dest)) {
+      removeConfiguredFontFile(uiDir, root, ctx.config?.font);
+    }
 
     fs.mkdirSync(path.dirname(header), { recursive: true });
     fs.writeFileSync(header, `/* Generated by lvglui font add. Do not edit. */\n#pragma once\n#include "lvgl.h"\n\nvoid lvglui_apply_font(lv_obj_t *root);\n`, 'utf8');

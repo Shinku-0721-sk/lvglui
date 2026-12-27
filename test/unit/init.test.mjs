@@ -370,6 +370,35 @@ test('initProject rejects a junction on a target ancestor', (t) => {
   }
 });
 
+test('P0-3: initProject rejects a junction at <uiDir>/src with zero outside writes', (t) => {
+  const { base, root } = makeRoot();
+  try {
+    const outside = path.join(base, 'outside-src');
+    fs.mkdirSync(outside, { recursive: true });
+    const uiDir = path.join(root, 'components', 'app_ui');
+    fs.mkdirSync(uiDir, { recursive: true });
+    const srcLink = path.join(uiDir, 'src');
+    try {
+      fs.symlinkSync(outside, srcLink, 'junction');
+    } catch (e) {
+      if (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'UNKNOWN') {
+        t.skip(`junction creation not permitted: ${e.code}`);
+        return;
+      }
+      throw e;
+    }
+
+    const result = initProject(fixtureCtx(root));
+    assert.equal(result.ok, false);
+    assert.ok(result.problems.some((p) => /符号链接|symlink|junction/i.test(p)));
+    assert.deepEqual(result.created, []);
+    assert.deepEqual(fs.readdirSync(outside), []);
+    assert.equal(fs.existsSync(path.join(root, 'lvglui.json')), false);
+  } finally {
+    cleanup(base);
+  }
+});
+
 test('initProject always writes ui_port to components/ui_port, even when uiDir is under main', () => {
   const { base, root } = makeRoot();
   try {

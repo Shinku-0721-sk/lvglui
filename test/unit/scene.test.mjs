@@ -432,3 +432,53 @@ test('M19c regressions: CRLF/LF sourceHash, setup.page/scroll, listScenes file g
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('P0-4: resolveScenePath/saveScene/loadScene/listScenes block .lvglui/scenes junction escape', (t) => {
+  const base = tempDir('lvglui-scene-junc-');
+  try {
+    const outside = path.join(base, 'outside-scenes');
+    fs.mkdirSync(outside, { recursive: true });
+    const ctx = makeProject(base);
+    const dotDir = path.join(ctx.root, '.lvglui');
+    fs.mkdirSync(dotDir, { recursive: true });
+    const scenesLink = path.join(dotDir, 'scenes');
+    try {
+      fs.symlinkSync(outside, scenesLink, 'junction');
+    } catch (e) {
+      if (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'UNKNOWN') {
+        t.skip(`junction creation not permitted: ${e.code}`);
+        return;
+      }
+      throw e;
+    }
+
+    const validScene = {
+      schema: SCENE_SCHEMA,
+      name: 'ext',
+      createdAt: '2026-12-27T00:00:00.000Z',
+      lvgluiVersion: '1.4.0',
+      fingerprint: computeSceneFingerprint(ctx),
+      setup: { page: null, frames: 2, seed: 1, mock: null },
+      steps: [],
+      budgets: {},
+      baseline: null,
+      failure: null,
+      parent: null,
+    };
+    const extFile = path.join(outside, 'ext.json');
+    fs.writeFileSync(extFile, JSON.stringify(validScene, null, 2), 'utf8');
+    const throughLink = path.join(scenesLink, 'ext.json');
+    const newThroughLink = path.join(scenesLink, 'new-scene.json');
+
+    assert.throws(() => resolveScenePath(ctx, 'ext'), /符号链接|目录联接|逃逸/);
+    assert.throws(() => resolveScenePath(ctx, '.lvglui/scenes/ext.json'), /符号链接|目录联接|逃逸/);
+    assert.throws(() => saveScene(newThroughLink, validScene, { root: ctx.root }), /符号链接|目录联接|逃逸/);
+    assert.throws(() => saveScene(newThroughLink, validScene), /符号链接|目录联接|逃逸/);
+    assert.throws(() => loadScene(throughLink, { root: ctx.root }), /符号链接|目录联接|逃逸/);
+    assert.throws(() => loadScene(throughLink), /符号链接|目录联接|逃逸/);
+    assert.deepEqual(listScenes(ctx), []);
+    assert.equal(fs.existsSync(path.join(outside, 'new-scene.json')), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

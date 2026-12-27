@@ -437,7 +437,7 @@ export function stopPreview(ctx, options = {}) {
   } catch {
     return { ok: true, stopped: false, pid: null, message: 'no preview pid file; the window was not started by lvglui' };
   }
-  const pid = Number.isInteger(data?.pid) ? data.pid : null;
+  const pid = Number.isInteger(data?.pid) && data.pid > 0 ? data.pid : null;
   if (pid === null) {
     try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
     return { ok: true, stopped: false, pid: null, message: 'preview pid file is malformed' };

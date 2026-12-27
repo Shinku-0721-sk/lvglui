@@ -14,10 +14,177 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cacheRootDir } from './platform.mjs';
 
-export const ENV_CACHE_VERSION = 1;
+export const ENV_CACHE_VERSION = 2;
 
 const CAPTURE_TIMEOUT_MS = 120_000;
 const CAPTURE_MAX_BUFFER = 16 * 1024 * 1024;
+
+// Minimal clean environment passed to vcvars64.bat so caller secrets and
+// build flags (OPENAI_API_KEY, GITHUB_TOKEN, AWS_*, HTTP_PROXY, CFLAGS, ...)
+// never enter the capture process or land on disk.
+const MINIMAL_BASE_KEYS = new Set([
+  'systemroot',
+  'windir',
+  'comspec',
+  'systemdrive',
+  'programfiles',
+  'programfiles(x86)',
+  'programw6432',
+  'commonprogramfiles',
+  'commonprogramfiles(x86)',
+  'commonprogramw6432',
+  'localappdata',
+  'appdata',
+  'userprofile',
+  'temp',
+  'tmp',
+  'pathext',
+  'processor_architecture',
+  'processor_architew6432',
+  'number_of_processors',
+  'os',
+  'vslang',
+]);
+
+const TOOLCHAIN_EXACT_KEYS = new Set([
+  'include',
+  'lib',
+  'libpath',
+  'external_include',
+  'devenvdir',
+  'commandprompttype',
+  'extensionsdkdir',
+  'fsharpinstalldir',
+  'htmlhelpdir',
+  'netfxsdkdir',
+  'platform',
+  'universalcrtsdkdir',
+  'visualstudioversion',
+  'windowslibpath',
+  'is_x64_arch',
+  'path',
+]);
+
+const TOOLCHAIN_KEY_PREFIXES = [
+  'vs',
+  'vc',
+  'windowssdk',
+  'ucrt',
+  'framework',
+  '__dotnet_',
+  '__vscmd_',
+];
+
+function isToolchainEnvKey(key) {
+  if (typeof key !== 'string' || key === '') return false;
+  const lower = key.toLowerCase();
+  if (lower === '__vscmd_preinit_path') return false;
+  if (TOOLCHAIN_EXACT_KEYS.has(lower)) return true;
+  return TOOLCHAIN_KEY_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+function getEnvValue(env, name) {
+  if (!isPlainObject(env)) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === target && typeof value === 'string') return value;
+  }
+  return undefined;
+}
+
+function splitPathEntries(value) {
+  return String(value ?? '')
+    .split(';')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function normalizePathEntry(entry) {
+  const unquoted = entry.replace(/^"(.*)"$/, '$1').trim();
+  return process.platform === 'win32'
+    ? unquoted.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+    : unquoted.replace(/\/+$/, '');
+}
+
+function mergePathStrings(prefix, base) {
+  const seen = new Set();
+  const out = [];
+  for (const entry of [...splitPathEntries(prefix), ...splitPathEntries(base)]) {
+    const key = normalizePathEntry(entry);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out.join(';');
+}
+
+function computeAddedPathEntries(basePath, capturedPath) {
+  const baseSet = new Set(splitPathEntries(basePath).map(normalizePathEntry).filter(Boolean));
+  const seen = new Set();
+  const added = [];
+  for (const entry of splitPathEntries(capturedPath)) {
+    const key = normalizePathEntry(entry);
+    if (!key || baseSet.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    added.push(entry);
+  }
+  return added.join(';');
+}
+
+function buildMinimalVcvarsBaseEnv(env) {
+  const out = {};
+  if (isPlainObject(env)) {
+    for (const [key, value] of Object.entries(env)) {
+      if (typeof value !== 'string') continue;
+      if (MINIMAL_BASE_KEYS.has(key.toLowerCase())) out[key] = value;
+    }
+  }
+  const sysRoot = getEnvValue(out, 'SystemRoot') || getEnvValue(out, 'WINDIR') || '';
+  const pathCandidates = [];
+  if (sysRoot !== '') {
+    pathCandidates.push(
+      path.win32.join(sysRoot, 'System32'),
+      sysRoot,
+      path.win32.join(sysRoot, 'System32', 'Wbem'),
+      path.win32.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0'),
+    );
+  }
+  pathCandidates.push(path.dirname(process.execPath));
+  const seen = new Set();
+  const deduped = [];
+  for (const entry of pathCandidates) {
+    const key = normalizePathEntry(entry);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(entry);
+  }
+  out.PATH = deduped.join(';');
+  return out;
+}
+
+function extractVcvarsDiff(baseEnv, capturedEnv) {
+  const baseByLower = new Map();
+  if (isPlainObject(baseEnv)) {
+    for (const [key, value] of Object.entries(baseEnv)) {
+      if (typeof value === 'string') baseByLower.set(key.toLowerCase(), value);
+    }
+  }
+  const diff = {};
+  if (!isPlainObject(capturedEnv)) return diff;
+  for (const [key, value] of Object.entries(capturedEnv)) {
+    if (typeof value !== 'string') continue;
+    const lower = key.toLowerCase();
+    if (lower === 'path') {
+      const added = computeAddedPathEntries(baseByLower.get('path') ?? '', value);
+      if (added !== '') diff.PATH = added;
+      continue;
+    }
+    if (!isToolchainEnvKey(key)) continue;
+    if (baseByLower.has(lower) && baseByLower.get(lower) === value) continue;
+    diff[key] = value;
+  }
+  return diff;
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -105,24 +272,26 @@ function sanitizeEnv(env) {
   const out = {};
   if (!isPlainObject(env)) return out;
   for (const [key, value] of Object.entries(env)) {
-    if (typeof value === 'string') out[key] = value;
+    if (typeof value === 'string' && isToolchainEnvKey(key)) out[key] = value;
   }
   return out;
 }
 
 /**
- * Validate a captured environment map: PATH/INCLUDE/LIB must be non-empty and
- * `cl.exe` must resolve from the cached PATH.
+ * Validate a captured environment map: PATH/INCLUDE/LIB must be non-empty
+ * (matched case-insensitively) and `cl.exe` must resolve from the cached PATH.
  */
 export function validateVcvarsEnv(env, options = {}) {
   if (!isPlainObject(env)) return { ok: false, reason: 'environment is not an object' };
   const existsSync = typeof options.existsSync === 'function' ? options.existsSync : fs.existsSync;
   for (const key of ['PATH', 'INCLUDE', 'LIB']) {
-    if (typeof env[key] !== 'string' || env[key].trim() === '') {
+    const value = getEnvValue(env, key);
+    if (typeof value !== 'string' || value.trim() === '') {
       return { ok: false, reason: `cached environment is missing ${key}` };
     }
   }
-  const dirs = env.PATH.split(';')
+  const pathVal = getEnvValue(env, 'PATH');
+  const dirs = pathVal.split(';')
     .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
     .filter(Boolean);
   for (const dir of dirs) {
@@ -236,6 +405,10 @@ export function captureVcvarsEnv(vcvarsPath, options = {}) {
     return fail(`cannot create ${tmpDir}: ${e.message}`);
   }
 
+  const minimalBaseEnv = buildMinimalVcvarsBaseEnv(env);
+  if (getEnvValue(minimalBaseEnv, 'TEMP') === undefined) minimalBaseEnv.TEMP = tmpDir;
+  if (getEnvValue(minimalBaseEnv, 'TMP') === undefined) minimalBaseEnv.TMP = tmpDir;
+
   const inner = `call "${path.win32.normalize(String(vcvarsPath))}" >nul 2> "${path.win32.normalize(vcvarsLog)}"`
     + ` && "${process.execPath}" -e "process.stdout.write(JSON.stringify(process.env))"`;
   const args = ['/d', '/s', '/c', `"${inner}"`];
@@ -245,7 +418,7 @@ export function captureVcvarsEnv(vcvarsPath, options = {}) {
     windowsHide: true,
     windowsVerbatimArguments: true,
     timeout: CAPTURE_TIMEOUT_MS,
-    env,
+    env: minimalBaseEnv,
   };
 
   let result;
@@ -267,10 +440,10 @@ export function captureVcvarsEnv(vcvarsPath, options = {}) {
   } catch (e) {
     return fail(`vcvars capture produced invalid JSON: ${e.message}`);
   }
-  const sanitized = sanitizeEnv(parsed);
-  const valid = validateVcvarsEnv(sanitized, options);
+  const diff = extractVcvarsDiff(minimalBaseEnv, parsed);
+  const valid = validateVcvarsEnv(diff, options);
   if (!valid.ok) return fail(`vcvars capture invalid: ${valid.reason}`);
-  return { ok: true, env: sanitized, error: null, vcvarsLog };
+  return { ok: true, env: diff, error: null, vcvarsLog };
 }
 
 /**
@@ -301,21 +474,31 @@ export function resolveVcvarsEnv(vcvarsPath, options = {}) {
 }
 
 /**
- * Merge the base process environment with the cached vcvars environment
- * (case-insensitive dedup, cached values win) and explicit overrides such as
- * TMP/TEMP. Avoids duplicate PATH/Path keys in the child environment block.
+ * Merge the base process environment with the cached vcvars toolchain diff
+ * (case-insensitive dedup; cached PATH segments are prepended before baseEnv
+ * PATH, and non-toolchain keys in cachedEnv are ignored so caller variables
+ * such as CFLAGS/LDFLAGS/secrets are never clobbered) and explicit overrides
+ * such as TMP/TEMP.
  */
 export function mergeEnv(baseEnv, cachedEnv, overrides = {}) {
   const merged = new Map();
-  const apply = (source) => {
+  const apply = (source, { toolchainOnly = false, prependPath = false } = {}) => {
     if (!isPlainObject(source)) return;
     for (const [key, value] of Object.entries(source)) {
       if (typeof value !== 'string') continue;
-      merged.set(key.toLowerCase(), [key, value]);
+      const lower = key.toLowerCase();
+      if (lower === 'path' && prependPath) {
+        const existing = merged.get('path');
+        const combined = mergePathStrings(value, existing ? existing[1] : '');
+        merged.set('path', [key, combined]);
+        continue;
+      }
+      if (toolchainOnly && !isToolchainEnvKey(key)) continue;
+      merged.set(lower, [key, value]);
     }
   };
   apply(baseEnv);
-  apply(cachedEnv);
+  apply(cachedEnv, { toolchainOnly: true, prependPath: true });
   apply(overrides);
   const out = {};
   for (const [key, value] of merged.values()) out[key] = value;

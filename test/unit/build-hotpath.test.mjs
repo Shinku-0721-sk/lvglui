@@ -15,6 +15,7 @@ import {
   writeBuildScript,
 } from '../../core/build.mjs';
 import {
+  ENV_CACHE_VERSION,
   cacheDirectory,
   cacheDisabled,
   captureVcvarsEnv,
@@ -157,7 +158,7 @@ function makeHotProject(t) {
     TEMP: 'C:\\orig-temp',
     TMP: 'C:\\orig-tmp',
     SystemRoot: 'C:\\Windows',
-    REFRESH_MARK: 'initial',
+    VSCMD_VER: '17.0.0',
   };
   return {
     base,
@@ -336,7 +337,7 @@ test('vcvars snapshot cache: hit, key invalidation, corrupt JSON and cl validati
   let captures = 0;
   const run = () => {
     captures += 1;
-    return { status: 0, stdout: JSON.stringify(captureEnvFor(clDir, { CAPTURE: String(captures) })), stderr: '' };
+    return { status: 0, stdout: JSON.stringify(captureEnvFor(clDir, { VSCMD_VER: `17.${captures}.0` })), stderr: '' };
   };
 
   const first = resolveVcvarsEnv(vcvars, { env, run, tmpDir: path.join(base, 'tmp') });
@@ -347,7 +348,7 @@ test('vcvars snapshot cache: hit, key invalidation, corrupt JSON and cl validati
   const second = resolveVcvarsEnv(vcvars, { env, run, tmpDir: path.join(base, 'tmp') });
   assert.equal(second.ok, true);
   assert.equal(second.cached, true);
-  assert.equal(second.env.CAPTURE, '1');
+  assert.equal(second.env.VSCMD_VER, '17.1.0');
   assert.equal(captures, 1, 'cache hit must not recapture');
 
   const cacheFiles = fs.readdirSync(cacheDir).filter((name) => name.startsWith('vcvars-env-'));
@@ -434,17 +435,84 @@ test('cache directory honours LVGLUI_CACHE_DIR, LOCALAPPDATA and tmpdir fallback
   assert.equal(cacheDisabled({}), false);
 });
 
-test('mergeEnv lets cached vcvars values win and overrides TMP/TEMP', () => {
+test('mergeEnv prepends cached PATH, preserves caller non-toolchain vars, and overrides TMP/TEMP', () => {
   const merged = mergeEnv(
-    { Path: 'C:\\base', TEMP: 'C:\\base-temp', KEEP: 'yes' },
-    { PATH: 'C:\\msvc', TEMP: 'C:\\vcvars-temp' },
+    { Path: 'C:\\base', TEMP: 'C:\\base-temp', KEEP: 'yes', CFLAGS: '-O2', LDFLAGS: '-Wl,--gc-sections' },
+    { PATH: 'C:\\msvc', TEMP: 'C:\\vcvars-temp', INCLUDE: 'C:\\msvc\\inc', CFLAGS: '-evil', KEEP: 'clobber' },
     { TMP: 'C:\\build\\tmp', TEMP: 'C:\\build\\tmp' },
   );
-  assert.equal(merged.PATH, 'C:\\msvc');
+  assert.equal(merged.PATH, 'C:\\msvc;C:\\base');
   assert.equal(merged.Path, undefined);
   assert.equal(merged.TEMP, 'C:\\build\\tmp');
   assert.equal(merged.TMP, 'C:\\build\\tmp');
+  assert.equal(merged.INCLUDE, 'C:\\msvc\\inc');
   assert.equal(merged.KEEP, 'yes');
+  assert.equal(merged.CFLAGS, '-O2');
+  assert.equal(merged.LDFLAGS, '-Wl,--gc-sections');
+});
+
+test('P0-2 & P1-17: envcache strips secrets, saves diff-only schema v2, and validates Path case-insensitively', (t) => {
+  assert.equal(ENV_CACHE_VERSION, 2);
+  const base = tempDir(t, 'lvglui-envsec-');
+  const cacheDir = path.join(base, 'cache');
+  const vcvars = path.join(base, 'vcvars64.bat');
+  fs.writeFileSync(vcvars, '@exit /b 0\r\n');
+  const clDir = writeFakeCl(path.join(base, 'msvc', 'bin'));
+  const callerEnv = {
+    LVGLUI_CACHE_DIR: cacheDir,
+    SystemRoot: 'C:\\Windows',
+    OPENAI_API_KEY: 'sk-secret',
+    GITHUB_TOKEN: 'ghp_secret',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret',
+    HTTP_PROXY: 'http://proxy:8080',
+    CFLAGS: '-Wall',
+    CUSTOM_APP_VAR: 'keep-me',
+  };
+  let seenChildEnv = null;
+  const run = (_cmd, _args, runOptions) => {
+    seenChildEnv = runOptions.env;
+    // Even if a rogue/legacy stdout echoed secrets, diff filtering must drop them.
+    return {
+      status: 0,
+      stdout: JSON.stringify({
+        Path: `${clDir};C:\\Windows\\System32`,
+        INCLUDE: 'C:\\MSVC\\include',
+        LIB: 'C:\\MSVC\\lib',
+        VCINSTALLDIR: 'C:\\MSVC\\VC\\',
+        OPENAI_API_KEY: 'sk-secret',
+        GITHUB_TOKEN: 'ghp_secret',
+        CFLAGS: '-bad',
+      }),
+      stderr: '',
+    };
+  };
+
+  const res = resolveVcvarsEnv(vcvars, { env: callerEnv, run, tmpDir: path.join(base, 'tmp') });
+  assert.equal(res.ok, true, res.error ?? '');
+  for (const forbidden of ['OPENAI_API_KEY', 'GITHUB_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'HTTP_PROXY', 'CFLAGS', 'CUSTOM_APP_VAR']) {
+    assert.equal(Object.hasOwn(seenChildEnv, forbidden), false, `child env leaked ${forbidden}`);
+    assert.equal(Object.hasOwn(res.env, forbidden), false, `cached env leaked ${forbidden}`);
+  }
+  const files = fs.readdirSync(cacheDir).filter((n) => n.startsWith('vcvars-env-'));
+  assert.equal(files.length, 1);
+  const raw = fs.readFileSync(path.join(cacheDir, files[0]), 'utf8');
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.version, 2);
+  assert.doesNotMatch(raw, /sk-secret|ghp_secret|aws-secret|proxy:8080|CFLAGS|CUSTOM_APP_VAR/);
+  assert.equal(parsed.env.PATH, clDir, 'diff PATH must omit base System32 entry');
+  assert.equal(parsed.env.VCINSTALLDIR, 'C:\\MSVC\\VC\\');
+
+  // P1-17: validateVcvarsEnv accepts mixed-case Path/Include/Lib.
+  assert.equal(validateVcvarsEnv({
+    Path: `${clDir};C:\\Windows\\System32`,
+    Include: 'C:\\MSVC\\include',
+    Lib: 'C:\\MSVC\\lib',
+  }).ok, true);
+
+  // Old v1 cache files must be treated as a miss.
+  parsed.version = 1;
+  fs.writeFileSync(path.join(cacheDir, files[0]), JSON.stringify(parsed));
+  assert.equal(loadCachedVcvarsEnv(vcvars, { env: callerEnv }), null);
 });
 
 test('captureVcvarsEnv runs the prescribed cmd.exe command and validates output', (t) => {
@@ -577,7 +645,7 @@ test('buildHost falls back to build.cmd when capture fails, keeping probe noise 
 test('buildHost invalidates a stale snapshot, retries through build.cmd and refreshes the cache', (t) => {
   const proj = makeHotProject(t);
   const refreshedClDir = writeFakeCl(path.join(proj.base, 'msvc-refreshed'));
-  const refreshedEnv = captureEnvFor(refreshedClDir, { REFRESH_MARK: 'refreshed' });
+  const refreshedEnv = captureEnvFor(refreshedClDir, { VSCMD_VER: '17.9.0-refreshed' });
   const mock = makeDirectRun(proj, {
     directFail: () => ({
       status: 1,
@@ -599,7 +667,7 @@ test('buildHost invalidates a stale snapshot, retries through build.cmd and refr
   const cacheFiles = fs.readdirSync(proj.cacheDir).filter((n) => n.startsWith('vcvars-env-'));
   assert.equal(cacheFiles.length, 1);
   const cached = JSON.parse(fs.readFileSync(path.join(proj.cacheDir, cacheFiles[0]), 'utf8'));
-  assert.equal(cached.env.REFRESH_MARK, 'refreshed');
+  assert.equal(cached.env.VSCMD_VER, '17.9.0-refreshed');
   // configure stamp and Fast Skip stamp are valid after the successful retry.
   assert.ok(fs.existsSync(configureStampPath(proj.buildDir)));
   assert.ok(fs.existsSync(path.join(proj.buildDir, BUILD_STAMP_FILE)));

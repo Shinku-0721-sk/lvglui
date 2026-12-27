@@ -239,6 +239,49 @@ test('scene replay: save, deterministic Fast Skip replay, toStep, branch, source
   assert.equal(selfRun.status, 0, selfRun.stderr);
   assert.equal(loadScene(selfCopyPath).parent, null);
 
+  // P1-21: --verify failure with --save pointing at the same scene must NOT
+  // overwrite the golden baseline; saving to a new path must still succeed.
+  const badBasePath = path.join(fx.projectDir, '.lvglui', 'scenes', 'golden-guard.json');
+  const badBaseRaw = `${JSON.stringify({
+    ...sceneDoc,
+    name: 'golden-guard',
+    baseline: {
+      ...(sceneDoc.baseline ?? {}),
+      finalSha256: '0'.repeat(64),
+      steps: Array.isArray(sceneDoc.baseline?.steps)
+        ? sceneDoc.baseline.steps.map((s) => ({ ...s, sha256: '0'.repeat(64) }))
+        : [],
+    },
+  }, null, 2)}\n`;
+  fs.writeFileSync(badBasePath, badBaseRaw, 'utf8');
+  const blockSelf = runCli([
+    'replay', 'golden-guard',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'scene-golden-guard-self'),
+    '--verify',
+    '--save', 'golden-guard',
+    '--json',
+  ]);
+  assert.equal(blockSelf.status, 1, blockSelf.stdout);
+  assert.equal(blockSelf.json().verifyOk, false);
+  assert.equal(blockSelf.json().savedAs, undefined);
+  assert.match(blockSelf.json().saveBlockedReason ?? '', /覆盖|基线/);
+  assert.equal(fs.readFileSync(badBasePath, 'utf8'), badBaseRaw, 'golden baseline file must remain byte-identical');
+
+  const saveNewOnFail = runCli([
+    'replay', 'golden-guard',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'scene-golden-guard-new'),
+    '--verify',
+    '--save', 'golden-guard-fail-copy',
+    '--json',
+  ]);
+  assert.equal(saveNewOnFail.status, 1, saveNewOnFail.stdout);
+  assert.equal(saveNewOnFail.json().verifyOk, false);
+  assert.equal(saveNewOnFail.json().savedScene?.name, 'golden-guard-fail-copy');
+  assert.equal(fs.existsSync(path.join(fx.projectDir, '.lvglui', 'scenes', 'golden-guard-fail-copy.json')), true);
+  assert.equal(fs.readFileSync(badBasePath, 'utf8'), badBaseRaw, 'golden baseline must still be untouched');
+
   // P0-1 / P1-5: path traversal on --save fails fast with exit 2.
   const travRun = runCli([
     'render',

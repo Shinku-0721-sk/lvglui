@@ -1024,6 +1024,7 @@ async function runReplay(flags, positionals) {
     ...(res.render.interaction ? { interaction: res.render.interaction } : {}),
     ...(res.assertions ? { assertions: res.assertions } : {}),
     ...(res.savedAs ? { savedAs: res.savedAs, savedScene: res.savedAs } : {}),
+    ...(res.saveBlockedReason ? { saveBlockedReason: res.saveBlockedReason } : {}),
     warnings: res.warnings,
     diagnostics: res.diagnostics,
   };
@@ -1045,6 +1046,9 @@ async function runReplay(flags, positionals) {
     }
     if (res.savedAs) {
       console.log(`[lvglui] saved scene: ${res.savedAs.path} (${res.savedAs.stepCount} steps)`);
+    }
+    if (res.saveBlockedReason) {
+      console.error(`[lvglui] save skipped: ${res.saveBlockedReason}`);
     }
     if (!exitOk) {
       console.error(`[lvglui] verify failed: ${(r.verifyReasons ?? []).join('; ')}`);

@@ -427,6 +427,96 @@ function isInsideRoot(rootDir, targetPath) {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+function findLinkedSegment(rootDir, targetPath) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(targetPath);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return null;
+  }
+  let current = rootAbs;
+  for (const part of rel.split(path.sep)) {
+    if (part === '') continue;
+    current = path.join(current, part);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+      throw e;
+    }
+    if (stat.isSymbolicLink()) return current;
+  }
+  return null;
+}
+
+function assertScenePathSafe(rootDir, targetPath) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(targetPath);
+  if (!isInsideRoot(rootAbs, targetAbs)) {
+    throw new Error(`scene 路径不得逃逸出工程根目录 (${rootAbs}): ${JSON.stringify(targetPath)}`);
+  }
+  const linked = findLinkedSegment(rootAbs, targetAbs);
+  if (linked !== null) {
+    throw new Error(`scene 路径包含符号链接或目录联接，拒绝访问: ${path.relative(rootAbs, linked)} (${targetAbs})`);
+  }
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(rootAbs);
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return;
+    throw e;
+  }
+  const cmpRootAbs = process.platform === 'win32' ? rootAbs.toLowerCase() : rootAbs;
+  let probe = targetAbs;
+  while (true) {
+    const cmpProbeAbs = process.platform === 'win32' ? probe.toLowerCase() : probe;
+    if (cmpProbeAbs === cmpRootAbs) break;
+    try {
+      const realProbe = fs.realpathSync(probe);
+      const cmpRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+      const cmpProbe = process.platform === 'win32' ? realProbe.toLowerCase() : realProbe;
+      const rel = path.relative(cmpRoot, cmpProbe);
+      if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error(`scene 真实路径逃逸出工程根目录 (${realRoot}): ${targetAbs}`);
+      }
+      break;
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') {
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+function assertLeafNotSymlink(filePath) {
+  const resolved = path.resolve(filePath);
+  const checks = [resolved];
+  const dir = path.dirname(resolved);
+  if (dir !== resolved) {
+    checks.push(dir);
+    if (path.basename(dir) === 'scenes' && path.basename(path.dirname(dir)) === '.lvglui') {
+      checks.push(path.dirname(dir));
+    }
+  }
+  for (const target of checks) {
+    let stat;
+    try {
+      stat = fs.lstatSync(target);
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') continue;
+      throw e;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(`scene 路径包含符号链接或目录联接，拒绝访问: ${target}`);
+    }
+  }
+}
+
 /**
  * Resolve a scene name or explicit path safely.
  * Pure names (`alarm-flow`) resolve under `<ctx.root>/.lvglui/scenes/<name>.json`.
@@ -468,7 +558,9 @@ export function resolveScenePath(ctx, nameOrPath, {
     }
     const scenesDir = path.join(root, '.lvglui', 'scenes');
     const resolved = path.resolve(scenesDir, `${nameOrPath}.json`);
-    if (!isInsideRoot(scenesDir, resolved)) {
+    if (!allowOutsideRoot) {
+      assertScenePathSafe(root, resolved);
+    } else if (!isInsideRoot(scenesDir, resolved)) {
       throw new Error(`scene 名称越界: ${JSON.stringify(nameOrPath)}`);
     }
     return resolved;
@@ -484,8 +576,8 @@ export function resolveScenePath(ctx, nameOrPath, {
 
   const base = baseDir ? path.resolve(baseDir) : root;
   const resolved = path.resolve(base, nameOrPath);
-  if (!allowOutsideRoot && !isInsideRoot(root, resolved)) {
-    throw new Error(`scene 路径不得逃逸出工程根目录 (${root}): ${JSON.stringify(nameOrPath)}`);
+  if (!allowOutsideRoot) {
+    assertScenePathSafe(root, resolved);
   }
   return resolved;
 }
@@ -530,15 +622,23 @@ function validateSceneObject(obj, sourceLabel = 'scene') {
  * Atomically persist a scene JSON object to disk (same-directory temp file +
  * rename).
  */
-export function saveScene(filePath, sceneObj) {
+export function saveScene(filePath, sceneObj, { root, allowOutsideRoot = false } = {}) {
   validateSceneObject(sceneObj, filePath);
   const resolved = path.resolve(filePath);
+  if (!allowOutsideRoot) {
+    if (root) assertScenePathSafe(root, resolved);
+    else assertLeafNotSymlink(resolved);
+  }
   const dir = path.dirname(resolved);
   fs.mkdirSync(dir, { recursive: true });
+  if (!allowOutsideRoot) {
+    if (root) assertScenePathSafe(root, resolved);
+    else assertLeafNotSymlink(resolved);
+  }
   const rand = Math.random().toString(36).slice(2, 10);
   const tmp = path.join(dir, `.${path.basename(resolved)}.tmp-${process.pid}-${rand}`);
   try {
-    fs.writeFileSync(tmp, `${JSON.stringify(sceneObj, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(tmp, `${JSON.stringify(sceneObj, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
     fs.renameSync(tmp, resolved);
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
@@ -548,8 +648,12 @@ export function saveScene(filePath, sceneObj) {
 }
 
 /** Read and strictly validate a `lvglui-scene-v1` file. */
-export function loadScene(filePath) {
+export function loadScene(filePath, { root, allowOutsideRoot = false } = {}) {
   const resolved = path.resolve(filePath);
+  if (!allowOutsideRoot) {
+    if (root) assertScenePathSafe(root, resolved);
+    else assertLeafNotSymlink(resolved);
+  }
   let raw;
   try {
     raw = fs.readFileSync(resolved, 'utf8');
@@ -573,7 +677,8 @@ export function listScenes(ctx) {
   const root = ctx?.root ? path.resolve(ctx.root) : process.cwd();
   const scenesDir = path.join(root, '.lvglui', 'scenes');
   try {
-    if (!fs.statSync(scenesDir).isDirectory()) return [];
+    assertScenePathSafe(root, scenesDir);
+    if (!fs.lstatSync(scenesDir).isDirectory()) return [];
   } catch {
     return [];
   }
@@ -588,11 +693,11 @@ export function listScenes(ctx) {
   const entries = fs.readdirSync(scenesDir, { withFileTypes: true });
   const items = [];
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.json')) continue;
+    if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.toLowerCase().endsWith('.json')) continue;
     const full = path.join(scenesDir, entry.name);
     let scene;
     try {
-      scene = loadScene(full);
+      scene = loadScene(full, { root });
     } catch {
       continue;
     }
@@ -743,7 +848,10 @@ export function replayScene(ctx, opts = {}) {
     baseDir,
     allowOutsideRoot: opts.allowOutsideRoot === true,
   });
-  const scene = loadScene(scenePath);
+  const scene = loadScene(scenePath, {
+    root: ctx?.root,
+    allowOutsideRoot: opts.allowOutsideRoot === true,
+  });
   const totalSavedSteps = scene.steps.length;
 
   let targetStep = totalSavedSteps;
@@ -931,43 +1039,48 @@ export function replayScene(ctx, opts = {}) {
   const verifyOk = verify ? verifyReasons.length === 0 : null;
 
   let savedAs = null;
+  let saveBlockedReason = null;
   if (savePath) {
     const isSelfOverwrite = sameNormalizedPath(savePath, scenePath);
-    const parent = isSelfOverwrite
-      ? (scene.parent ?? null)
-      : ((branched || targetStep < totalSavedSteps)
-        ? { name: scene.name ?? sceneNameFromPath(scenePath), path: scenePath, fromStep: targetStep }
-        : null);
-    const failure = (assertions?.ok === false || budgetExceeded)
-      ? {
-          ...(assertions?.ok === false ? { expectFailed: assertions.results.filter((r) => !r.ok) } : {}),
-          ...(budgetExceeded ? { heapBudgetExceeded: true } : {}),
-        }
-      : null;
-    const newScene = buildSceneFromRender(effectiveCtx, renderRes, {
-      name: sceneNameFromPath(savePath),
-      scenePath: savePath,
-      baseDir,
-      fingerprint: currentFp,
-      toolchain: currentFp.toolchain,
-      page: savedPage,
-      scroll: scene.setup?.scroll ?? null,
-      frames: scene.setup?.frames ?? 12,
-      seed: scene.setup?.seed ?? DEFAULT_SEED,
-      mock: scene.setup?.mock ?? null,
-      steps: effectiveSteps,
-      maxHeapPct: effectiveMaxHeapPct,
-      expect: effectiveExpect,
-      failure,
-      parent,
-    });
-    saveScene(savePath, newScene);
-    savedAs = {
-      name: newScene.name,
-      path: savePath,
-      stepCount: newScene.steps.length,
-      parent,
-    };
+    if (verify && verifyOk === false && isSelfOverwrite) {
+      saveBlockedReason = 'verify 失败，拒绝覆盖原黄金基线剧本（如需保存失败现场，请将 --save 指向新路径）';
+    } else {
+      const parent = isSelfOverwrite
+        ? (scene.parent ?? null)
+        : ((branched || targetStep < totalSavedSteps)
+          ? { name: scene.name ?? sceneNameFromPath(scenePath), path: scenePath, fromStep: targetStep }
+          : null);
+      const failure = (assertions?.ok === false || budgetExceeded)
+        ? {
+            ...(assertions?.ok === false ? { expectFailed: assertions.results.filter((r) => !r.ok) } : {}),
+            ...(budgetExceeded ? { heapBudgetExceeded: true } : {}),
+          }
+        : null;
+      const newScene = buildSceneFromRender(effectiveCtx, renderRes, {
+        name: sceneNameFromPath(savePath),
+        scenePath: savePath,
+        baseDir,
+        fingerprint: currentFp,
+        toolchain: currentFp.toolchain,
+        page: savedPage,
+        scroll: scene.setup?.scroll ?? null,
+        frames: scene.setup?.frames ?? 12,
+        seed: scene.setup?.seed ?? DEFAULT_SEED,
+        mock: scene.setup?.mock ?? null,
+        steps: effectiveSteps,
+        maxHeapPct: effectiveMaxHeapPct,
+        expect: effectiveExpect,
+        failure,
+        parent,
+      });
+      saveScene(savePath, newScene, { root: effectiveCtx.root, allowOutsideRoot: false });
+      savedAs = {
+        name: newScene.name,
+        path: savePath,
+        stepCount: newScene.steps.length,
+        parent,
+      };
+    }
   }
 
   const replay = {
@@ -995,6 +1108,7 @@ export function replayScene(ctx, opts = {}) {
     verifyOk,
     ...(verifyReasons.length > 0 ? { verifyReasons } : {}),
     ...(savedAs ? { savedAs } : {}),
+    ...(saveBlockedReason ? { saveBlockedReason } : {}),
   };
 
   return {
@@ -1004,6 +1118,7 @@ export function replayScene(ctx, opts = {}) {
     render: renderRes,
     assertions,
     savedAs,
+    ...(saveBlockedReason ? { saveBlockedReason } : {}),
     warnings: renderRes.meta?.warnings ?? [],
     diagnostics: renderRes.diagnostics,
   };

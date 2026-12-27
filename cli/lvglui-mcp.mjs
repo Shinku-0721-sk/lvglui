@@ -1148,6 +1148,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       ...(r.interaction?.stepDiffs ? { stepDiffs: r.interaction.stepDiffs } : {}),
       ...(res.assertions ? { assertions: res.assertions } : {}),
       ...(res.savedAs ? { savedScene: res.savedAs } : {}),
+      ...(res.saveBlockedReason ? { saveBlockedReason: res.saveBlockedReason } : {}),
       warnings: res.warnings,
       ...treeField,
       diagnostics: res.diagnostics,
