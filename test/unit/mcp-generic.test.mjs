@@ -546,3 +546,71 @@ test('M24a: render_ui validates simCommand, simDurationMs, simTimeoutMs and tick
     assert.equal(r.isError, true, `expected rejection for ${JSON.stringify(args)}`);
   }
 });
+
+test('M24c P0-1: MCP stdio server drains async requests on immediate EOF and preserves strict FIFO order', async () => {
+  const base = tempDir('lvglui-mcp-serial-');
+  const delayScript = path.join(base, 'delay.mjs');
+  fs.writeFileSync(delayScript, 'setTimeout(() => { process.stdout.write(JSON.stringify({ done: true }) + "\\n"); }, 180);\n', 'utf8');
+  const runChild = (lines) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SERVER], {
+      cwd: base,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const received = [];
+    let stderr = '';
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      try { received.push(JSON.parse(line)); } catch { /* ignore */ }
+    });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, received, stderr }));
+    for (const msg of lines) child.stdin.write(`${JSON.stringify(msg)}\n`);
+    child.stdin.end();
+  });
+
+  try {
+    // 1. initialize + async render_ui with delayed simCommand followed immediately by EOF.
+    const eofRes = await runChild([
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {} } },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'render_ui',
+          arguments: {
+            project: base,
+            simCommand: [process.execPath, delayScript],
+            simDurationMs: 100,
+          },
+        },
+      },
+    ]);
+    assert.equal(eofRes.code, 0, eofRes.stderr);
+    assert.deepEqual(eofRes.received.map((m) => m.id), [1, 2]);
+
+    // 2. Slow async request followed by fast ping must reply strictly in [slowId, pingId] order.
+    const orderRes = await runChild([
+      {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'render_ui',
+          arguments: {
+            project: base,
+            simCommand: [process.execPath, delayScript],
+            simDurationMs: 100,
+          },
+        },
+      },
+      { jsonrpc: '2.0', id: 11, method: 'ping', params: {} },
+    ]);
+    assert.equal(orderRes.code, 0, orderRes.stderr);
+    assert.deepEqual(orderRes.received.map((m) => m.id), [10, 11]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

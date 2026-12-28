@@ -42,12 +42,28 @@ test('parseSimCommand splits quoted args without shell interpolation and rejects
     'node', 'sim.mjs', 'a;rm -rf /', '$(whoami)', '`id`',
   ]);
 
-  for (const bad of ['', '   ', 'node "unterminated', "node 'unterminated", 'node trail\\', 'node a\0b', 123, null]) {
+  for (const bad of ['', '   ', 'node "unterminated', "node 'unterminated", 'node a\0b', 123, null]) {
     assert.throws(() => parseSimCommand(bad), /sim 命令/);
   }
+  assert.throws(() => parseSimCommand('node trail\\', { platform: 'linux' }), /sim 命令/);
   assert.throws(() => normalizeSimCommandArgv([]), /非空/);
   assert.throws(() => normalizeSimCommandArgv(['node', '']), /非空/);
   assert.throws(() => normalizeSimCommandArgv(['node', 'a\0b']), /\\0/);
+});
+
+test('M24c P1-4: parseSimCommand preserves unquoted Windows backslashes', () => {
+  assert.deepEqual(
+    parseSimCommand('node examples\\demo-sensor\\sim_sensor.mjs', { platform: 'win32' }),
+    ['node', 'examples\\demo-sensor\\sim_sensor.mjs'],
+  );
+  assert.deepEqual(
+    parseSimCommand('node .\\sim.mjs C:\\Users\\Alice\\sim.exe', { platform: 'win32' }),
+    ['node', '.\\sim.mjs', 'C:\\Users\\Alice\\sim.exe'],
+  );
+  assert.deepEqual(
+    parseSimCommand('"C:\\Program Files\\node.exe" "examples\\demo-sensor\\sim_sensor.mjs"', { platform: 'win32' }),
+    ['C:\\Program Files\\node.exe', 'examples\\demo-sensor\\sim_sensor.mjs'],
+  );
 });
 
 test('runSimulator active for-loop mode supports set, push (single/array), at, wait lockstep, env vars, and done', async (t) => {
@@ -320,4 +336,44 @@ test('renderProject / renderProjectAsync reject sim + simTrace together and sync
   assert.equal(conflictAsync.ok, false);
   assert.equal(conflictAsync.error.stage, 'sim');
   assert.match(conflictAsync.error.message, /cannot be combined/);
+});
+
+test('M24c P0-2: active mode allows final events and done:true after wait hits durationMs', async (t) => {
+  const dir = tempDir(t);
+  const closingScript = writeScript(dir, 'closing.mjs', `
+    import readline from 'node:readline';
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    process.stdout.write(JSON.stringify({ set: { a: 1 }, wait: 100 }) + '\\n');
+    const ack = JSON.parse(await new Promise((r) => rl.once('line', r)));
+    if (ack.done) {
+      process.stdout.write(JSON.stringify({ set: { a: 2 }, done: true }) + '\\n');
+    }
+    rl.close();
+  `);
+  const res = await runSimulator({
+    command: [process.execPath, closingScript],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+  });
+  assert.equal(res.stats.exitCode, 0);
+  assert.deepEqual(res.simTrace.events, [
+    { t: 0, set: { a: 1 } },
+    { t: 100, set: { a: 2 } },
+  ]);
+
+  // Verify the shipped example simulator runs cleanly across durations.
+  const exampleScript = path.resolve(import.meta.dirname, '../../examples/demo-sensor/sim_sensor.mjs');
+  for (const dur of [2000, 1000, 300]) {
+    const ex = await runSimulator({
+      command: [process.execPath, exampleScript],
+      durationMs: dur,
+      tickMs: 16,
+      seed: 1,
+      timeoutMs: 5000,
+    });
+    assert.equal(ex.stats.exitCode, 0);
+    assert.ok(ex.simTrace.events.length >= Math.ceil(dur / 250), `duration=${dur}: got ${ex.simTrace.events.length}`);
+    assert.equal(ex.simTrace.protocol, SIM_PROTOCOL);
+  }
 });

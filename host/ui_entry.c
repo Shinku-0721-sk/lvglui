@@ -53,6 +53,8 @@ static int s_height;
 static bool s_attached;
 static uint32_t s_virtual_time_ms;
 static ui_sim_hook_t s_sim_hook;
+static ui_advance_fn_t s_advance_fn;
+static int s_tick_ms = 33;
 /* -1 = 走 LVGLUI_ENTRY（单入口老路子）；>=0 = 走 ui_page_show(index)。 */
 static int s_page = -1;
 
@@ -704,13 +706,20 @@ int ui_pointer_event(int x, int y, int pressed)
     return 0;
 }
 
-/* Advance the virtual clock in the same 33 ms cadence as the renderer,
-   sending the remaining partial tick as one final frame. */
+/* Advance the virtual clock in the configured cadence (default 33 ms), or
+   delegate to the simulation scheduler when registered for exact 1 ms event
+   alignment. */
 static void tick_advance(int ms)
 {
-    while(ms >= 33) {
-        ui_tick(33);
-        ms -= 33;
+    if(ms <= 0) return;
+    if(s_advance_fn) {
+        s_advance_fn((uint32_t)ms);
+        return;
+    }
+    int step = (s_tick_ms > 0) ? s_tick_ms : 33;
+    while(ms >= step) {
+        ui_tick((uint32_t)step);
+        ms -= step;
     }
     if(ms > 0) ui_tick((uint32_t)ms);
 }
@@ -750,9 +759,10 @@ int ui_longpress(int x, int y, int hold_ms)
        automatically; long-press timing is derived from those timestamps. */
     tick_advance(hold_ms);
 
-    /* A trailing partial tick did not run the 33 ms read timer; sample once
-       more at exactly hold_ms so a long-press threshold lands on time. */
-    if(hold_ms % 33 != 0) lv_indev_read(s_pointer);
+    /* A trailing partial tick did not run the read timer; sample once more at
+       exactly hold_ms so a long-press threshold lands on time. */
+    int cadence = (s_tick_ms > 0) ? s_tick_ms : 33;
+    if(hold_ms % cadence != 0) lv_indev_read(s_pointer);
 
     s_pointer_state = LV_INDEV_STATE_RELEASED;
     lv_indev_read(s_pointer);
@@ -776,21 +786,21 @@ int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms)
     s_pointer_state = LV_INDEV_STATE_PRESSED;
     lv_indev_read(s_pointer);
 
-    int frame = 33;
+    int frame = (s_tick_ms > 0) ? s_tick_ms : 33;
     int full = duration_ms / frame;
     int rem = duration_ms % frame;
     int elapsed = 0;
     if(full >= 1) {
-        /* 按累计虚拟时间插值，而不是按整帧数均分：duration 不是 33 的整数倍时
+        /* 按累计虚拟时间插值，而不是按整帧数均分：duration 不是 frame 的整数倍时
            （默认 200ms、短滑 65ms），终点必须在最后一拍补 rem ms 时才抵达，
-           否则会在 full*33ms 就冲到终点、剩下的 rem ms 原地干等。 */
+           否则会在 full*frame 就冲到终点、剩下的 rem ms 原地干等。 */
         for(int i = 1; i <= full; i++) {
             elapsed += frame;
             s_pointer_point.x = (lv_coord_t)(x1 + (int)(((long long)(x2 - x1) * elapsed) / duration_ms));
             s_pointer_point.y = (lv_coord_t)(y1 + (int)(((long long)(y2 - y1) * elapsed) / duration_ms));
-            ui_tick((uint32_t)frame);
+            tick_advance(frame);
         }
-        /* The read timer runs on the 33 ms frame grid, so the partial tick does
+        /* The read timer runs on the frame grid, so the partial tick does
            not sample the endpoint on its own. Read it explicitly: this is a
            real move sample (not a duplicate of the previous point), which both
            delivers the destination to LVGL and leaves the correct per-ms
@@ -798,14 +808,14 @@ int ui_swipe(int x1, int y1, int x2, int y2, int duration_ms, int settle_ms)
         if(rem > 0) {
             s_pointer_point.x = x2;
             s_pointer_point.y = y2;
-            ui_tick((uint32_t)rem);
+            tick_advance(rem);
             lv_indev_read(s_pointer);
         }
     }
     else {
         s_pointer_point.x = x2;
         s_pointer_point.y = y2;
-        ui_tick((uint32_t)duration_ms);
+        tick_advance(duration_ms);
         lv_indev_read(s_pointer);
     }
 
@@ -833,7 +843,7 @@ int ui_key(uint32_t key, int wait_ms)
     s_keypad_key = key;
     s_keypad_state = LV_INDEV_STATE_PRESSED;
     lv_indev_read(s_keypad);
-    ui_tick(33);
+    tick_advance(33);
     s_keypad_state = LV_INDEV_STATE_RELEASED;
     lv_indev_read(s_keypad);
     if(wait_ms > 0) tick_advance(wait_ms);
@@ -852,7 +862,7 @@ int ui_encoder_turn(int steps, int wait_ms)
         s_encoder_diff += dir;
         s_encoder_state = LV_INDEV_STATE_RELEASED;
         lv_indev_read(s_encoder);
-        ui_tick(16);
+        tick_advance(16);
     }
     if(wait_ms > 0) tick_advance(wait_ms);
     else ui_tick(0);
@@ -1222,6 +1232,16 @@ int ui_attach(int width, int height)
 void ui_set_sim_hook(ui_sim_hook_t hook)
 {
     s_sim_hook = hook;
+}
+
+void ui_set_advance_fn(ui_advance_fn_t fn)
+{
+    s_advance_fn = fn;
+}
+
+void ui_set_tick_ms(int tick_ms)
+{
+    s_tick_ms = (tick_ms >= 1 && tick_ms <= 33) ? tick_ms : 33;
 }
 
 void ui_advance_ms(uint32_t ms)

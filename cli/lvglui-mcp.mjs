@@ -914,6 +914,11 @@ export async function callTool(name, args = {}, serverOptions = {}) {
             frames: args.frames,
             seed: args.seed,
             mock: r.mock ?? args.mock ?? null,
+            tickMs: r.tickMs ?? args.tickMs ?? null,
+            simDurationMs: r.simDurationMs ?? args.simDurationMs ?? null,
+            simTrace: r.simTrace ?? null,
+            simMeta: r.simMeta ?? null,
+            framesExplicit: r.framesExplicit,
             steps: rawSteps,
             maxHeapPct: args.maxHeapPct,
             expect: args.expect,
@@ -1366,41 +1371,50 @@ async function handle(msg, serverOptions = {}) {
 
 export function startServer(serverOptions = {}) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  // Strictly serialize JSON-RPC requests so concurrent async tool calls
+  // (e.g. render_ui with simCommand) never race on .lvglui/out or reply out of
+  // order. On stdin EOF, drain all queued requests before exiting.
+  let chain = Promise.resolve();
 
   rl.on('line', (line) => {
     const s = line.trim();
     if (!s) return;
 
-    let msg;
-    try {
-      msg = JSON.parse(s);
-    } catch {
-      process.stdout.write(`${JSON.stringify(rpcError(null, -32700, 'parse error'))}\n`);
-      return;
-    }
+    chain = chain.then(async () => {
+      let msg;
+      try {
+        msg = JSON.parse(s);
+      } catch {
+        process.stdout.write(`${JSON.stringify(rpcError(null, -32700, 'parse error'))}\n`);
+        return;
+      }
 
-    if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
-      process.stdout.write(`${JSON.stringify(rpcError(msg?.id ?? null, -32600, 'invalid request'))}\n`);
-      return;
-    }
+      if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
+        process.stdout.write(`${JSON.stringify(rpcError(msg?.id ?? null, -32600, 'invalid request'))}\n`);
+        return;
+      }
 
-    if (msg.jsonrpc !== '2.0') {
-      process.stdout.write(`${JSON.stringify(rpcError(msg.id ?? null, -32600, 'invalid request: jsonrpc must be 2.0'))}\n`);
-      return;
-    }
+      if (msg.jsonrpc !== '2.0') {
+        process.stdout.write(`${JSON.stringify(rpcError(msg.id ?? null, -32600, 'invalid request: jsonrpc must be 2.0'))}\n`);
+        return;
+      }
 
-    handle(msg, serverOptions)
-      .then((out) => {
+      try {
+        const out = await handle(msg, serverOptions);
         if (out) process.stdout.write(`${JSON.stringify(out)}\n`);
-      })
-      .catch((e) => {
+      } catch (e) {
         if (msg.id !== undefined) {
           process.stdout.write(`${JSON.stringify(rpcError(msg.id, -32603, String(e?.message ?? e)))}\n`);
         }
-      });
+      }
+    }).catch(() => {
+      // Errors are converted to JSON-RPC error responses inside the handler.
+    });
   });
 
-  rl.on('close', () => process.exit(0));
+  rl.on('close', () => {
+    chain.finally(() => process.exit(0));
+  });
   return rl;
 }
 

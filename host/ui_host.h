@@ -149,6 +149,12 @@ void ui_timers_run(void);
  * during multi-frame gestures (longpress / swipe / drag / key / enc). */
 typedef void (*ui_sim_hook_t)(uint32_t virtual_time_ms);
 void ui_set_sim_hook(ui_sim_hook_t hook);
+/* Headless-only: register an optional custom advance callback so gesture waits
+ * and holds align strictly to 1 ms simulation events and configurable tickMs. */
+typedef void (*ui_advance_fn_t)(uint32_t ms);
+void ui_set_advance_fn(ui_advance_fn_t fn);
+/* Headless-only: configure the gesture cadence step (default 33 ms). */
+void ui_set_tick_ms(int tick_ms);
 
 /* Headless-only runtime target resolution for `@name` gestures. Updates
  * layout on the active screen (fallback: lv_layer_top()), rejects missing,

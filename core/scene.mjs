@@ -305,6 +305,27 @@ export function materializeTimelineMockSteps(initialMock, steps, scratchDir) {
   return files;
 }
 
+/**
+ * Materialize per-step mock files preserving earlier `simTrace` `set` keys:
+ * - `merge: true` writes ONLY the step's delta keys and marks `merge: true`
+ *   (so shot.exe executes `mock_merge:<path>` without wiping sim keys).
+ * - `merge: false` writes the explicit replacement object and marks `merge: false`
+ *   (so shot.exe executes `mock:<path>` full replace).
+ */
+export function materializeTimelineMockStepDeltas(steps, scratchDir) {
+  const files = new Map();
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (step.type !== 'mock') continue;
+    const isMerge = step.merge !== false;
+    const validated = validateMockObject(step.mock, `step ${i + 1} mock`);
+    const filePath = path.join(scratchDir, `step-${i + 1}.json`);
+    fs.writeFileSync(filePath, `${JSON.stringify(validated)}\n`, 'utf8');
+    files.set(i, { path: filePath, merge: isMerge });
+  }
+  return files;
+}
+
 function collectSourceFiles(dir, prefix, matchFn, out) {
   if (!dir || !fs.existsSync(dir)) return;
   const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -625,6 +646,9 @@ function validateSceneObject(obj, sourceLabel = 'scene') {
       throw new Error(`${sourceLabel}: setup.simDurationMs 必须是 0..${MAX_SIM_DURATION_MS} 的整数`);
     }
   }
+  if (obj.setup.framesExplicit !== undefined && typeof obj.setup.framesExplicit !== 'boolean') {
+    throw new Error(`${sourceLabel}: setup.framesExplicit 必须是 boolean`);
+  }
   if (obj.simTrace !== undefined && obj.simTrace !== null) {
     validateSimTrace(obj.simTrace);
   }
@@ -830,6 +854,9 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
     ? validateSimTrace(rawSimTrace)
     : null;
   const resolvedSimMeta = options.simMeta ?? renderResult?.simMeta ?? null;
+  const resolvedFramesExplicit = options.framesExplicit !== undefined
+    ? options.framesExplicit
+    : (meta.framesExplicit ?? renderResult?.framesExplicit);
 
   const setup = {
     page: resolvedPage,
@@ -839,6 +866,9 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
     mock: meta.mock ?? options.mock ?? null,
     ...(resolvedTickMs !== null && resolvedTickMs !== FRAME_MS ? { tickMs: resolvedTickMs } : {}),
     ...(resolvedSimDurationMs !== null ? { simDurationMs: resolvedSimDurationMs } : {}),
+    ...(resolvedSimDurationMs !== null && typeof resolvedFramesExplicit === 'boolean'
+      ? { framesExplicit: resolvedFramesExplicit }
+      : {}),
   };
 
   return {
@@ -962,8 +992,10 @@ export function replayScene(ctx, opts = {}) {
 
   const savedTickMs = scene.setup?.tickMs;
   const savedSimDurationMs = scene.setup?.simDurationMs;
+  const savedFramesExplicit = scene.setup?.framesExplicit;
   let effectiveSimTrace;
   let effectiveSimDurationMs = savedSimDurationMs;
+  let simInitMs;
 
   if (scene.simTrace) {
     const validatedTrace = validateSimTrace(scene.simTrace);
@@ -979,18 +1011,22 @@ export function replayScene(ctx, opts = {}) {
       const branchVt = Number.isSafeInteger(baseVt) && baseVt >= 0 ? baseVt : fallbackVt;
       effectiveSimTrace = {
         ...validatedTrace,
+        durationMs: branchVt,
         events: validatedTrace.events.filter((ev) => ev.t <= branchVt),
       };
-      if (!branched && targetStep < totalSavedSteps) {
-        effectiveSimDurationMs = branchVt;
-      } else if (branched) {
-        effectiveSimDurationMs = branchVt;
+      effectiveSimDurationMs = branchVt;
+      if (branched && prefixSteps.length === 0) {
+        simInitMs = branchVt;
       }
     }
   }
 
+  const preserveImplicitFrames = savedSimDurationMs !== undefined
+    && savedSimDurationMs !== null
+    && savedFramesExplicit === false;
+
   const renderOpts = {
-    frames: scene.setup?.frames ?? 12,
+    ...(preserveImplicitFrames ? { framesExplicit: false } : { frames: scene.setup?.frames ?? 12 }),
     seed: validateSeed(scene.setup?.seed),
     mock: scene.setup?.mock ?? undefined,
     page: usePage,
@@ -1001,6 +1037,7 @@ export function replayScene(ctx, opts = {}) {
     outDir: opts.outDir,
     ...(savedTickMs !== undefined && savedTickMs !== null ? { tickMs: savedTickMs } : {}),
     ...(effectiveSimDurationMs !== undefined && effectiveSimDurationMs !== null ? { simDurationMs: effectiveSimDurationMs } : {}),
+    ...(simInitMs !== undefined ? { simInitMs } : {}),
     ...(effectiveSimTrace ? { simTrace: effectiveSimTrace } : {}),
     ...(effectiveSteps.length > 0 ? { gestures: effectiveSteps } : {}),
   };
@@ -1132,6 +1169,7 @@ export function replayScene(ctx, opts = {}) {
         simDurationMs: effectiveSimDurationMs ?? null,
         simTrace: effectiveSimTrace ?? null,
         simMeta: scene.simMeta ?? null,
+        ...(savedFramesExplicit !== undefined ? { framesExplicit: savedFramesExplicit } : {}),
         steps: effectiveSteps,
         maxHeapPct: effectiveMaxHeapPct,
         expect: effectiveExpect,

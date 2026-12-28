@@ -202,12 +202,14 @@ test('M24a sim-queue: lossless FIFO queue, Fast Skip, baked offline replay, and 
   assert.equal(rep.replay.actualSha256, r1.meta.png.sha256);
 
   // 4. Branch truncation from step 0 (t=2ms): post-fork t=15 and t=50 events must NOT overwrite branch!
+  //    AND P1-8: partial --branch-mock must preserve t=0 simTrace key `seq=1` (not revert to 0)!
   const branchRun = runCli([
     'replay', 'sim-timeline',
     '--project', fx.projectDir,
     '--out', path.join(fx.outDir, 'sim-branch'),
     '--to-step', '0',
     '--branch-mock', '{"temp":88.0,"status":"BRANCH"}',
+    '--save', 'sim-timeline-branched',
     '--json',
   ]);
   assert.equal(branchRun.status, 0, `branch replay failed:\n${branchRun.stdout}\n${branchRun.stderr}`);
@@ -216,5 +218,80 @@ test('M24a sim-queue: lossless FIFO queue, Fast Skip, baked offline replay, and 
   const brTree = readTree(br.treePath).root;
   assert.equal(findByName(brTree, 'lbl_temp')?.text, '88.0C');
   assert.equal(findByName(brTree, 'lbl_status')?.text, 'BRANCH');
+  assert.equal(findByName(brTree, 'lbl_seq')?.text, 'SEQ:1'); // preserved from t=0 simTrace set!
   assert.equal(findByName(brTree, 'lbl_pulse')?.text, 'PULSE:2/30'); // only t=0 burst (10+20), NOT t=15/50!
+  const brSaved = loadScene(br.savedScene.path);
+  assert.equal(brSaved.simTrace.durationMs, 2); // P2-1: matches branchVt
+
+  // 5. P1-3 + P1-8: 0-step baked sim scene branching advances to branchVt=100 first,
+  //    then merges branchMock preserving seq=3 without reverting to 0 or getting overwritten by t=50!
+  const zeroBranchRun = runCli([
+    'replay', 'sim-baked',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'sim-zero-branch'),
+    '--branch-mock', '{"temp":88.0,"status":"BRANCH"}',
+    '--json',
+  ]);
+  assert.equal(zeroBranchRun.status, 0, `0-step branch replay failed:\n${zeroBranchRun.stdout}\n${zeroBranchRun.stderr}`);
+  const zb = zeroBranchRun.json();
+  assert.equal(zb.buildMs, 0);
+  const zbTree = readTree(zb.treePath).root;
+  assert.equal(findByName(zbTree, 'lbl_temp')?.text, '88.0C');
+  assert.equal(findByName(zbTree, 'lbl_status')?.text, 'BRANCH');
+  assert.equal(findByName(zbTree, 'lbl_seq')?.text, 'SEQ:3');
+  assert.equal(findByName(zbTree, 'lbl_pulse')?.text, 'PULSE:4/100');
+
+  // 6. P1-2: omit --frames with --sim-duration 200 (default tickMs=33), save scene, replay --verify.
+  const implScript = path.join(simDir, 'implicit.mjs');
+  fs.writeFileSync(implScript, `
+    process.stdout.write(JSON.stringify({
+      set: { temp: 28.0, seq: 5, status: 'IMP' },
+      push: [{ topic: 'pulse', value: 12 }],
+      done: true,
+    }) + '\\n');
+  `, 'utf8');
+  const implSave = runCli([
+    'render',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'sim-implicit'),
+    '--sim', `"${process.execPath}" "${implScript}"`,
+    '--sim-duration', '200',
+    '--save', 'sim-implicit',
+    '--json',
+  ]);
+  assert.equal(implSave.status, 0, `implicit frames sim render failed:\n${implSave.stdout}\n${implSave.stderr}`);
+  const implRes = implSave.json();
+  assert.equal(implRes.meta.virtualTimeMs, 200);
+  assert.equal(loadScene(implRes.savedScene.path).setup.framesExplicit, false);
+  fs.rmSync(implScript, { force: true });
+
+  const implReplay = runCli([
+    'replay', 'sim-implicit',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'sim-implicit-replay'),
+    '--verify',
+    '--json',
+  ]);
+  assert.equal(implReplay.status, 0, `implicit frames replay failed:\n${implReplay.stdout}\n${implReplay.stderr}`);
+  const ir = implReplay.json();
+  assert.equal(ir.verifyOk, true);
+  assert.equal(ir.replay.virtualTimeMatch, true);
+  assert.equal(ir.replay.pixelMatch, true);
+  assert.equal(ir.meta.virtualTimeMs, 200);
+
+  // 7. P1-9: --all-pages --tick-ms 10 passes tickMs into each page render.
+  const basicFx = ensureFixture('basic');
+  if (!basicFx.skip) {
+    const allPagesTick = runCli([
+      'render',
+      '--project', basicFx.projectDir,
+      '--out', path.join(basicFx.outDir, 'm24c-all-pages-tick'),
+      '--all-pages',
+      '--frames', '2',
+      '--tick-ms', '10',
+      '--json',
+    ]);
+    assert.equal(allPagesTick.status, 0, `all-pages tick-ms failed:\n${allPagesTick.stdout}\n${allPagesTick.stderr}`);
+    assert.equal(allPagesTick.json().meta.tickMs, 10);
+  }
 });

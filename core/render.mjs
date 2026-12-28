@@ -41,7 +41,7 @@ import {
 import {
   DEFAULT_SEED,
   MOCK_SETTLE_MS,
-  materializeTimelineMockSteps,
+  materializeTimelineMockStepDeltas,
   normalizeTimelineSteps,
   validateSeed,
 } from './scene.mjs';
@@ -263,7 +263,7 @@ function stepRecord(step, number, atMs, artifacts, resolved = null) {
   throw new Error(`step ${number}: unknown gesture type ${JSON.stringify(step.type)}`);
 }
 
-function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
+function captureSteps(scratch, outDir, steps, geometry, initialFrames, tickMs = FRAME_MS) {
   const stepDir = path.join(outDir, 'taps');
   fs.mkdirSync(stepDir, { recursive: true });
 
@@ -286,7 +286,7 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
   const initialScreen = baselineTree?.root?.name || baselineTree?.name || null;
 
   const stepSnapshots = [];
-  let atMs = initialFrames * FRAME_MS;
+  let atMs = initialVirtualTimeMs ?? (initialFrames * tickMs);
   const stepsOut = steps.map((step, i) => {
     const stepNumber = i + 1;
     const png = `taps/step-${stepNumber}.png`;
@@ -329,7 +329,7 @@ function captureSteps(scratch, outDir, steps, geometry, initialFrames) {
   const stepDiffs = buildStepDiffs(initialSnapshot, stepSnapshots);
   return {
     initialFrames,
-    frameMs: FRAME_MS,
+    frameMs: tickMs,
     ...(initialVirtualTimeMs !== null ? { initialVirtualTimeMs } : {}),
     ...(initialPngSha256 !== null ? { initialPngSha256 } : {}),
     ...(initialScreen ? { initialScreen } : {}),
@@ -812,9 +812,22 @@ export function renderProject(ctx, options = {}) {
     if (effectiveTickMs === null) effectiveTickMs = simTrace.tickMs;
     if (effectiveSimDurationMs === null) effectiveSimDurationMs = simTrace.durationMs;
   }
+  let effectiveSimInitMs = null;
+  if (opts.simInitMs !== undefined && opts.simInitMs !== null) {
+    if (!Number.isSafeInteger(opts.simInitMs) || opts.simInitMs < 0 || opts.simInitMs > MAX_SIM_DURATION_MS) {
+      return fail('sim', `simInitMs must be an integer between 0 and ${MAX_SIM_DURATION_MS}`);
+    }
+    effectiveSimInitMs = opts.simInitMs;
+  }
   if ((simTrace !== null || effectiveSimDurationMs !== null) && opts.allPages === true) {
     return fail('sim', 'sim / simTrace cannot be combined with --all-pages; render one page at a time');
   }
+  // Expose sim context immediately so save-on-fail preserves it even when
+  // shot or taps stages fail.
+  result.simTrace = simTrace;
+  result.simMeta = simMeta;
+  result.tickMs = effectiveTickMs;
+  result.simDurationMs = effectiveSimDurationMs;
 
   let mockData = null;
   try {
@@ -862,10 +875,13 @@ export function renderProject(ctx, options = {}) {
   result.treePath = treePath;
   result.metaPath = metaPath;
 
-  const hasExplicitFrames = Number.isInteger(opts.frames) && opts.frames > 0;
-  const frameCount = hasExplicitFrames
+  const hasExplicitFrames = opts.framesExplicit === false
+    ? false
+    : (Number.isInteger(opts.frames) && opts.frames > 0);
+  const frameCount = Number.isInteger(opts.frames) && opts.frames > 0
     ? opts.frames
     : DEFAULT_FRAMES;
+  result.framesExplicit = hasExplicitFrames;
   const rebuild = opts.rebuild !== false;
   const forceRebuild = opts.forceRebuild === true;
   // Resolve the toolchain only when a build is actually needed: a warm
@@ -1000,7 +1016,7 @@ export function renderProject(ctx, options = {}) {
         fs.writeFileSync(mockFilePath, `${JSON.stringify(mockData)}\n`, 'utf8');
       }
       if (hasDynamicMock) {
-        timelineMockFiles = materializeTimelineMockSteps(mockData, steps, mockScratch);
+        timelineMockFiles = materializeTimelineMockStepDeltas(steps, mockScratch);
       }
       if (simTrace !== null) {
         simTraceFilePath = path.join(mockScratch, 'sim-trace.json');
@@ -1100,6 +1116,7 @@ export function renderProject(ctx, options = {}) {
         '--tree', treeFile,
         '--page', String(i),
       ];
+      if (effectiveTickMs !== null) pageArgs.push('--tick-ms', String(effectiveTickMs));
       if (displayShape === 'round') pageArgs.push('--round');
       if (mockFilePath !== null) pageArgs.push('--mock-file', mockFilePath);
       pageArgs.push('--seed', String(effectiveSeed));
@@ -1254,6 +1271,7 @@ export function renderProject(ctx, options = {}) {
       idf: ctx.idf?.version ?? null,
       frames: frameCount,
       seed: effectiveSeed,
+      ...(effectiveTickMs !== null ? { tickMs: effectiveTickMs } : {}),
       allPages: true,
       ...(fontReport ? { font: fontReport } : {}),
       ...(allPagesMemory ? { memory: allPagesMemory } : {}),
@@ -1331,6 +1349,7 @@ export function renderProject(ctx, options = {}) {
   if (effectiveTickMs !== null) shotArgs.push('--tick-ms', String(effectiveTickMs));
   if (simTraceFilePath !== null) shotArgs.push('--sim-trace', simTraceFilePath);
   if (effectiveSimDurationMs !== null) shotArgs.push('--sim-duration', String(effectiveSimDurationMs));
+  if (effectiveSimInitMs !== null) shotArgs.push('--sim-init-ms', String(effectiveSimInitMs));
   if (displayShape === 'round') shotArgs.push('--round');
   if (mockFilePath !== null) shotArgs.push('--mock-file', mockFilePath);
   shotArgs.push('--seed', String(effectiveSeed));
@@ -1355,7 +1374,9 @@ export function renderProject(ctx, options = {}) {
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i];
           if (step.type === 'mock') {
-            shotArgs.push('--gesture', `mock:${timelineMockFiles.get(i)}`);
+            const entry = timelineMockFiles.get(i);
+            const prefix = entry.merge ? 'mock_merge' : 'mock';
+            shotArgs.push('--gesture', `${prefix}:${entry.path}`);
           } else if (step.type === 'mock_clear') {
             shotArgs.push('--gesture', 'mock_clear');
           } else {
@@ -1383,7 +1404,7 @@ export function renderProject(ctx, options = {}) {
     }
     if (scratch) {
       const started = Date.now();
-      interaction = captureSteps(scratch, stagedOutDir, steps, geometry, frameCount);
+      interaction = captureSteps(scratch, stagedOutDir, steps, geometry, frameCount, effectiveTickMs ?? FRAME_MS);
       result.encodeMs += Date.now() - started;
     }
   } catch (e) {
@@ -1503,6 +1524,7 @@ export function renderProject(ctx, options = {}) {
     seed: reportedSeed,
     ...(effectiveTickMs !== null ? { tickMs: effectiveTickMs } : {}),
     ...(effectiveSimDurationMs !== null ? { simDurationMs: effectiveSimDurationMs } : {}),
+    ...(simTrace !== null || effectiveSimDurationMs !== null ? { framesExplicit: hasExplicitFrames } : {}),
     ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
     ...(sim ? { sim } : {}),
     ...(pageIndex !== null ? { page: pageNames[pageIndex] } : {}),

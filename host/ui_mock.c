@@ -287,7 +287,7 @@ static int parse_json_number(const char ** pp, double * out_num, int * out_is_in
     return 0;
 }
 
-int ui_mock_load_file(const char * utf8_path)
+static int ui_mock_load_file_impl(const char * utf8_path, int merge)
 {
     if(!utf8_path || !utf8_path[0]) return -1;
 
@@ -437,14 +437,44 @@ int ui_mock_load_file(const char * utf8_path)
     if(*p != '\0') goto fail;
 
 commit:
-    if(next_count > 0) {
-        memcpy(s_entries, next_entries, (size_t)next_count * sizeof(mock_entry_t));
+    if(merge) {
+        mock_entry_t * merged = (mock_entry_t *)calloc(UI_MOCK_MAX_ENTRIES, sizeof(mock_entry_t));
+        if(!merged) goto fail;
+        int merged_count = s_count;
+        if(s_count > 0) {
+            memcpy(merged, s_entries, (size_t)s_count * sizeof(mock_entry_t));
+        }
+        for(int i = 0; i < next_count; i++) {
+            mock_entry_t * slot = get_or_alloc_entry(merged, &merged_count, next_entries[i].key);
+            if(!slot) {
+                free(merged);
+                goto fail;
+            }
+            slot->type = next_entries[i].type;
+            slot->is_int = next_entries[i].is_int;
+            slot->int_val = next_entries[i].int_val;
+            slot->num_val = next_entries[i].num_val;
+            slot->bool_val = next_entries[i].bool_val;
+            memcpy(slot->str_val, next_entries[i].str_val, sizeof(slot->str_val));
+        }
+        memcpy(s_entries, merged, (size_t)merged_count * sizeof(mock_entry_t));
+        if(merged_count < UI_MOCK_MAX_ENTRIES) {
+            memset(s_entries + merged_count, 0,
+                   (size_t)(UI_MOCK_MAX_ENTRIES - merged_count) * sizeof(mock_entry_t));
+        }
+        s_count = merged_count;
+        free(merged);
     }
-    if(next_count < UI_MOCK_MAX_ENTRIES) {
-        memset(s_entries + next_count, 0,
-               (size_t)(UI_MOCK_MAX_ENTRIES - next_count) * sizeof(mock_entry_t));
+    else {
+        if(next_count > 0) {
+            memcpy(s_entries, next_entries, (size_t)next_count * sizeof(mock_entry_t));
+        }
+        if(next_count < UI_MOCK_MAX_ENTRIES) {
+            memset(s_entries + next_count, 0,
+                   (size_t)(UI_MOCK_MAX_ENTRIES - next_count) * sizeof(mock_entry_t));
+        }
+        s_count = next_count;
     }
-    s_count = next_count;
     free(next_entries);
     free(buf);
     return 0;
@@ -453,6 +483,16 @@ fail:
     free(next_entries);
     free(buf);
     return -1;
+}
+
+int ui_mock_load_file(const char * utf8_path)
+{
+    return ui_mock_load_file_impl(utf8_path, 0);
+}
+
+int ui_mock_merge_file(const char * utf8_path)
+{
+    return ui_mock_load_file_impl(utf8_path, 1);
 }
 
 int ui_mock_set_int(const char * key, int64_t v)

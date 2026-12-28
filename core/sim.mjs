@@ -64,15 +64,17 @@ function assertSafeString(str, label, maxBytes, { allowEmpty = true } = {}) {
  * unescaped backslashes.
  *
  * @param {string} cmdStr
+ * @param {{platform?: string}} [options]
  * @returns {string[]}
  */
-export function parseSimCommand(cmdStr) {
+export function parseSimCommand(cmdStr, { platform = process.platform } = {}) {
   if (typeof cmdStr !== 'string') {
     throw new Error('sim 命令必须是非空字符串');
   }
   if (cmdStr.includes('\0')) {
     throw new Error('sim 命令不能包含空字符 (\\0)');
   }
+  const isWin = platform === 'win32';
   const argv = [];
   let current = '';
   let inToken = false;
@@ -92,15 +94,35 @@ export function parseSimCommand(cmdStr) {
       if (ch === '"') {
         quote = null;
       } else if (ch === '\\') {
-        if (i + 1 >= cmdStr.length) {
-          throw new Error('sim 命令末尾存在悬空反斜杠');
-        }
-        const next = cmdStr[i + 1];
-        if (next === '"' || next === '\\' || next === '$' || next === '`') {
-          current += next;
-          i++;
+        if (isWin) {
+          // On Windows preserve path backslashes inside quotes; only treat a
+          // backslash run immediately before `"` as an escape.
+          let runEnd = i;
+          while (runEnd < cmdStr.length && cmdStr[runEnd] === '\\') runEnd++;
+          const count = runEnd - i;
+          if (runEnd < cmdStr.length && cmdStr[runEnd] === '"') {
+            current += '\\'.repeat(Math.floor(count / 2));
+            if (count % 2 === 1) {
+              current += '"';
+              i = runEnd;
+            } else {
+              i = runEnd - 1;
+            }
+          } else {
+            current += '\\'.repeat(count);
+            i = runEnd - 1;
+          }
         } else {
-          current += ch;
+          if (i + 1 >= cmdStr.length) {
+            throw new Error('sim 命令末尾存在悬空反斜杠');
+          }
+          const next = cmdStr[i + 1];
+          if (next === '"' || next === '\\' || next === '$' || next === '`') {
+            current += next;
+            i++;
+          } else {
+            current += ch;
+          }
         }
       } else {
         current += ch;
@@ -113,6 +135,27 @@ export function parseSimCommand(cmdStr) {
       continue;
     }
     if (ch === '\\') {
+      if (isWin) {
+        // On Windows keep unquoted backslashes literal (e.g. examples\demo-sensor\sim_sensor.mjs,
+        // .\sim.mjs, C:\Users\Alice\sim.exe), only escaping immediately before quotes.
+        let runEnd = i;
+        while (runEnd < cmdStr.length && cmdStr[runEnd] === '\\') runEnd++;
+        const count = runEnd - i;
+        if (runEnd < cmdStr.length && (cmdStr[runEnd] === '"' || cmdStr[runEnd] === "'")) {
+          current += '\\'.repeat(Math.floor(count / 2));
+          if (count % 2 === 1) {
+            current += cmdStr[runEnd];
+            i = runEnd;
+          } else {
+            i = runEnd - 1;
+          }
+        } else {
+          current += '\\'.repeat(count);
+          i = runEnd - 1;
+        }
+        inToken = true;
+        continue;
+      }
       if (i + 1 >= cmdStr.length) {
         throw new Error('sim 命令末尾存在悬空反斜杠');
       }
@@ -406,6 +449,8 @@ export async function runSimulator(options = {}) {
     let tickInterval = tickMs;
     let curT = 0;
     let lastTickSent = null;
+    let hostDoneSent = false;
+    let childDoneSent = false;
     let ending = false;
     let gracefulTimer = null;
     let events = [];
@@ -587,8 +632,7 @@ export async function runSimulator(options = {}) {
         }
       }
 
-      if (ending) {
-        // Ignore stray trailing blank/no-op lines? No: strict protocol forbids extra lines after done.
+      if (childDoneSent || (mode === 'tick' && ending)) {
         failNow(`模拟输出第 ${lineNo} 行在 done 之后继续发送数据`);
         return;
       }
@@ -606,7 +650,10 @@ export async function runSimulator(options = {}) {
             throw new Error('done 必须是 boolean');
           }
           recordEvent(curT, setObj, pushArr);
-          if (msg.done === true || curT >= durationMs || (lastTickSent !== null && lastTickSent + tickInterval > durationMs)) {
+          if (msg.done === true) {
+            childDoneSent = true;
+            beginGracefulEnd();
+          } else if (curT >= durationMs || (lastTickSent !== null && lastTickSent + tickInterval > durationMs)) {
             beginGracefulEnd();
           } else {
             sendNextTick();
@@ -619,6 +666,9 @@ export async function runSimulator(options = {}) {
           if (k !== 'at' && k !== 'set' && k !== 'push' && k !== 'wait' && k !== 'done') {
             throw new Error(`未知字段: ${JSON.stringify(k)}`);
           }
+        }
+        if (hostDoneSent && msg.wait !== undefined) {
+          throw new Error('已达到 durationMs，不能在收到 done 之后继续 wait');
         }
         if (msg.at !== undefined) {
           if (!Number.isSafeInteger(msg.at) || msg.at < curT || msg.at > durationMs) {
@@ -642,8 +692,21 @@ export async function runSimulator(options = {}) {
           curT = nextT;
           const done = msg.done === true || curT >= durationMs;
           writeToChild({ t: curT, dt, done, events: [] });
-          if (done) beginGracefulEnd();
+          if (msg.done === true) {
+            childDoneSent = true;
+            beginGracefulEnd();
+          } else if (done) {
+            // Host notified durationMs reached; allow the script to emit final
+            // events at t == durationMs and its closing { done: true }.
+            hostDoneSent = true;
+            if (!gracefulTimer) {
+              gracefulTimer = setTimeout(() => {
+                if (!settled) killProcessTree(child);
+              }, GRACEFUL_EXIT_MS);
+            }
+          }
         } else if (msg.done === true) {
+          childDoneSent = true;
           beginGracefulEnd();
         }
       } catch (e) {

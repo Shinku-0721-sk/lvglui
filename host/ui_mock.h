@@ -51,6 +51,11 @@ typedef struct {
  * the existing table unchanged and returns -1. Returns 0 on success. */
 int ui_mock_load_file(const char * utf8_path);
 
+/* Merge a flat JSON object from a UTF-8 file path into the existing KV table
+ * (upsert only specified keys; untouched keys and the message queue remain
+ * intact). Atomic on error. Returns 0 on success, -1 on error. */
+int ui_mock_merge_file(const char * utf8_path);
+
 /* Clear all loaded mock entries and reset the message queue (including dropped count). */
 void ui_mock_clear(void);
 

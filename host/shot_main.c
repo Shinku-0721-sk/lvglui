@@ -71,6 +71,7 @@ enum {
     STEP_ENC_TURN,
     STEP_ENC_PRESS,
     STEP_MOCK,
+    STEP_MOCK_MERGE,
     STEP_MOCK_CLEAR,
 };
 
@@ -102,6 +103,7 @@ static const char *step_type_name(int type)
         case STEP_ENC_TURN:
         case STEP_ENC_PRESS:  return "enc";
         case STEP_MOCK:       return "mock";
+        case STEP_MOCK_MERGE: return "mock_merge";
         case STEP_MOCK_CLEAR: return "mock_clear";
         default:              return "unknown";
     }
@@ -274,6 +276,12 @@ static int read_type(const char **spec, int *type)
 static int read_gesture(const char *spec, step_t *step)
 {
     memset(step, 0, sizeof(*step));
+    if(strncmp(spec, "mock_merge:", 11) == 0) {
+        if(spec[11] == '\0') return 0;
+        step->type = STEP_MOCK_MERGE;
+        step->mock_path = spec + 11;
+        return 1;
+    }
     if(strncmp(spec, "mock:", 5) == 0) {
         if(spec[5] == '\0') return 0;
         step->type = STEP_MOCK;
@@ -391,6 +399,7 @@ static int step_advance_ms(const step_t *step)
         case STEP_ENC_PRESS:
             return step->hold_ms + step->wait_ms;
         case STEP_MOCK:
+        case STEP_MOCK_MERGE:
         case STEP_MOCK_CLEAR:
             return MOCK_SETTLE_MS;
         default:
@@ -1197,6 +1206,7 @@ static void sim_advance_to(uint32_t target_t)
         uint32_t step = (uint32_t)g_tick_ms;
         g_next_tick_t = ((cur_t / step) + 1u) * step;
     }
+    int refreshed_at_target = 1;
     while(cur_t < target_t) {
         uint32_t next_t = target_t;
         if(g_next_tick_t < next_t) next_t = g_next_tick_t;
@@ -1211,12 +1221,25 @@ static void sim_advance_to(uint32_t target_t)
         if(cur_t == g_next_tick_t) {
             ui_tick(0);
             g_next_tick_t += (uint32_t)g_tick_ms;
+            refreshed_at_target = 1;
         }
         else {
             ui_timers_run();
+            refreshed_at_target = 0;
         }
     }
     sim_apply_due(ui_tick_get());
+    /* Ensure framebuffer (s_fb) and widget tree stay in sync when target_t
+     * does not land cleanly on a g_next_tick_t boundary. */
+    if(!refreshed_at_target) {
+        ui_tick(0);
+    }
+}
+
+static void sim_advance_by(uint32_t ms)
+{
+    if(ms == 0u) return;
+    sim_advance_to(ui_tick_get() + ms);
 }
 
 static int parse_int_in_range(const char *s, int min_v, int max_v, int *out)
@@ -1389,6 +1412,8 @@ int main(int argc, char ** argv)
     int tick_ms = FRAME_MS;
     int has_sim_duration = 0;
     uint32_t sim_duration_ms = 0u;
+    int has_sim_init_ms = 0;
+    uint32_t sim_init_ms = 0u;
     int frames_explicit = 0;
     step_t steps[MAX_STEPS];
     int step_count = 0, total_wait = 0;
@@ -1428,6 +1453,13 @@ int main(int argc, char ** argv)
                 return 2;
             }
             has_sim_duration = 1;
+        }
+        else if(strcmp(argv[i], "--sim-init-ms") == 0) {
+            if(i + 1 >= argc || !parse_uint32_in_range(argv[++i], SIM_MAX_DURATION_MS, &sim_init_ms)) {
+                fprintf(stderr, "invalid --sim-init-ms: expected integer 0..%u\n", SIM_MAX_DURATION_MS);
+                return 2;
+            }
+            has_sim_init_ms = 1;
         }
         else if(strcmp(argv[i], "--tap") == 0) {
             if(i + 1 >= argc) {
@@ -1543,22 +1575,27 @@ int main(int argc, char ** argv)
         return 1;
     }
     if(g_sim.loaded) ui_set_sim_hook(sim_tick_hook);
+    if(g_sim.loaded || has_sim_duration || has_tick_flag || has_sim_init_ms) {
+        ui_set_tick_ms(g_tick_ms);
+        ui_set_advance_fn(sim_advance_by);
+    }
     if(scroll_spec && ui_scroll(scroll_spec) != 0) {
         fprintf(stderr, "scroll failed: %s\n", scroll_spec);
+        ui_set_advance_fn(NULL);
         ui_set_sim_hook(NULL);
         ui_detach();
         sim_trace_free(&g_sim);
         ui_mock_clear();
         return 2;
     }
-    if(!g_sim.loaded && !has_sim_duration && !has_tick_flag) {
+    if(!g_sim.loaded && !has_sim_duration && !has_tick_flag && !has_sim_init_ms) {
         /* Exact v1.4.1 default loop for bit-identical determinism. */
         for(int i = 0; i < frames; ++i) ui_tick(FRAME_MS);
     }
     else {
         uint32_t warmup_ms = (frames > 0) ? (uint32_t)frames * (uint32_t)g_tick_ms : 0u;
-        uint32_t init_target = warmup_ms;
-        if(step_count == 0 && has_sim_duration) {
+        uint32_t init_target = has_sim_init_ms ? sim_init_ms : warmup_ms;
+        if(!has_sim_init_ms && step_count == 0 && has_sim_duration) {
             init_target = frames_explicit
                 ? (sim_duration_ms > warmup_ms ? sim_duration_ms : warmup_ms)
                 : sim_duration_ms;
@@ -1643,6 +1680,21 @@ int main(int argc, char ** argv)
                 if(ui_mock_load_file(step->mock_path) != 0) {
                     fprintf(stderr, "step %d (mock): cannot load mock file: %s\n",
                             i + 1, step->mock_path);
+                    ui_set_advance_fn(NULL);
+                    ui_set_sim_hook(NULL);
+                    ui_detach();
+                    ui_mock_clear();
+                    return 1;
+                }
+                tick_advance(MOCK_SETTLE_MS);
+                ok = 1;
+                break;
+            case STEP_MOCK_MERGE:
+                if(ui_mock_merge_file(step->mock_path) != 0) {
+                    fprintf(stderr, "step %d (mock_merge): cannot merge mock file: %s\n",
+                            i + 1, step->mock_path);
+                    ui_set_advance_fn(NULL);
+                    ui_set_sim_hook(NULL);
                     ui_detach();
                     ui_mock_clear();
                     return 1;
@@ -1693,6 +1745,7 @@ int main(int argc, char ** argv)
                g_sim.event_count, g_sim.set_ops, g_sim.push_ops,
                (unsigned)ui_mock_msg_dropped(), ui_mock_msg_count());
     }
+    ui_set_advance_fn(NULL);
     ui_set_sim_hook(NULL);
     sim_trace_free(&g_sim);
 
