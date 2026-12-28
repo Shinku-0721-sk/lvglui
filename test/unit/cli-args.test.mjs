@@ -279,3 +279,32 @@ test('P2-19/P2-20: USAGE lists font and dsh install under --json and top|bottom 
   assert.ok(scrollLine, 'missing --scroll line in USAGE');
   assert.match(scrollLine, /<name>=top\|bottom/);
 });
+
+test('M24a: CLI gates --sim, --sim-duration, --sim-timeout and --tick-ms to render with range checks', () => {
+  const ok = parseArgs(['render', '--sim', 'node sim.mjs', '--sim-duration', '1500', '--sim-timeout', '5000', '--tick-ms', '10']);
+  assert.equal(validationProblem(ok.command, ok.flags, ok.positionals), null);
+  assert.equal(ok.flags.sim, 'node sim.mjs');
+  assert.equal(ok.flags.simDuration, 1500);
+  assert.equal(ok.flags.simTimeout, 5000);
+  assert.equal(ok.flags.tickMs, 10);
+
+  const okTickOnly = parseArgs(['render', '--tick-ms', '1']);
+  assert.equal(validationProblem(okTickOnly.command, okTickOnly.flags, okTickOnly.positionals), null);
+
+  for (const argv of [
+    ['build', '--sim', 'node sim.mjs'],
+    ['preview', '--tick-ms', '16'],
+    ['render', '--sim', 'node sim.mjs', '--all-pages'],
+    ['render', '--sim-duration', '1000'],
+    ['render', '--sim-timeout', '5000'],
+    ['render', '--sim', 'node sim.mjs', '--sim-duration', '0'],
+    ['render', '--sim', 'node sim.mjs', '--sim-duration', '600001'],
+    ['render', '--sim', 'node sim.mjs', '--sim-timeout', '50'],
+    ['render', '--tick-ms', '0'],
+    ['render', '--tick-ms', '34'],
+    ['render', '--sim', '   '],
+  ]) {
+    const parsed = parseArgs(argv);
+    assert.ok(validationProblem(parsed.command, parsed.flags, parsed.positionals), `expected rejection: ${argv.join(' ')}`);
+  }
+});

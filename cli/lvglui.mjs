@@ -8,7 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { loadContext } from '../core/context.mjs';
-import { renderProject, firstBuildError } from '../core/render.mjs';
+import { renderProjectAsync, firstBuildError } from '../core/render.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 import { doctor } from '../core/doctor.mjs';
 import { buildHost } from '../core/build.mjs';
@@ -23,6 +23,14 @@ import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { normalizeTaps, parseTap } from '../core/taps.mjs';
 import { normalizeGestures, parseGesture } from '../core/gestures.mjs';
 import { parseMockPairs, validateMockObject } from '../core/mock.mjs';
+import {
+  MAX_SIM_DURATION_MS,
+  MAX_SIM_TIMEOUT_MS,
+  MAX_TICK_MS,
+  MIN_SIM_TIMEOUT_MS,
+  MIN_TICK_MS,
+  parseSimCommand,
+} from '../core/sim.mjs';
 import {
   buildSceneFromRender,
   listScenes,
@@ -71,8 +79,8 @@ const COMMANDS = new Set([
   'help',
 ]);
 
-const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file', 'save', 'save-on-fail', 'to-step', 'branch-gesture', 'branch-mock', 'expect', 'url', 'sha256', 'dir']);
-const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct']);
+const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file', 'sim', 'sim-duration', 'sim-timeout', 'tick-ms', 'save', 'save-on-fail', 'to-step', 'branch-gesture', 'branch-mock', 'expect', 'url', 'sha256', 'dir']);
+const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct', 'sim-duration', 'sim-timeout', 'tick-ms']);
 const KNOWN_FLAGS = new Set([
   'project',
   'width',
@@ -109,6 +117,10 @@ const KNOWN_FLAGS = new Set([
   'maxHeapPct',
   'mock',
   'mockFile',
+  'sim',
+  'simDuration',
+  'simTimeout',
+  'tickMs',
   'save',
   'saveOnFail',
   'toStep',
@@ -135,7 +147,7 @@ function flagLabel(key) {
 // their own parsers.
 const STRING_VALUE_FLAGS = new Set([
   'project', 'shape', 'out', 'preset', 'chars', 'name', 'font', 'dynamic',
-  'fsPath', 'freetypeDir', 'page', 'scroll', 'mockFile', 'save', 'saveOnFail',
+  'fsPath', 'freetypeDir', 'page', 'scroll', 'mockFile', 'sim', 'save', 'saveOnFail',
   'branchMock', 'url', 'sha256', 'dir',
 ]);
 const BOOLEAN_FLAGS = new Set([
@@ -148,7 +160,7 @@ const BOOLEAN_FLAGS = new Set([
 // must never create files, `watch --no-build` must not pretend to skip builds).
 const COMMON_FLAGS = ['project', 'help'];
 export const COMMAND_ALLOWED_FLAGS = {
-  render: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'noBuild', 'rebuild', 'forceBuild', 'page', 'allPages', 'scroll', 'tap', 'gesture', 'maxHeapPct', 'mock', 'mockFile', 'save', 'saveOnFail', 'expect'],
+  render: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'noBuild', 'rebuild', 'forceBuild', 'page', 'allPages', 'scroll', 'tap', 'gesture', 'maxHeapPct', 'mock', 'mockFile', 'sim', 'simDuration', 'simTimeout', 'tickMs', 'save', 'saveOnFail', 'expect'],
   replay: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'out', 'noBuild', 'verify', 'list', 'toStep', 'branchGesture', 'branchMock', 'save', 'expect', 'maxHeapPct'],
   scenes: [...COMMON_FLAGS, 'json', 'width', 'height'],
   build: [...COMMON_FLAGS, 'json', 'width', 'height'],
@@ -229,6 +241,10 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
   --mock <k=v>      运行时注入 ui_port 假数据（可重复，仅用于 render/preview；零重编切换状态）
   --mock-file <p>   运行时假数据 JSON 文件路径（平面对象；与 --mock 同用时 --mock 优先）
+  --sim <cmd>       render 启动独立传感器模拟进程（无 shell，协议 lvglui-sim-v1；不能与 --all-pages 同用）
+  --sim-duration <ms> 模拟虚拟时钟总时长（1..600000，默认 5000；需配合 --sim）
+  --sim-timeout <ms>  模拟进程墙钟超时（100..120000，默认 10000；需配合 --sim）
+  --tick-ms <1..33>   render 虚拟时钟帧步长（默认 33ms）
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
   --dry-run         new/setup 只报告计划动作，不发起网络请求也不落盘
   --yes             setup 在非交互终端下显式确认下载安装
@@ -413,6 +429,7 @@ function exitForRender(result) {
     case 'taps':
     case 'budget':
     case 'mock':
+    case 'sim':
       return 2;
     default:
       return 3;
@@ -796,6 +813,44 @@ export function validationProblem(command, flags, positionals) {
       return e.message;
     }
   }
+  if (flags.sim !== undefined) {
+    if (command !== 'render') return '--sim 只用于 render';
+    if (flags.allPages === true) return '--sim 与 --all-pages 不能同时使用';
+    if (typeof flags.sim !== 'string' || flags.sim.trim() === '') {
+      return '--sim 需要一个非空命令字符串';
+    }
+    try {
+      parseSimCommand(flags.sim);
+    } catch (e) {
+      return e.message;
+    }
+  }
+  if (flags.simDuration !== undefined) {
+    if (command !== 'render') return '--sim-duration 只用于 render';
+    if (flags.sim === undefined) return '--sim-duration 必须配合 --sim 使用';
+    if (!Number.isSafeInteger(flags.simDuration)
+      || flags.simDuration < 1
+      || flags.simDuration > MAX_SIM_DURATION_MS) {
+      return `--sim-duration 必须是 1..${MAX_SIM_DURATION_MS} 的整数`;
+    }
+  }
+  if (flags.simTimeout !== undefined) {
+    if (command !== 'render') return '--sim-timeout 只用于 render';
+    if (flags.sim === undefined) return '--sim-timeout 必须配合 --sim 使用';
+    if (!Number.isSafeInteger(flags.simTimeout)
+      || flags.simTimeout < MIN_SIM_TIMEOUT_MS
+      || flags.simTimeout > MAX_SIM_TIMEOUT_MS) {
+      return `--sim-timeout 必须是 ${MIN_SIM_TIMEOUT_MS}..${MAX_SIM_TIMEOUT_MS} 的整数`;
+    }
+  }
+  if (flags.tickMs !== undefined) {
+    if (command !== 'render') return '--tick-ms 只用于 render';
+    if (!Number.isSafeInteger(flags.tickMs)
+      || flags.tickMs < MIN_TICK_MS
+      || flags.tickMs > MAX_TICK_MS) {
+      return `--tick-ms 必须是 ${MIN_TICK_MS}..${MAX_TICK_MS} 的整数`;
+    }
+  }
   if ((flags.yes !== undefined || flags.url !== undefined || flags.sha256 !== undefined || flags.dir !== undefined) && command !== 'setup') {
     return '--yes / --url / --sha256 / --dir 只用于 setup';
   }
@@ -874,6 +929,10 @@ async function runRender(flags) {
     mock: flags.mock !== undefined ? parseMockPairs(flags.mock) : undefined,
     mockFile: flags.mockFile,
     mockBaseDir: process.cwd(),
+    sim: flags.sim,
+    simDurationMs: flags.simDuration,
+    simTimeoutMs: flags.simTimeout,
+    tickMs: flags.tickMs,
   };
   let orderedSteps = [];
   if (flags.gesture !== undefined) {
@@ -886,7 +945,7 @@ async function runRender(flags) {
     renderOptions.taps = taps;
   }
   const expectList = flags.expect !== undefined ? parseExpectFlags(flags.expect) : undefined;
-  const result = renderProject(ctx, renderOptions);
+  const result = await renderProjectAsync(ctx, renderOptions);
   const value = renderResult(result);
 
   let assertions = null;
@@ -1010,6 +1069,9 @@ async function runRender(flags) {
     }
     if (result.budget?.exceeded) {
       console.warn(`[lvglui] heap budget exceeded: ${result.memory.lvgl.usedPct}% > ${result.budget.heapPct}%`);
+    }
+    if (result.sim) {
+      console.log(`[lvglui] sim events=${result.sim.events} set=${result.sim.set} push=${result.sim.push} dropped=${result.sim.dropped} remaining=${result.sim.remaining}`);
     }
     if (assertions) {
       console.log(`[lvglui] assertions: ${assertions.passed} passed, ${assertions.failed} failed`);
@@ -1323,7 +1385,7 @@ async function runInit(flags) {
   const check = doctor(next, { toolchain });
   printChecks(check.checks);
 
-  const rendered = renderProject(next, { frames: flags.frames, outDir: flags.out });
+  const rendered = await renderProjectAsync(next, { frames: flags.frames, outDir: flags.out });
   if (rendered.ok) {
     console.log(`[lvglui] png=${rendered.pngPath} meta=${rendered.metaPath} tree=${rendered.treePath}`);
     return 0;

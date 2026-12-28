@@ -1,4 +1,4 @@
-# LVGL_preview (`lvglui`) 接手与维护指南
+# LVGL_preview (`LVGLUI`) 接手与维护指南
 
 本文档面向接手本仓库进行后续维护与开发的开发者 / 本地 AI Agent，汇总项目架构、模块职责、核心不变量、常见踩坑点与测试验证流程。
 
@@ -6,7 +6,7 @@
 
 ## 1. 项目概览与当前状态
 
-- **项目名称 / 版本**：`lvglui` v1.4.1（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
+- **项目名称 / 版本**：`LVGLUI` v1.4.1（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
 - **运行平台与前提**：Windows 10/11、Linux、macOS；Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、C 编译器（Windows 自动按 `MinGW-w64 GCC → Clang → zig cc → MSVC` 探测，提供 `lvglui setup` 一键下载校验安装绿色 WinLibs MinGW-w64 GCC；Linux/macOS 自动探测宿主 `gcc`/`clang`/`cc`/`zig`）+ CMake + Ninja。原生 Win32 预览窗（`preview.exe` + `ui.dll`）仅限 Windows，Linux/macOS 支持完整无头渲染/手势断言/MCP 与 `lvglui serve` 浏览器热预览。
 - **CI 矩阵**：`.github/workflows/ci.yml` 覆盖三端（`windows-latest` / `ubuntu-latest` / `macos-latest`）单测与 `npm pack --dry-run`，以及三端无头真编译集成测试（POSIX 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例）。
 - **目标对象**：已有的 **ESP-IDF 5.x / 6.x + LVGL 9.x（16-bit RGB565）** 工程

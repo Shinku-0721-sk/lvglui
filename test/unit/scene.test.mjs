@@ -482,3 +482,77 @@ test('P0-4: resolveScenePath/saveScene/loadScene/listScenes block .lvglui/scenes
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('M24a: scenes validate baked simTrace, tickMs, simDurationMs, and remain backwards compatible', () => {
+  const base = tempDir('lvglui-scene-sim-');
+  try {
+    const ctx = makeProject(base);
+    const trace = {
+      protocol: 'lvglui-sim-v1',
+      durationMs: 1000,
+      tickMs: 10,
+      events: [
+        { t: 0, set: { temp: 20 } },
+        { t: 100, push: [{ topic: 'pulse', type: 'int', value: 80 }] },
+      ],
+    };
+    const sceneWithSim = buildSceneFromRender(ctx, {
+      ok: true,
+      meta: {
+        frames: 2,
+        seed: 1,
+        tickMs: 10,
+        simDurationMs: 1000,
+        virtualTimeMs: 1000,
+        png: { sha256: 'abc' },
+        warnings: [],
+      },
+      simTrace: trace,
+      simMeta: { command: ['node', 'sim.mjs'], mode: 'active', eventCount: 2, setOps: 1, pushOps: 1 },
+    }, { name: 'sim-scene' });
+
+    assert.equal(sceneWithSim.setup.tickMs, 10);
+    assert.equal(sceneWithSim.setup.simDurationMs, 1000);
+    assert.deepEqual(sceneWithSim.simTrace, trace);
+    assert.equal(sceneWithSim.simMeta.eventCount, 2);
+
+    const p = resolveScenePath(ctx, 'sim-scene');
+    saveScene(p, sceneWithSim);
+    assert.deepEqual(loadScene(p).simTrace, trace);
+
+    // Invalid tickMs / simDurationMs / simTrace rejected.
+    const badTickPath = path.join(base, 'bad-tick.json');
+    fs.writeFileSync(badTickPath, JSON.stringify({
+      ...sceneWithSim,
+      setup: { ...sceneWithSim.setup, tickMs: 99 },
+    }), 'utf8');
+    assert.throws(() => loadScene(badTickPath), /setup\.tickMs/);
+
+    const badSimPath = path.join(base, 'bad-sim.json');
+    fs.writeFileSync(badSimPath, JSON.stringify({
+      ...sceneWithSim,
+      simTrace: { ...trace, protocol: 'bad' },
+    }), 'utf8');
+    assert.throws(() => loadScene(badSimPath), /protocol/);
+
+    // Legacy v1 scene without simTrace / tickMs / simDurationMs still loads cleanly.
+    const legacy = {
+      schema: SCENE_SCHEMA,
+      name: 'legacy',
+      createdAt: '2026-12-24T00:00:00.000Z',
+      lvgluiVersion: '1.4.0',
+      fingerprint: computeSceneFingerprint(ctx),
+      setup: { page: null, frames: 12, seed: 1, mock: null },
+      steps: [],
+      budgets: {},
+      baseline: null,
+      failure: null,
+      parent: null,
+    };
+    const legacyPath = path.join(base, 'legacy.json');
+    fs.writeFileSync(legacyPath, JSON.stringify(legacy), 'utf8');
+    assert.equal(loadScene(legacyPath).simTrace, undefined);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,4 @@
-# Demo: ESP32-S3 sensor dashboard
+# Demo: ESP32-S3 sensor dashboard (LVGLUI)
 
 A 240×320 LVGL 9.6 page used for the README screenshot.
 
@@ -35,6 +35,18 @@ lvglui render
 The preview uses the same subset as the firmware. Without `font add`, English and
 digits still render; Chinese labels fall back to the project's LVGL fonts.
 
+## Virtual-clock sensor simulation (`sim_sensor.mjs`)
+
+`sim_sensor.mjs` is a zero-dependency Node.js simulator using the
+`lvglui-sim-v1` lockstep protocol (`set` incremental KV updates, `push` FIFO
+ring-buffer messages, and `wait` virtual-clock advances):
+
+```bash
+lvglui render --project . \
+  --sim "node examples/demo-sensor/sim_sensor.mjs" \
+  --sim-duration 2000 --tick-ms 16
+```
+
 ## Files
 
 - `include/ui.h` — `ui_start(lv_obj_t *parent)`
@@ -43,3 +55,4 @@ digits still render; Chinese labels fall back to the project's LVGL fonts.
 - `src/ui.c` — entry point, returns the root object
 - `src/demo_page.c` — the page layout and styles
 - `src/demo_avatar.c` — example RGB565 avatar image data
+- `sim_sensor.mjs` — standalone virtual-clock sensor simulator example

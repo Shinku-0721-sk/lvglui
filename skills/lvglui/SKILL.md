@@ -1,9 +1,9 @@
 ---
 name: lvglui
-description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用 lvglui MCP 渲染截图、读控件树、只改 UI 层，业务数据通过 ui_port 注入。
+description: 在 ESP-IDF 5.x / 6.x + LVGL 9.x 工程里编写或调整 UI 页面：用 LVGLUI MCP 渲染截图、读控件树、只改 UI 层，业务数据通过 ui_port 注入。
 ---
 
-# lvglui：LVGL 页面编写
+# LVGLUI：LVGL 页面编写
 
 当用户要在 ESP32 工程里新增/修改 LVGL 页面、布局、控件、字体，或要看当前 UI 的 PC 预览时使用本技能。UI 是 C，写在工程的 `uiDir` 里；同一份源码会同时编进固件和 PC 预览。业务逻辑归用户，UI 只通过 `ui_port.h` 取数/发命令。
 

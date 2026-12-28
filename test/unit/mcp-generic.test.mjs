@@ -495,7 +495,54 @@ test('P1-37: tools/list schemas use integer bounds and disallow runtime-rejected
     );
     assert.equal(waitRule.then.properties.waitMs.minimum, 1);
     assert.equal(waitRule.then.properties.waitFrames.minimum, 1);
+
+    assert.equal(render.simCommand.type, 'array');
+    assert.equal(render.simCommand.minItems, 1);
+    assert.deepEqual(
+      { type: render.simDurationMs.type, minimum: render.simDurationMs.minimum, maximum: render.simDurationMs.maximum },
+      { type: 'integer', minimum: 1, maximum: 600000 },
+    );
+    assert.deepEqual(
+      { type: render.simTimeoutMs.type, minimum: render.simTimeoutMs.minimum, maximum: render.simTimeoutMs.maximum },
+      { type: 'integer', minimum: 100, maximum: 120000 },
+    );
+    assert.deepEqual(
+      { type: render.tickMs.type, minimum: render.tickMs.minimum, maximum: render.tickMs.maximum },
+      { type: 'integer', minimum: 1, maximum: 33 },
+    );
   } finally {
     await srv.close();
+  }
+});
+
+test('M24a: render_ui validates simCommand, simDurationMs, simTimeoutMs and tickMs', async () => {
+  const { renderToolOptions } = await import('../../cli/lvglui-mcp.mjs');
+  const mapped = renderToolOptions({
+    project: 'D:/p',
+    simCommand: ['node', 'sim.mjs'],
+    simDurationMs: 1200,
+    simTimeoutMs: 4000,
+    tickMs: 10,
+  });
+  assert.deepEqual(mapped.sim, ['node', 'sim.mjs']);
+  assert.equal(mapped.simDurationMs, 1200);
+  assert.equal(mapped.simTimeoutMs, 4000);
+  assert.equal(mapped.tickMs, 10);
+
+  for (const args of [
+    { simCommand: 'node sim.mjs' },
+    { simCommand: [] },
+    { simCommand: ['node', ''] },
+    { simCommand: ['node', 'sim.mjs'], allPages: true },
+    { simDurationMs: 500 },
+    { simTimeoutMs: 1000 },
+    { simCommand: ['node', 'sim.mjs'], simDurationMs: 0 },
+    { simCommand: ['node', 'sim.mjs'], simDurationMs: 600001 },
+    { simCommand: ['node', 'sim.mjs'], simTimeoutMs: 99 },
+    { simCommand: ['node', 'sim.mjs'], tickMs: 0 },
+    { simCommand: ['node', 'sim.mjs'], tickMs: 34 },
+  ]) {
+    const r = await callTool('render_ui', args);
+    assert.equal(r.isError, true, `expected rejection for ${JSON.stringify(args)}`);
   }
 });

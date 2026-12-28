@@ -51,6 +51,8 @@ static uint32_t s_version;
 static int s_width;
 static int s_height;
 static bool s_attached;
+static uint32_t s_virtual_time_ms;
+static ui_sim_hook_t s_sim_hook;
 /* -1 = 走 LVGLUI_ENTRY（单入口老路子）；>=0 = 走 ui_page_show(index)。 */
 static int s_page = -1;
 
@@ -1211,15 +1213,41 @@ int ui_attach(int width, int height)
 #endif
 
     s_version = 1;
+    s_virtual_time_ms = 0;
     lv_refr_now(s_disp);
     s_attached = true;
     return 0;
 }
 
+void ui_set_sim_hook(ui_sim_hook_t hook)
+{
+    s_sim_hook = hook;
+}
+
+void ui_advance_ms(uint32_t ms)
+{
+    if(!s_attached || ms == 0) return;
+    lv_tick_inc(ms);
+    s_virtual_time_ms += ms;
+}
+
+void ui_timers_run(void)
+{
+    if(!s_attached) return;
+    lv_timer_handler();
+    if(s_encoder && s_encoder_state == LV_INDEV_STATE_PRESSED) {
+        lv_indev_read(s_encoder);
+    }
+}
+
 int ui_tick(uint32_t ms)
 {
     if(!s_attached) return 0;
-    lv_tick_inc(ms);
+    if(ms > 0) {
+        lv_tick_inc(ms);
+        s_virtual_time_ms += ms;
+    }
+    if(s_sim_hook) s_sim_hook(s_virtual_time_ms);
     lv_timer_handler();
     /* LVGL 9 does not resume the read timer for LV_INDEV_TYPE_ENCODER in
      * event mode, so poll explicitly while pressed to drive long-press. */
@@ -1234,7 +1262,7 @@ int ui_tick(uint32_t ms)
 uint32_t ui_tick_get(void)
 {
     if(!s_attached) return 0;
-    return lv_tick_get();
+    return s_virtual_time_ms;
 }
 
 const void * ui_pixels(int * w, int * h, uint32_t * version)

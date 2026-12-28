@@ -1,6 +1,6 @@
-# Changelog
+# LVGLUI Changelog
 
-All notable changes to lvglui are documented here.
+All notable changes to LVGLUI are documented here.
 
 ## [Unreleased]
 
@@ -63,7 +63,7 @@ replayable, branchable scene scripts plus the eighth MCP tool.
 
 ## [1.3.0] - 2026-12-24
 
-Cross-platform, multi-toolchain and static-diagnostics release. Extends lvglui
+Cross-platform, multi-toolchain and static-diagnostics release. Extends LVGLUI
 from a Windows-only MSVC tool into a cross-platform headless + live preview
 suite covering ESP-IDF 5.x/6.x, four compiler backends, one-click GCC setup,
 round displays, hardware key/encoder simulation, runtime mock data injection
@@ -358,7 +358,7 @@ until a clean-machine install and public CI run are confirmed.
 
 ### Security / licensing
 
-- lvglui itself is AGPL-3.0-or-later.
+- LVGLUI itself is AGPL-3.0-or-later.
 - `ui-template/` and generated UI/configuration files carry the output
   exception in `LICENSE-EXCEPTION`.
 - Noto Sans SC is SIL OFL 1.1; see `assets/fonts/OFL.txt` and `NOTICE`.

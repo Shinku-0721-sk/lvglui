@@ -21,6 +21,7 @@ import {
 } from './gestures.mjs';
 import { loadMockFile, validateMockObject } from './mock.mjs';
 import { renderProject } from './render.mjs';
+import { MAX_SIM_DURATION_MS, MAX_TICK_MS, MIN_TICK_MS, validateSimTrace } from './sim.mjs';
 import { evaluateExpectations, validateExpectations } from './stepdiff.mjs';
 
 export const SCENE_SCHEMA = 'lvglui-scene-v1';
@@ -612,6 +613,21 @@ function validateSceneObject(obj, sourceLabel = 'scene') {
       throw new Error(`${sourceLabel}: setup.scroll 必须是非空字符串或 null`);
     }
   }
+  if (obj.setup.tickMs !== undefined && obj.setup.tickMs !== null) {
+    if (!Number.isSafeInteger(obj.setup.tickMs) || obj.setup.tickMs < MIN_TICK_MS || obj.setup.tickMs > MAX_TICK_MS) {
+      throw new Error(`${sourceLabel}: setup.tickMs 必须是 ${MIN_TICK_MS}..${MAX_TICK_MS} 的整数`);
+    }
+  }
+  if (obj.setup.simDurationMs !== undefined && obj.setup.simDurationMs !== null) {
+    if (!Number.isSafeInteger(obj.setup.simDurationMs)
+      || obj.setup.simDurationMs < 0
+      || obj.setup.simDurationMs > MAX_SIM_DURATION_MS) {
+      throw new Error(`${sourceLabel}: setup.simDurationMs 必须是 0..${MAX_SIM_DURATION_MS} 的整数`);
+    }
+  }
+  if (obj.simTrace !== undefined && obj.simTrace !== null) {
+    validateSimTrace(obj.simTrace);
+  }
   if (obj.steps.length > 0) {
     normalizeTimelineSteps(obj.steps);
   }
@@ -807,6 +823,23 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
 
   const resolvedPage = options.page !== undefined ? options.page : (meta.page ?? null);
   const resolvedScroll = meta.scroll?.spec ?? options.scroll ?? null;
+  const resolvedTickMs = options.tickMs ?? meta.tickMs ?? null;
+  const resolvedSimDurationMs = options.simDurationMs ?? meta.simDurationMs ?? null;
+  const rawSimTrace = options.simTrace ?? renderResult?.simTrace ?? null;
+  const resolvedSimTrace = rawSimTrace !== null && rawSimTrace !== undefined
+    ? validateSimTrace(rawSimTrace)
+    : null;
+  const resolvedSimMeta = options.simMeta ?? renderResult?.simMeta ?? null;
+
+  const setup = {
+    page: resolvedPage,
+    scroll: resolvedScroll,
+    frames: meta.frames ?? options.frames ?? 12,
+    seed: validateSeed(meta.seed ?? options.seed),
+    mock: meta.mock ?? options.mock ?? null,
+    ...(resolvedTickMs !== null && resolvedTickMs !== FRAME_MS ? { tickMs: resolvedTickMs } : {}),
+    ...(resolvedSimDurationMs !== null ? { simDurationMs: resolvedSimDurationMs } : {}),
+  };
 
   return {
     schema: SCENE_SCHEMA,
@@ -814,14 +847,10 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
     createdAt: new Date().toISOString(),
     lvgluiVersion: readToolVersion(),
     fingerprint,
-    setup: {
-      page: resolvedPage,
-      scroll: resolvedScroll,
-      frames: meta.frames ?? options.frames ?? 12,
-      seed: validateSeed(meta.seed ?? options.seed),
-      mock: meta.mock ?? options.mock ?? null,
-    },
+    setup,
     steps: sceneSteps,
+    ...(resolvedSimTrace ? { simTrace: resolvedSimTrace } : {}),
+    ...(resolvedSimMeta ? { simMeta: resolvedSimMeta } : {}),
     budgets,
     baseline,
     failure: options.failure ?? null,
@@ -931,6 +960,35 @@ export function replayScene(ctx, opts = {}) {
     usePage = savedPage;
   }
 
+  const savedTickMs = scene.setup?.tickMs;
+  const savedSimDurationMs = scene.setup?.simDurationMs;
+  let effectiveSimTrace;
+  let effectiveSimDurationMs = savedSimDurationMs;
+
+  if (scene.simTrace) {
+    const validatedTrace = validateSimTrace(scene.simTrace);
+    if (!branched && targetStep === totalSavedSteps) {
+      effectiveSimTrace = validatedTrace;
+    } else {
+      const baseVt = Array.isArray(scene.baseline?.steps)
+        ? scene.baseline.steps.find((s) => s.step === targetStep)?.virtualTimeMs
+        : undefined;
+      const fallbackTick = savedTickMs ?? validatedTrace.tickMs ?? FRAME_MS;
+      const fallbackVt = (scene.setup?.frames ?? 12) * fallbackTick
+        + prefixSteps.reduce((sum, s) => sum + ((s.type === 'mock' || s.type === 'mock_clear') ? MOCK_SETTLE_MS : stepDurationMs(s)), 0);
+      const branchVt = Number.isSafeInteger(baseVt) && baseVt >= 0 ? baseVt : fallbackVt;
+      effectiveSimTrace = {
+        ...validatedTrace,
+        events: validatedTrace.events.filter((ev) => ev.t <= branchVt),
+      };
+      if (!branched && targetStep < totalSavedSteps) {
+        effectiveSimDurationMs = branchVt;
+      } else if (branched) {
+        effectiveSimDurationMs = branchVt;
+      }
+    }
+  }
+
   const renderOpts = {
     frames: scene.setup?.frames ?? 12,
     seed: validateSeed(scene.setup?.seed),
@@ -941,6 +999,9 @@ export function replayScene(ctx, opts = {}) {
     maxHeapPct: effectiveMaxHeapPct,
     rebuild: opts.noBuild === true ? false : undefined,
     outDir: opts.outDir,
+    ...(savedTickMs !== undefined && savedTickMs !== null ? { tickMs: savedTickMs } : {}),
+    ...(effectiveSimDurationMs !== undefined && effectiveSimDurationMs !== null ? { simDurationMs: effectiveSimDurationMs } : {}),
+    ...(effectiveSimTrace ? { simTrace: effectiveSimTrace } : {}),
     ...(effectiveSteps.length > 0 ? { gestures: effectiveSteps } : {}),
   };
 
@@ -1067,6 +1128,10 @@ export function replayScene(ctx, opts = {}) {
         frames: scene.setup?.frames ?? 12,
         seed: scene.setup?.seed ?? DEFAULT_SEED,
         mock: scene.setup?.mock ?? null,
+        tickMs: savedTickMs ?? null,
+        simDurationMs: effectiveSimDurationMs ?? null,
+        simTrace: effectiveSimTrace ?? null,
+        simMeta: scene.simMeta ?? null,
         steps: effectiveSteps,
         maxHeapPct: effectiveMaxHeapPct,
         expect: effectiveExpect,

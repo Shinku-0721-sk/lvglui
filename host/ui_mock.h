@@ -1,7 +1,7 @@
 /**
  * @file ui_mock.h
- * Runtime key-value mock data injection for PC host previews and headless
- * rendering.
+ * Runtime key-value mock data injection and lightweight ring-buffer message
+ * queue for PC host previews and headless rendering.
  *
  * Firmware builds never compile or include this header. Inside a project's
  * ui_port_stub.c, guard usage with `#ifdef LVGLUI_HOST`:
@@ -16,6 +16,8 @@
 #ifndef LVGLUI_UI_MOCK_H
 #define LVGLUI_UI_MOCK_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,20 +25,68 @@ extern "C" {
 #define UI_MOCK_MAX_ENTRIES 128
 #define UI_MOCK_MAX_KEY     64
 #define UI_MOCK_MAX_STR     256
+#define UI_MOCK_QUEUE_CAP   1024
+#define UI_MOCK_TOPIC_MAX   63
+#define UI_MOCK_MSG_STR_MAX 255
+
+typedef enum {
+    UI_MOCK_VAL_INT = 1,
+    UI_MOCK_VAL_DOUBLE = 2,
+    UI_MOCK_VAL_BOOL = 3,
+    UI_MOCK_VAL_STR = 4
+} ui_mock_val_type_t;
+
+typedef struct {
+    uint32_t time_ms;
+    char topic[64];
+    ui_mock_val_type_t type;
+    int64_t i_val;
+    double d_val;
+    int b_val;
+    char s_val[256];
+} ui_mock_msg_t;
 
 /* Load a flat JSON object {"key": number | boolean | string} from a UTF-8
- * file path. Clears any previously loaded entries first; on any I/O, syntax,
- * or limit error, leaves the table empty and returns -1. Returns 0 on success. */
+ * file path. Parses atomically; on any I/O, syntax, or limit error, leaves
+ * the existing table unchanged and returns -1. Returns 0 on success. */
 int ui_mock_load_file(const char * utf8_path);
 
-/* Clear all loaded mock entries. */
+/* Clear all loaded mock entries and reset the message queue (including dropped count). */
 void ui_mock_clear(void);
 
-/* Query helpers for ui_port_stub.c. */
+/* Query helpers for ui_port_stub.c (existing v1.3+ API). */
 int lvglui_mock_has(const char * key);
 double lvglui_mock_num(const char * key, double fallback);
 int lvglui_mock_bool(const char * key, int fallback);
 const char * lvglui_mock_str(const char * key, const char * fallback);
+
+/* Typed query aliases for ui_port_stub.c. */
+int ui_mock_has(const char * key);
+int64_t ui_mock_get_int(const char * key, int64_t fallback);
+double ui_mock_get_double(const char * key, double fallback);
+int ui_mock_get_bool(const char * key, int fallback);
+const char * ui_mock_get_str(const char * key, const char * fallback);
+
+/* Incremental upsert setters (update one key without clearing untouched keys).
+ * Return 0 on success, -1 on invalid input or full table. */
+int ui_mock_set_int(const char * key, int64_t v);
+int ui_mock_set_double(const char * key, double v);
+int ui_mock_set_bool(const char * key, int v);
+int ui_mock_set_str(const char * key, const char * v);
+
+/* Fixed-capacity FIFO message queue consumer API (for ui_port_stub.c / lv_timer). */
+int ui_mock_pop_msg(ui_mock_msg_t * out);
+int ui_mock_pop_msg_by_topic(const char * topic, ui_mock_msg_t * out);
+int ui_mock_msg_count(void);
+uint32_t ui_mock_msg_dropped(void);
+
+/* Message queue producer & reset API (for headless host simulation).
+ * Return 0 on success, -1 on invalid arguments or full queue (increments dropped). */
+int ui_mock_push_int(uint32_t time_ms, const char * topic, int64_t v);
+int ui_mock_push_double(uint32_t time_ms, const char * topic, double v);
+int ui_mock_push_bool(uint32_t time_ms, const char * topic, int v);
+int ui_mock_push_str(uint32_t time_ms, const char * topic, const char * v);
+void ui_mock_queue_clear(void);
 
 #ifdef __cplusplus
 }

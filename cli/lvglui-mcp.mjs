@@ -15,7 +15,7 @@ import { loadContext } from '../core/context.mjs';
 import { doctor as runDoctor } from '../core/doctor.mjs';
 import { initProject } from '../core/init.mjs';
 import { previewProject, stopPreview } from '../core/preview.mjs';
-import { renderProject } from '../core/render.mjs';
+import { renderProjectAsync } from '../core/render.mjs';
 import { FRAME_MS, MAX_TAPS, MAX_WAIT_MS } from '../core/taps.mjs';
 import { ENC_ACTIONS, KEY_NAMES, MAX_ENC_STEPS, MAX_STEPS, MAX_TOTAL_MS } from '../core/gestures.mjs';
 import { buildInteractiveTree, readTree } from '../core/tree.mjs';
@@ -24,6 +24,14 @@ import { fontAddWithChanges, fontOff, fontStatus, FONT_SIZE_MIN, FONT_SIZE_MAX }
 import { findToolchain } from '../core/toolchain.mjs';
 import { DISPLAY_MAX, DISPLAY_MIN, DISPLAY_SHAPES } from '../core/config.mjs';
 import { validateMockObject } from '../core/mock.mjs';
+import {
+  MAX_SIM_DURATION_MS,
+  MAX_SIM_TIMEOUT_MS,
+  MAX_TICK_MS,
+  MIN_SIM_TIMEOUT_MS,
+  MIN_TICK_MS,
+  normalizeSimCommandArgv,
+} from '../core/sim.mjs';
 import {
   buildSceneFromRender,
   listScenes,
@@ -428,6 +436,30 @@ const TOOLS = [
         expect: EXPECT_ARG,
         mock: MOCK_ARG,
         mockFile: MOCK_FILE_ARG,
+        simCommand: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string', minLength: 1 },
+          description: '可选：独立传感器模拟进程命令数组（无 shell 启动，彻底防命令注入；协议 lvglui-sim-v1），例如 ["node","sim_sensor.mjs"]。不能与 allPages 同用',
+        },
+        simDurationMs: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_SIM_DURATION_MS,
+          description: `可选：模拟虚拟时钟总时长（1..${MAX_SIM_DURATION_MS} ms，默认 5000；需配合 simCommand）`,
+        },
+        simTimeoutMs: {
+          type: 'integer',
+          minimum: MIN_SIM_TIMEOUT_MS,
+          maximum: MAX_SIM_TIMEOUT_MS,
+          description: `可选：模拟进程墙钟超时（${MIN_SIM_TIMEOUT_MS}..${MAX_SIM_TIMEOUT_MS} ms，默认 10000；需配合 simCommand）`,
+        },
+        tickMs: {
+          type: 'integer',
+          minimum: MIN_TICK_MS,
+          maximum: MAX_TICK_MS,
+          description: `可选：虚拟时钟帧步长（${MIN_TICK_MS}..${MAX_TICK_MS} ms，默认 33）`,
+        },
         saveScene: {
           type: 'string',
           minLength: 1,
@@ -644,6 +676,10 @@ export function renderToolOptions(args = {}) {
     shape: args.shape,
     mock: args.mock,
     mockFile: args.mockFile,
+    sim: args.simCommand,
+    simDurationMs: args.simDurationMs,
+    simTimeoutMs: args.simTimeoutMs,
+    tickMs: args.tickMs,
   };
 }
 
@@ -788,6 +824,46 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     if (args.allPages === true && args.expect !== undefined) {
       return errorResult('allPages 与 expect 不能同时使用；请去掉 allPages 针对单页断言，或去掉 expect 渲染总览图');
     }
+    if (args.simCommand !== undefined) {
+      if (!Array.isArray(args.simCommand)) {
+        return errorResult('simCommand 必须是非空字符串数组');
+      }
+      try {
+        normalizeSimCommandArgv(args.simCommand);
+      } catch (e) {
+        return errorResult(e.message);
+      }
+      if (args.allPages === true) {
+        return errorResult('simCommand 不能与 allPages 同用');
+      }
+    }
+    if (args.simDurationMs !== undefined) {
+      if (args.simCommand === undefined) {
+        return errorResult('simDurationMs 必须配合 simCommand 使用');
+      }
+      if (!Number.isSafeInteger(args.simDurationMs)
+        || args.simDurationMs < 1
+        || args.simDurationMs > MAX_SIM_DURATION_MS) {
+        return errorResult(`simDurationMs 必须是 1..${MAX_SIM_DURATION_MS} 的整数`);
+      }
+    }
+    if (args.simTimeoutMs !== undefined) {
+      if (args.simCommand === undefined) {
+        return errorResult('simTimeoutMs 必须配合 simCommand 使用');
+      }
+      if (!Number.isSafeInteger(args.simTimeoutMs)
+        || args.simTimeoutMs < MIN_SIM_TIMEOUT_MS
+        || args.simTimeoutMs > MAX_SIM_TIMEOUT_MS) {
+        return errorResult(`simTimeoutMs 必须是 ${MIN_SIM_TIMEOUT_MS}..${MAX_SIM_TIMEOUT_MS} 的整数`);
+      }
+    }
+    if (args.tickMs !== undefined) {
+      if (!Number.isSafeInteger(args.tickMs)
+        || args.tickMs < MIN_TICK_MS
+        || args.tickMs > MAX_TICK_MS) {
+        return errorResult(`tickMs 必须是 ${MIN_TICK_MS}..${MAX_TICK_MS} 的整数`);
+      }
+    }
     if (args.expect !== undefined) {
       const stepCount = Array.isArray(args.gestures)
         ? args.gestures.length
@@ -823,7 +899,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       return errorResult(e.message);
     }
 
-    const r = renderProject(ctx, renderToolOptions(args));
+    const r = await renderProjectAsync(ctx, renderToolOptions(args));
     if (!r.ok) {
       let failedSavedScene;
       if (prevalidatedSaveOnFailPath && (r.error?.stage === 'shot' || r.error?.stage === 'taps')) {

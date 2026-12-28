@@ -1,8 +1,8 @@
-# lvglui
+# LVGLUI
 
 [English](README.en.md) | 简体中文
 
-`lvglui` 是一个在 PC 上编译和渲染 LVGL 9.x 界面的命令行工具，面向使用 ESP-IDF 5.x/6.x 的嵌入式工程。它使用工程里同一份 UI C 源码和同一份 LVGL 源码构建主机程序，不需要烧录固件或连接串口，就可以输出截图、控件树和 LVGL 堆统计，也可以在保存源码后自动重新编译并刷新预览。
+LVGLUI 是一个在 PC 上编译和渲染 LVGL 9.x 界面的命令行工具，面向使用 ESP-IDF 5.x/6.x 的嵌入式工程。它使用工程里同一份 UI C 源码和同一份 LVGL 源码构建主机程序，不需要烧录固件或连接串口，就可以输出截图、控件树和 LVGL 堆统计，也可以在保存源码后自动重新编译并刷新预览。
 
 Windows 10/11 支持完整功能：无头渲染、手势回放、MCP 服务、原生桌面实时预览窗口（`preview`）和浏览器预览（`serve`）。Linux 和 macOS 支持无头编译、渲染、手势回放、MCP 服务和浏览器预览；原生桌面预览窗口仅支持 Windows。当前仅支持 16-bit RGB565，不下载 LVGL 组件，也不生成显示或触摸 BSP。
 
@@ -34,7 +34,7 @@ xcode-select --install
 brew install cmake ninja
 ```
 
-使用 `font add` 生成自定义字体前，需要先在 lvglui 仓库根目录执行一次 `npm install`（安装 `lv_font_conv`）。其他命令不依赖 `node_modules`。
+使用 `font add` 生成自定义字体前，需要先在 LVGLUI 仓库根目录执行一次 `npm install`（安装 `lv_font_conv`）。其他命令不依赖 `node_modules`。
 
 ## 快速上手
 
@@ -94,7 +94,7 @@ node cli/lvglui.mjs new settings --project D:/my_project
 
 ## MCP 接入
 
-`lvglui` 提供标准 stdio MCP 服务 `cli/lvglui-mcp.mjs`（`package.json` 中的 bin 名为 `lvglui-mcp`，Windows 也可使用根目录的 `lvglui-mcp.cmd`），包含 8 个工具：`detect_project`、`doctor`、`init_ui`、`render_ui`、`replay_scene`、`build_ui`、`font`、`preview_ui`。
+LVGLUI 提供标准 stdio MCP 服务 `cli/lvglui-mcp.mjs`（`package.json` 中的 bin 名为 `lvglui-mcp`，Windows 也可使用根目录的 `lvglui-mcp.cmd`），包含 8 个工具：`detect_project`、`doctor`、`init_ui`、`render_ui`、`replay_scene`、`build_ui`、`font`、`preview_ui`。
 
 把下面的配置（与 [`mcp.example.json`](mcp.example.json) 相同）合并到 MCP 客户端配置中，并替换为你的本机路径：
 
@@ -158,6 +158,6 @@ node cli/lvglui.mjs new settings --project D:/my_project
 
 ## 许可
 
-- lvglui 本体：[AGPL-3.0-or-later](LICENSE)。
+- LVGLUI 本体：[AGPL-3.0-or-later](LICENSE)。
 - `ui-template/` 以及 `init` / `font add` 生成的文件：[LICENSE-EXCEPTION](LICENSE-EXCEPTION)。
 - 内置 Noto Sans SC 字体：SIL OFL 1.1（[`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)），第三方声明见 [`NOTICE`](NOTICE)。

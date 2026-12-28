@@ -140,6 +140,15 @@ int ui_encoder_press(int hold_ms, int wait_ms);
 /* Headless-only: return the current LVGL virtual clock in milliseconds
  * (driven strictly by lv_tick_inc(), independent of wall-clock time). */
 uint32_t ui_tick_get(void);
+/* Headless-only: advance LVGL's virtual clock by `ms` without forcing a full
+ * display repaint, and run due timers. */
+void ui_advance_ms(uint32_t ms);
+void ui_timers_run(void);
+/* Headless-only: register an optional virtual-clock hook invoked immediately
+ * after lv_tick_inc() inside ui_tick(), so simulation events fire on time
+ * during multi-frame gestures (longpress / swipe / drag / key / enc). */
+typedef void (*ui_sim_hook_t)(uint32_t virtual_time_ms);
+void ui_set_sim_hook(ui_sim_hook_t hook);
 
 /* Headless-only runtime target resolution for `@name` gestures. Updates
  * layout on the active screen (fallback: lv_layer_top()), rejects missing,

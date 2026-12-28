@@ -1,6 +1,7 @@
 /**
  * @file ui_mock.c
- * Pure C11 zero-dependency flat JSON KV store for runtime ui_port mock data.
+ * Pure C11 zero-dependency flat JSON KV store and fixed-capacity ring-buffer
+ * message queue for runtime ui_port mock data and virtual-clock simulation.
  *
  * Uses lvglui_fopen_utf8() so non-ASCII (e.g. Chinese) file paths work on
  * Windows regardless of the process ANSI code page.
@@ -28,6 +29,8 @@ typedef enum {
 typedef struct {
     char key[UI_MOCK_MAX_KEY + 1];
     mock_type_t type;
+    int is_int;
+    int64_t int_val;
     double num_val;
     int bool_val;
     char str_val[UI_MOCK_MAX_STR + 1];
@@ -36,10 +39,27 @@ typedef struct {
 static mock_entry_t s_entries[UI_MOCK_MAX_ENTRIES];
 static int s_count = 0;
 
+/* Fixed-capacity ring buffer (zero heap allocation). */
+static ui_mock_msg_t s_queue[UI_MOCK_QUEUE_CAP];
+static int s_q_head = 0;
+static int s_q_tail = 0;
+static int s_q_count = 0;
+static uint32_t s_q_dropped = 0;
+
+void ui_mock_queue_clear(void)
+{
+    memset(s_queue, 0, sizeof(s_queue));
+    s_q_head = 0;
+    s_q_tail = 0;
+    s_q_count = 0;
+    s_q_dropped = 0;
+}
+
 void ui_mock_clear(void)
 {
     memset(s_entries, 0, sizeof(s_entries));
     s_count = 0;
+    ui_mock_queue_clear();
 }
 
 static const mock_entry_t * find_entry(const char * key)
@@ -53,14 +73,33 @@ static const mock_entry_t * find_entry(const char * key)
 
 static mock_entry_t * get_or_alloc_entry(mock_entry_t * table, int * count, const char * key)
 {
+    size_t len = strlen(key);
+    if(len == 0 || len > UI_MOCK_MAX_KEY) return NULL;
     for(int i = 0; i < *count; i++) {
         if(strcmp(table[i].key, key) == 0) return &table[i];
     }
     if(*count >= UI_MOCK_MAX_ENTRIES) return NULL;
     mock_entry_t * slot = &table[(*count)++];
-    size_t len = strlen(key);
-    memcpy(slot->key, key, len + 1);
+    memcpy(slot->key, key, len);
+    slot->key[len] = '\0';
     return slot;
+}
+
+static int valid_mock_key(const char * key)
+{
+    if(!key || !key[0]) return 0;
+    size_t len = strlen(key);
+    return len > 0 && len <= UI_MOCK_MAX_KEY;
+}
+
+static int copy_bounded_str(char * dst, size_t dst_cap, const char * src, size_t max_len)
+{
+    if(!dst || dst_cap == 0 || !src) return -1;
+    size_t len = strlen(src);
+    if(len > max_len || len >= dst_cap) return -1;
+    if(len > 0) memcpy(dst, src, len);
+    dst[len] = '\0';
+    return 0;
 }
 
 static int str_eq_ci(const char * a, const char * b)
@@ -185,10 +224,12 @@ static int parse_json_string(const char ** pp, char * out, size_t max_bytes)
     return 0;
 }
 
-static int parse_json_number(const char ** pp, double * out_num, char * out_str, size_t max_bytes)
+static int parse_json_number(const char ** pp, double * out_num, int * out_is_int, int64_t * out_int,
+                             char * out_str, size_t max_bytes)
 {
     const char * start = *pp;
     const char * p = start;
+    int has_frac_or_exp = 0;
     if(*p == '-') p++;
     if(*p == '0') {
         p++;
@@ -200,11 +241,13 @@ static int parse_json_number(const char ** pp, double * out_num, char * out_str,
         return -1;
     }
     if(*p == '.') {
+        has_frac_or_exp = 1;
         p++;
         if(*p < '0' || *p > '9') return -1;
         while(*p >= '0' && *p <= '9') p++;
     }
     if(*p == 'e' || *p == 'E') {
+        has_frac_or_exp = 1;
         p++;
         if(*p == '+' || *p == '-') p++;
         if(*p < '0' || *p > '9') return -1;
@@ -223,8 +266,22 @@ static int parse_json_number(const char ** pp, double * out_num, char * out_str,
     if(end != tmp + raw_len || errno == ERANGE || !isfinite(val)) return -1;
     if(val == 0.0) val = 0.0;
 
+    *out_is_int = 0;
+    *out_int = 0;
+    if(!has_frac_or_exp) {
+        errno = 0;
+        char * iend = NULL;
+        long long iv = strtoll(tmp, &iend, 10);
+        if(iend == tmp + raw_len && errno != ERANGE) {
+            *out_is_int = 1;
+            *out_int = (int64_t)iv;
+        }
+    }
+
     *out_num = val;
-    int written = snprintf(out_str, max_bytes + 1, "%.15g", val);
+    int written = *out_is_int
+        ? snprintf(out_str, max_bytes + 1, "%lld", (long long)*out_int)
+        : snprintf(out_str, max_bytes + 1, "%.15g", val);
     if(written < 0 || (size_t)written > max_bytes) return -1;
     *pp = p;
     return 0;
@@ -329,6 +386,8 @@ int ui_mock_load_file(const char * utf8_path)
             temp.type = MOCK_TYPE_BOOL;
             temp.bool_val = 1;
             temp.num_val = 1.0;
+            temp.int_val = 1;
+            temp.is_int = 1;
             strcpy(temp.str_val, "true");
             p += 4;
         }
@@ -336,12 +395,15 @@ int ui_mock_load_file(const char * utf8_path)
             temp.type = MOCK_TYPE_BOOL;
             temp.bool_val = 0;
             temp.num_val = 0.0;
+            temp.int_val = 0;
+            temp.is_int = 1;
             strcpy(temp.str_val, "false");
             p += 5;
         }
         else if(*p == '-' || (*p >= '0' && *p <= '9')) {
             temp.type = MOCK_TYPE_NUM;
-            if(parse_json_number(&p, &temp.num_val, temp.str_val, UI_MOCK_MAX_STR) != 0) goto fail;
+            if(parse_json_number(&p, &temp.num_val, &temp.is_int, &temp.int_val,
+                                 temp.str_val, UI_MOCK_MAX_STR) != 0) goto fail;
             temp.bool_val = temp.num_val != 0.0 ? 1 : 0;
         }
         else {
@@ -351,6 +413,8 @@ int ui_mock_load_file(const char * utf8_path)
         mock_entry_t * slot = get_or_alloc_entry(next_entries, &next_count, key);
         if(!slot) goto fail;
         slot->type = temp.type;
+        slot->is_int = temp.is_int;
+        slot->int_val = temp.int_val;
         slot->num_val = temp.num_val;
         slot->bool_val = temp.bool_val;
         memcpy(slot->str_val, temp.str_val, sizeof(slot->str_val));
@@ -391,6 +455,67 @@ fail:
     return -1;
 }
 
+int ui_mock_set_int(const char * key, int64_t v)
+{
+    if(!valid_mock_key(key)) return -1;
+    mock_entry_t * slot = get_or_alloc_entry(s_entries, &s_count, key);
+    if(!slot) return -1;
+    slot->type = MOCK_TYPE_NUM;
+    slot->is_int = 1;
+    slot->int_val = v;
+    slot->num_val = (double)v;
+    slot->bool_val = v != 0 ? 1 : 0;
+    snprintf(slot->str_val, sizeof(slot->str_val), "%lld", (long long)v);
+    slot->str_val[UI_MOCK_MAX_STR] = '\0';
+    return 0;
+}
+
+int ui_mock_set_double(const char * key, double v)
+{
+    if(!valid_mock_key(key) || !isfinite(v)) return -1;
+    if(v == 0.0) v = 0.0;
+    mock_entry_t * slot = get_or_alloc_entry(s_entries, &s_count, key);
+    if(!slot) return -1;
+    slot->type = MOCK_TYPE_NUM;
+    slot->is_int = 0;
+    slot->int_val = 0;
+    slot->num_val = v;
+    slot->bool_val = v != 0.0 ? 1 : 0;
+    snprintf(slot->str_val, sizeof(slot->str_val), "%.15g", v);
+    slot->str_val[UI_MOCK_MAX_STR] = '\0';
+    return 0;
+}
+
+int ui_mock_set_bool(const char * key, int v)
+{
+    if(!valid_mock_key(key)) return -1;
+    mock_entry_t * slot = get_or_alloc_entry(s_entries, &s_count, key);
+    if(!slot) return -1;
+    int b = v != 0 ? 1 : 0;
+    slot->type = MOCK_TYPE_BOOL;
+    slot->is_int = 1;
+    slot->int_val = b;
+    slot->num_val = b ? 1.0 : 0.0;
+    slot->bool_val = b;
+    strcpy(slot->str_val, b ? "true" : "false");
+    return 0;
+}
+
+int ui_mock_set_str(const char * key, const char * v)
+{
+    if(!valid_mock_key(key) || !v) return -1;
+    if(strlen(v) > UI_MOCK_MAX_STR) return -1;
+    mock_entry_t * slot = get_or_alloc_entry(s_entries, &s_count, key);
+    if(!slot) return -1;
+    slot->type = MOCK_TYPE_STR;
+    slot->is_int = 0;
+    slot->int_val = 0;
+    slot->num_val = 0.0;
+    slot->bool_val = 0;
+    copy_bounded_str(slot->str_val, sizeof(slot->str_val), v, UI_MOCK_MAX_STR);
+    return 0;
+}
+
 int lvglui_mock_has(const char * key)
 {
     return find_entry(key) != NULL ? 1 : 0;
@@ -426,4 +551,166 @@ const char * lvglui_mock_str(const char * key, const char * fallback)
     const mock_entry_t * e = find_entry(key);
     if(!e) return fallback;
     return e->str_val;
+}
+
+int ui_mock_has(const char * key)
+{
+    return lvglui_mock_has(key);
+}
+
+int64_t ui_mock_get_int(const char * key, int64_t fallback)
+{
+    const mock_entry_t * e = find_entry(key);
+    if(!e) return fallback;
+    if(e->type == MOCK_TYPE_NUM) {
+        if(e->is_int) return e->int_val;
+        if(isfinite(e->num_val) && e->num_val >= (double)INT64_MIN && e->num_val <= 9223372036854775000.0) {
+            return (int64_t)e->num_val;
+        }
+        return fallback;
+    }
+    if(e->type == MOCK_TYPE_BOOL) return e->bool_val ? 1 : 0;
+    if(e->str_val[0] == '\0' || isspace((unsigned char)e->str_val[0])) return fallback;
+    errno = 0;
+    char * end = NULL;
+    long long v = strtoll(e->str_val, &end, 10);
+    if(end != e->str_val && *end == '\0' && errno != ERANGE) return (int64_t)v;
+    return fallback;
+}
+
+double ui_mock_get_double(const char * key, double fallback)
+{
+    return lvglui_mock_num(key, fallback);
+}
+
+int ui_mock_get_bool(const char * key, int fallback)
+{
+    return lvglui_mock_bool(key, fallback);
+}
+
+const char * ui_mock_get_str(const char * key, const char * fallback)
+{
+    return lvglui_mock_str(key, fallback);
+}
+
+/* ---- fixed-capacity ring buffer message queue -------------------------- */
+
+static int push_msg_prepare(uint32_t time_ms, const char * topic, ui_mock_val_type_t type, ui_mock_msg_t * out)
+{
+    if(!topic || !topic[0]) return -1;
+    if(strlen(topic) > UI_MOCK_TOPIC_MAX) return -1;
+    if(s_q_count >= UI_MOCK_QUEUE_CAP) {
+        s_q_dropped++;
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->time_ms = time_ms;
+    copy_bounded_str(out->topic, sizeof(out->topic), topic, UI_MOCK_TOPIC_MAX);
+    out->type = type;
+    return 0;
+}
+
+static void push_msg_commit(const ui_mock_msg_t * msg)
+{
+    s_queue[s_q_tail] = *msg;
+    s_q_tail = (s_q_tail + 1) % UI_MOCK_QUEUE_CAP;
+    s_q_count++;
+}
+
+int ui_mock_push_int(uint32_t time_ms, const char * topic, int64_t v)
+{
+    ui_mock_msg_t msg;
+    if(push_msg_prepare(time_ms, topic, UI_MOCK_VAL_INT, &msg) != 0) return -1;
+    msg.i_val = v;
+    msg.d_val = (double)v;
+    msg.b_val = v != 0 ? 1 : 0;
+    snprintf(msg.s_val, sizeof(msg.s_val), "%lld", (long long)v);
+    msg.s_val[UI_MOCK_MSG_STR_MAX] = '\0';
+    push_msg_commit(&msg);
+    return 0;
+}
+
+int ui_mock_push_double(uint32_t time_ms, const char * topic, double v)
+{
+    if(!isfinite(v)) return -1;
+    if(v == 0.0) v = 0.0;
+    ui_mock_msg_t msg;
+    if(push_msg_prepare(time_ms, topic, UI_MOCK_VAL_DOUBLE, &msg) != 0) return -1;
+    msg.d_val = v;
+    msg.i_val = (v >= (double)INT64_MIN && v <= 9223372036854775000.0) ? (int64_t)v : 0;
+    msg.b_val = v != 0.0 ? 1 : 0;
+    snprintf(msg.s_val, sizeof(msg.s_val), "%.15g", v);
+    msg.s_val[UI_MOCK_MSG_STR_MAX] = '\0';
+    push_msg_commit(&msg);
+    return 0;
+}
+
+int ui_mock_push_bool(uint32_t time_ms, const char * topic, int v)
+{
+    ui_mock_msg_t msg;
+    if(push_msg_prepare(time_ms, topic, UI_MOCK_VAL_BOOL, &msg) != 0) return -1;
+    int b = v != 0 ? 1 : 0;
+    msg.b_val = b;
+    msg.i_val = b;
+    msg.d_val = b ? 1.0 : 0.0;
+    strcpy(msg.s_val, b ? "true" : "false");
+    push_msg_commit(&msg);
+    return 0;
+}
+
+int ui_mock_push_str(uint32_t time_ms, const char * topic, const char * v)
+{
+    if(!v || strlen(v) > UI_MOCK_MSG_STR_MAX) return -1;
+    ui_mock_msg_t msg;
+    if(push_msg_prepare(time_ms, topic, UI_MOCK_VAL_STR, &msg) != 0) return -1;
+    copy_bounded_str(msg.s_val, sizeof(msg.s_val), v, UI_MOCK_MSG_STR_MAX);
+    push_msg_commit(&msg);
+    return 0;
+}
+
+int ui_mock_pop_msg(ui_mock_msg_t * out)
+{
+    if(!out || s_q_count <= 0) return 0;
+    *out = s_queue[s_q_head];
+    s_queue[s_q_head].topic[0] = '\0';
+    s_queue[s_q_head].s_val[0] = '\0';
+    s_q_head = (s_q_head + 1) % UI_MOCK_QUEUE_CAP;
+    s_q_count--;
+    return 1;
+}
+
+int ui_mock_pop_msg_by_topic(const char * topic, ui_mock_msg_t * out)
+{
+    if(!topic || !topic[0] || !out || s_q_count <= 0) return 0;
+    int match_offset = -1;
+    for(int i = 0; i < s_q_count; i++) {
+        int idx = (s_q_head + i) % UI_MOCK_QUEUE_CAP;
+        if(strcmp(s_queue[idx].topic, topic) == 0) {
+            match_offset = i;
+            break;
+        }
+    }
+    if(match_offset < 0) return 0;
+    int match_idx = (s_q_head + match_offset) % UI_MOCK_QUEUE_CAP;
+    *out = s_queue[match_idx];
+    for(int i = match_offset; i < s_q_count - 1; i++) {
+        int dst = (s_q_head + i) % UI_MOCK_QUEUE_CAP;
+        int src = (s_q_head + i + 1) % UI_MOCK_QUEUE_CAP;
+        s_queue[dst] = s_queue[src];
+    }
+    s_q_tail = (s_q_tail - 1 + UI_MOCK_QUEUE_CAP) % UI_MOCK_QUEUE_CAP;
+    s_queue[s_q_tail].topic[0] = '\0';
+    s_queue[s_q_tail].s_val[0] = '\0';
+    s_q_count--;
+    return 1;
+}
+
+int ui_mock_msg_count(void)
+{
+    return s_q_count;
+}
+
+uint32_t ui_mock_msg_dropped(void)
+{
+    return s_q_dropped;
 }

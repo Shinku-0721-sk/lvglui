@@ -28,6 +28,17 @@ import { FRAME_MS, normalizeTaps } from './taps.mjs';
 import { DRAG_SETTLE_MS, ENC_TURN_TICK_MS, KEY_HOLD_MS, shotGestureArg } from './gestures.mjs';
 import { resolveMockData } from './mock.mjs';
 import {
+  DEFAULT_SIM_DURATION_MS,
+  DEFAULT_SIM_TICK_MS,
+  DEFAULT_SIM_TIMEOUT_MS,
+  MAX_SIM_DURATION_MS,
+  MAX_TICK_MS,
+  MIN_TICK_MS,
+  runSimulator,
+  validateSimOptions,
+  validateSimTrace,
+} from './sim.mjs';
+import {
   DEFAULT_SEED,
   MOCK_SETTLE_MS,
   materializeTimelineMockSteps,
@@ -455,6 +466,31 @@ export function memInfo(stdout) {
   return summary === null ? info : { ...info, summary };
 }
 
+// Parse the trailing `sim events=... set=... push=... dropped=... remaining=...`
+// line printed by shot.exe when --sim-trace is active (reverse scan prevents
+// UI printf output from hijacking the summary).
+export function simInfo(stdout) {
+  const lines = String(stdout ?? '')
+    .split(/\r?\n/)
+    .map((value) => value.trim());
+  const line = [...lines].reverse().find((value) => /^sim\s/.test(value));
+  if (!line) return null;
+  const fields = {};
+  for (const token of line.split(/\s+/).slice(1)) {
+    const [key, raw] = token.split('=');
+    const n = Number(raw);
+    if (key && Number.isSafeInteger(n) && n >= 0) fields[key] = n;
+  }
+  if (fields.events === undefined) return null;
+  return {
+    events: fields.events,
+    set: fields.set ?? 0,
+    push: fields.push ?? 0,
+    dropped: fields.dropped ?? 0,
+    remaining: fields.remaining ?? 0,
+  };
+}
+
 // Ask shot.exe for the page list (one name per line, render order). The names
 // are runtime C strings, so this cannot come from a static scan.
 function listPages(shotPath, buildDir) {
@@ -743,6 +779,43 @@ export function renderProject(ctx, options = {}) {
     );
   }
 
+  let simTrace = null;
+  let simMeta = isPlainObject(opts.simMeta) ? opts.simMeta : null;
+  const hasSimCmd = opts.sim !== undefined && opts.sim !== null;
+  const hasSimTrace = opts.simTrace !== undefined && opts.simTrace !== null;
+  if (hasSimCmd && hasSimTrace) {
+    return fail('sim', 'sim and simTrace cannot be combined; pass only one');
+  }
+  if (hasSimCmd) {
+    return fail('sim', 'renderProject() is synchronous; call await renderProjectAsync() when passing options.sim');
+  }
+  let effectiveTickMs = null;
+  if (opts.tickMs !== undefined && opts.tickMs !== null) {
+    if (!Number.isSafeInteger(opts.tickMs) || opts.tickMs < MIN_TICK_MS || opts.tickMs > MAX_TICK_MS) {
+      return fail('sim', `tickMs must be an integer between ${MIN_TICK_MS} and ${MAX_TICK_MS}`);
+    }
+    effectiveTickMs = opts.tickMs;
+  }
+  let effectiveSimDurationMs = null;
+  if (opts.simDurationMs !== undefined && opts.simDurationMs !== null) {
+    if (!Number.isSafeInteger(opts.simDurationMs) || opts.simDurationMs < 0 || opts.simDurationMs > MAX_SIM_DURATION_MS) {
+      return fail('sim', `simDurationMs must be an integer between 0 and ${MAX_SIM_DURATION_MS}`);
+    }
+    effectiveSimDurationMs = opts.simDurationMs;
+  }
+  if (hasSimTrace) {
+    try {
+      simTrace = validateSimTrace(opts.simTrace);
+    } catch (e) {
+      return fail('sim', e.message);
+    }
+    if (effectiveTickMs === null) effectiveTickMs = simTrace.tickMs;
+    if (effectiveSimDurationMs === null) effectiveSimDurationMs = simTrace.durationMs;
+  }
+  if ((simTrace !== null || effectiveSimDurationMs !== null) && opts.allPages === true) {
+    return fail('sim', 'sim / simTrace cannot be combined with --all-pages; render one page at a time');
+  }
+
   let mockData = null;
   try {
     mockData = resolveMockData({
@@ -789,7 +862,8 @@ export function renderProject(ctx, options = {}) {
   result.treePath = treePath;
   result.metaPath = metaPath;
 
-  const frameCount = Number.isInteger(opts.frames) && opts.frames > 0
+  const hasExplicitFrames = Number.isInteger(opts.frames) && opts.frames > 0;
+  const frameCount = hasExplicitFrames
     ? opts.frames
     : DEFAULT_FRAMES;
   const rebuild = opts.rebuild !== false;
@@ -910,12 +984,14 @@ export function renderProject(ctx, options = {}) {
     return fail('build', `${shotBin} not found after build: ${shotPath}`);
   }
 
-  // Write resolved mock data (and any dynamic mid-timeline mock snapshots) into
-  // a private OS temp dir so it never enters buildDir or invalidates Fast Skip.
+  // Write resolved mock data, dynamic mid-timeline mock snapshots, and any
+  // baked sim-trace JSON into a private OS temp dir so none of them ever enter
+  // buildDir or invalidate Fast Skip.
   let mockFilePath = null;
+  let simTraceFilePath = null;
   let timelineMockFiles = new Map();
   const hasDynamicMock = steps.some((step) => step.type === 'mock');
-  if (mockData !== null || hasDynamicMock) {
+  if (mockData !== null || hasDynamicMock || simTrace !== null) {
     try {
       const mockScratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-mock-'));
       mockCleanup = () => fs.rmSync(mockScratch, { recursive: true, force: true });
@@ -926,8 +1002,12 @@ export function renderProject(ctx, options = {}) {
       if (hasDynamicMock) {
         timelineMockFiles = materializeTimelineMockSteps(mockData, steps, mockScratch);
       }
+      if (simTrace !== null) {
+        simTraceFilePath = path.join(mockScratch, 'sim-trace.json');
+        fs.writeFileSync(simTraceFilePath, `${JSON.stringify(simTrace)}\n`, 'utf8');
+      }
     } catch (e) {
-      return fail('mock', `cannot prepare temporary mock file: ${e.message}`);
+      return fail('mock', `cannot prepare temporary mock/sim file: ${e.message}`);
     }
   }
 
@@ -1244,7 +1324,13 @@ export function renderProject(ctx, options = {}) {
     stageCleanup = () => fs.rmSync(stageRoot, { recursive: true, force: true });
   }
 
-  const shotArgs = ['--raw', workRawPath, '--frames', String(frameCount), '--tree', workTreePath];
+  const shotArgs = ['--raw', workRawPath, '--tree', workTreePath];
+  if (simTrace === null || hasExplicitFrames) {
+    shotArgs.push('--frames', String(frameCount));
+  }
+  if (effectiveTickMs !== null) shotArgs.push('--tick-ms', String(effectiveTickMs));
+  if (simTraceFilePath !== null) shotArgs.push('--sim-trace', simTraceFilePath);
+  if (effectiveSimDurationMs !== null) shotArgs.push('--sim-duration', String(effectiveSimDurationMs));
   if (displayShape === 'round') shotArgs.push('--round');
   if (mockFilePath !== null) shotArgs.push('--mock-file', mockFilePath);
   shotArgs.push('--seed', String(effectiveSeed));
@@ -1394,6 +1480,7 @@ export function renderProject(ctx, options = {}) {
   }
 
   const memory = memInfo(shot.stdout);
+  const sim = simInfo(shot.stdout);
   const reportedSeed = parseLabeledUint(shot.stdout, 'seed') ?? effectiveSeed;
   const reportedVt = parseLabeledUint(shot.stdout, 'vt');
   const budget = budgetPct === null
@@ -1414,7 +1501,10 @@ export function renderProject(ctx, options = {}) {
     idf: ctx.idf?.version ?? null,
     frames: frameCount,
     seed: reportedSeed,
+    ...(effectiveTickMs !== null ? { tickMs: effectiveTickMs } : {}),
+    ...(effectiveSimDurationMs !== null ? { simDurationMs: effectiveSimDurationMs } : {}),
     ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
+    ...(sim ? { sim } : {}),
     ...(pageIndex !== null ? { page: pageNames[pageIndex] } : {}),
     ...(scroll ? { scroll } : {}),
     ...(interaction ? { interaction } : {}),
@@ -1553,8 +1643,158 @@ export function renderProject(ctx, options = {}) {
     budget,
     font: fontReport,
     mock: mockData,
+    ...(sim ? { sim } : {}),
+    ...(simTrace ? { simTrace } : {}),
+    ...(simMeta ? { simMeta } : {}),
     seed: reportedSeed,
     toolchain: activeToolchainKind,
     ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
   };
+}
+
+/**
+ * Async wrapper around `renderProject` that also supports `options.sim`
+ * (running an external virtual-clock simulator process via `core/sim.mjs`).
+ * When `options.sim` is omitted, delegates directly to `renderProject`.
+ */
+export async function renderProjectAsync(ctx, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const hasSim = opts.sim !== undefined && opts.sim !== null;
+  const hasSimTrace = opts.simTrace !== undefined && opts.simTrace !== null;
+  if (hasSim && hasSimTrace) {
+    return {
+      ok: false,
+      png: null,
+      pngPath: null,
+      tree: null,
+      treePath: null,
+      meta: null,
+      metaPath: null,
+      diagnostics: emptyDiagnostics(),
+      names: [],
+      pages: [],
+      page: null,
+      scroll: null,
+      memory: null,
+      budget: null,
+      mock: null,
+      buildMs: 0,
+      shotMs: 0,
+      encodeMs: 0,
+      error: { stage: 'sim', message: 'sim and simTrace cannot be combined; pass only one' },
+    };
+  }
+  if (!hasSim) {
+    return renderProject(ctx, opts);
+  }
+  if (opts.allPages === true) {
+    return {
+      ok: false,
+      png: null,
+      pngPath: null,
+      tree: null,
+      treePath: null,
+      meta: null,
+      metaPath: null,
+      diagnostics: emptyDiagnostics(),
+      names: [],
+      pages: [],
+      page: null,
+      scroll: null,
+      memory: null,
+      budget: null,
+      mock: null,
+      buildMs: 0,
+      shotMs: 0,
+      encodeMs: 0,
+      error: { stage: 'sim', message: 'sim cannot be combined with --all-pages; render one page at a time' },
+    };
+  }
+
+  let simDurationMs = opts.simDurationMs ?? DEFAULT_SIM_DURATION_MS;
+  let tickMs = opts.tickMs ?? DEFAULT_SIM_TICK_MS;
+  let timeoutMs = opts.simTimeoutMs ?? DEFAULT_SIM_TIMEOUT_MS;
+  let seed = DEFAULT_SEED;
+  try {
+    seed = validateSeed(opts.seed);
+    ({ durationMs: simDurationMs, tickMs, timeoutMs } = validateSimOptions({
+      durationMs: simDurationMs,
+      tickMs,
+      timeoutMs,
+      seed,
+    }));
+  } catch (e) {
+    return {
+      ok: false,
+      png: null,
+      pngPath: null,
+      tree: null,
+      treePath: null,
+      meta: null,
+      metaPath: null,
+      diagnostics: emptyDiagnostics(),
+      names: [],
+      pages: [],
+      page: null,
+      scroll: null,
+      memory: null,
+      budget: null,
+      mock: null,
+      buildMs: 0,
+      shotMs: 0,
+      encodeMs: 0,
+      error: { stage: 'sim', message: e.message },
+    };
+  }
+
+  let simResult;
+  try {
+    simResult = await runSimulator({
+      command: opts.sim,
+      durationMs: simDurationMs,
+      tickMs,
+      timeoutMs,
+      seed,
+      cwd: opts.simCwd ?? opts.mockBaseDir ?? ctx?.root ?? process.cwd(),
+    });
+  } catch (e) {
+    return {
+      ok: false,
+      png: null,
+      pngPath: null,
+      tree: null,
+      treePath: null,
+      meta: null,
+      metaPath: null,
+      diagnostics: emptyDiagnostics(),
+      names: [],
+      pages: [],
+      page: null,
+      scroll: null,
+      memory: null,
+      budget: null,
+      mock: null,
+      buildMs: 0,
+      shotMs: 0,
+      encodeMs: 0,
+      error: { stage: 'sim', message: e.message },
+    };
+  }
+
+  const simMeta = {
+    command: Array.isArray(opts.sim) ? opts.sim : String(opts.sim),
+    mode: simResult.stats.mode,
+    eventCount: simResult.stats.eventCount,
+    setOps: simResult.stats.setOps,
+    pushOps: simResult.stats.pushOps,
+  };
+  const nextOpts = { ...opts };
+  delete nextOpts.sim;
+  return renderProject(ctx, {
+    ...nextOpts,
+    simTrace: simResult.simTrace,
+    simMeta,
+    simDurationMs,
+    tickMs,
+  });
 }
