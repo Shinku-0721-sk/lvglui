@@ -12,7 +12,7 @@ import { renderProjectAsync, firstBuildError } from '../core/render.mjs';
 import { findToolchain } from '../core/toolchain.mjs';
 import { doctor } from '../core/doctor.mjs';
 import { buildHost } from '../core/build.mjs';
-import { previewProject, stopPreview } from '../core/preview.mjs';
+import { previewProjectAsync, SIM_SPEED_MAX, SIM_SPEED_MIN, stopPreview } from '../core/preview.mjs';
 import { initProject } from '../core/init.mjs';
 import { newPage } from '../core/newpage.mjs';
 import { discoverProject } from '../core/discover.mjs';
@@ -79,8 +79,8 @@ const COMMANDS = new Set([
   'help',
 ]);
 
-const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file', 'sim', 'sim-duration', 'sim-timeout', 'tick-ms', 'save', 'save-on-fail', 'to-step', 'branch-gesture', 'branch-mock', 'expect', 'url', 'sha256', 'dir']);
-const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct', 'sim-duration', 'sim-timeout', 'tick-ms']);
+const VALUE_FLAGS = new Set(['project', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'port', 'preset', 'size', 'chars', 'name', 'font', 'dynamic', 'fs-path', 'freetype-dir', 'page', 'scroll', 'tap', 'gesture', 'max-heap-pct', 'mock', 'mock-file', 'sim', 'sim-duration', 'sim-timeout', 'tick-ms', 'sim-speed', 'save', 'save-on-fail', 'to-step', 'branch-gesture', 'branch-mock', 'expect', 'url', 'sha256', 'dir']);
+const NUMBER_FLAGS = new Set(['width', 'height', 'frames', 'port', 'size', 'max-heap-pct', 'sim-duration', 'sim-timeout', 'tick-ms', 'sim-speed']);
 const KNOWN_FLAGS = new Set([
   'project',
   'width',
@@ -121,6 +121,8 @@ const KNOWN_FLAGS = new Set([
   'simDuration',
   'simTimeout',
   'tickMs',
+  'simSpeed',
+  'simLoop',
   'save',
   'saveOnFail',
   'toStep',
@@ -152,7 +154,7 @@ const STRING_VALUE_FLAGS = new Set([
 ]);
 const BOOLEAN_FLAGS = new Set([
   'json', 'yes', 'force', 'noBuild', 'rebuild', 'forceBuild', 'noRender',
-  'topmost', 'stop', 'verify', 'list', 'allPages', 'dryRun', 'help',
+  'topmost', 'stop', 'simLoop', 'verify', 'list', 'allPages', 'dryRun', 'help',
 ]);
 
 // Per-command allowlist of flags that the command actually reads. Anything
@@ -166,7 +168,7 @@ export const COMMAND_ALLOWED_FLAGS = {
   build: [...COMMON_FLAGS, 'json', 'width', 'height'],
   watch: [...COMMON_FLAGS, 'width', 'height', 'frames', 'out'],
   serve: [...COMMON_FLAGS, 'width', 'height', 'frames', 'out', 'noBuild', 'port'],
-  preview: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'stop', 'topmost', 'page', 'mock', 'mockFile'],
+  preview: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'stop', 'topmost', 'page', 'mock', 'mockFile', 'sim', 'simDuration', 'simTimeout', 'tickMs', 'simSpeed', 'simLoop'],
   init: [...COMMON_FLAGS, 'width', 'height', 'shape', 'force', 'noRender', 'frames', 'out'],
   new: [...COMMON_FLAGS, 'json', 'dryRun'],
   doctor: [...COMMON_FLAGS, 'json', 'width', 'height'],
@@ -241,10 +243,14 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
   --mock <k=v>      运行时注入 ui_port 假数据（可重复，仅用于 render/preview；零重编切换状态）
   --mock-file <p>   运行时假数据 JSON 文件路径（平面对象；与 --mock 同用时 --mock 优先）
-  --sim <cmd>       render 启动独立传感器模拟进程（无 shell，协议 lvglui-sim-v1；不能与 --all-pages 同用）
+  --sim <cmd>       render/preview 启动独立传感器模拟进程（无 shell，协议 lvglui-sim-v1；render 不能与 --all-pages 同用）
   --sim-duration <ms> 模拟虚拟时钟总时长（1..600000，默认 5000；需配合 --sim）
   --sim-timeout <ms>  模拟进程墙钟超时（100..120000，默认 10000；需配合 --sim）
-  --tick-ms <1..33>   render 虚拟时钟帧步长（默认 33ms）
+  --tick-ms <1..33>   render/preview 虚拟时钟帧步长（默认 33ms）
+  --sim-speed <x>     preview 实时仿真倍速（0.25..10，默认 1.0；需配合 --sim）
+  --sim-loop          preview 仿真到达末尾后自动从 t=0 循环播放（需配合 --sim）
+                      preview 仿真播控热键: Ctrl+P 暂停/继续、Ctrl+R 重播、Ctrl+. 单步、
+                      Ctrl+[ / Ctrl+] 减速/加速（0.5x/1x/2x/5x）、Ctrl+L 开关循环
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
   --dry-run         new/setup 只报告计划动作，不发起网络请求也不落盘
   --yes             setup 在非交互终端下显式确认下载安装
@@ -780,6 +786,11 @@ export function validationProblem(command, flags, positionals) {
   if (flags.stop !== undefined && command !== 'preview') {
     return '--stop 只用于 preview';
   }
+  if (flags.stop === true && (flags.sim !== undefined || flags.simDuration !== undefined
+    || flags.simTimeout !== undefined || flags.tickMs !== undefined
+    || flags.simSpeed !== undefined || flags.simLoop !== undefined)) {
+    return '--stop 不能与 --sim / --sim-duration / --sim-timeout / --tick-ms / --sim-speed / --sim-loop 同时使用';
+  }
   if ((flags.rebuild !== undefined || flags.forceBuild !== undefined) && command !== 'render') {
     return '--rebuild 只用于 render';
   }
@@ -814,8 +825,8 @@ export function validationProblem(command, flags, positionals) {
     }
   }
   if (flags.sim !== undefined) {
-    if (command !== 'render') return '--sim 只用于 render';
-    if (flags.allPages === true) return '--sim 与 --all-pages 不能同时使用';
+    if (command !== 'render' && command !== 'preview') return '--sim 只用于 render 或 preview';
+    if (command === 'render' && flags.allPages === true) return '--sim 与 --all-pages 不能同时使用';
     if (typeof flags.sim !== 'string' || flags.sim.trim() === '') {
       return '--sim 需要一个非空命令字符串';
     }
@@ -826,7 +837,7 @@ export function validationProblem(command, flags, positionals) {
     }
   }
   if (flags.simDuration !== undefined) {
-    if (command !== 'render') return '--sim-duration 只用于 render';
+    if (command !== 'render' && command !== 'preview') return '--sim-duration 只用于 render 或 preview';
     if (flags.sim === undefined) return '--sim-duration 必须配合 --sim 使用';
     if (!Number.isSafeInteger(flags.simDuration)
       || flags.simDuration < 1
@@ -835,7 +846,7 @@ export function validationProblem(command, flags, positionals) {
     }
   }
   if (flags.simTimeout !== undefined) {
-    if (command !== 'render') return '--sim-timeout 只用于 render';
+    if (command !== 'render' && command !== 'preview') return '--sim-timeout 只用于 render 或 preview';
     if (flags.sim === undefined) return '--sim-timeout 必须配合 --sim 使用';
     if (!Number.isSafeInteger(flags.simTimeout)
       || flags.simTimeout < MIN_SIM_TIMEOUT_MS
@@ -844,12 +855,26 @@ export function validationProblem(command, flags, positionals) {
     }
   }
   if (flags.tickMs !== undefined) {
-    if (command !== 'render') return '--tick-ms 只用于 render';
+    if (command !== 'render' && command !== 'preview') return '--tick-ms 只用于 render 或 preview';
     if (!Number.isSafeInteger(flags.tickMs)
       || flags.tickMs < MIN_TICK_MS
       || flags.tickMs > MAX_TICK_MS) {
       return `--tick-ms 必须是 ${MIN_TICK_MS}..${MAX_TICK_MS} 的整数`;
     }
+  }
+  if (flags.simSpeed !== undefined) {
+    if (command !== 'preview') return '--sim-speed 只用于 preview';
+    if (flags.sim === undefined) return '--sim-speed 必须配合 --sim 使用';
+    if (typeof flags.simSpeed !== 'number'
+      || !Number.isFinite(flags.simSpeed)
+      || flags.simSpeed < SIM_SPEED_MIN
+      || flags.simSpeed > SIM_SPEED_MAX) {
+      return `--sim-speed 必须是 ${SIM_SPEED_MIN}..${SIM_SPEED_MAX} 之间的有限数值`;
+    }
+  }
+  if (flags.simLoop !== undefined) {
+    if (command !== 'preview') return '--sim-loop 只用于 preview';
+    if (flags.sim === undefined) return '--sim-loop 必须配合 --sim 使用';
   }
   if ((flags.yes !== undefined || flags.url !== undefined || flags.sha256 !== undefined || flags.dir !== undefined) && command !== 'setup') {
     return '--yes / --url / --sha256 / --dir 只用于 setup';
@@ -1468,11 +1493,11 @@ export async function runPreview(flags, options = {}) {
     return 2;
   }
 
-  const preview = typeof opts.preview === 'function' ? opts.preview : previewProject;
+  const preview = typeof opts.preview === 'function' ? opts.preview : previewProjectAsync;
   // ui_port.h lives outside uiDir; the C window must watch it too, otherwise
   // editing the port header leaves the preview showing stale data.
   const extraWatch = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? [ctx.portInclude] : [];
-  const result = preview(ctx, {
+  const result = await preview(ctx, {
     topmost: flags.topmost === true,
     page: flags.page,
     extraWatch,
@@ -1480,6 +1505,12 @@ export async function runPreview(flags, options = {}) {
     mock: flags.mock !== undefined ? parseMockPairs(flags.mock) : undefined,
     mockFile: flags.mockFile,
     mockBaseDir: process.cwd(),
+    sim: flags.sim,
+    simDurationMs: flags.simDuration,
+    simTimeoutMs: flags.simTimeout,
+    tickMs: flags.tickMs,
+    simSpeed: flags.simSpeed,
+    simLoop: flags.simLoop === true ? true : undefined,
   });
   if (!result.ok) {
     if (flags.json) writeJson(result);
@@ -1488,6 +1519,7 @@ export async function runPreview(flags, options = {}) {
       case 'ctx':
       case 'toolchain':
       case 'mock':
+      case 'sim':
         return 2;
       case 'build':
         return 1;

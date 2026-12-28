@@ -17,3 +17,8 @@ EXPORTS
     ui_mem_info
     ui_mock_load_file
     ui_mock_clear
+    ui_sim_load_file
+    ui_sim_clear
+    ui_sim_reset
+    ui_sim_step_to
+    ui_sim_get_info

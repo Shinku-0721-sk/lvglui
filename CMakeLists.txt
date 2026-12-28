@@ -162,6 +162,7 @@ endif()
 add_library(ui_obj OBJECT
   "${LVGLUI_TOOL_DIR}/host/ui_entry.c"
   "${LVGLUI_TOOL_DIR}/host/ui_mock.c"
+  "${LVGLUI_TOOL_DIR}/host/ui_sim.c"
   "${LVGLUI_TOOL_DIR}/host/path_utf8.c"
   ${APP_UI_SOURCES}
 )

@@ -37,6 +37,11 @@ const EXPECTED_EXPORTS = [
   'ui_mem_info',
   'ui_mock_load_file',
   'ui_mock_clear',
+  'ui_sim_load_file',
+  'ui_sim_clear',
+  'ui_sim_reset',
+  'ui_sim_step_to',
+  'ui_sim_get_info',
 ];
 
 const TEST_UI_C = `#include "lvgl.h"
@@ -242,6 +247,11 @@ typedef void (*fn_detach)(void);
 typedef int (*fn_pointer)(int, int, int);
 typedef int (*fn_wheel)(int, int, int, int);
 typedef int (*fn_scroll)(const char *);
+typedef int (*fn_sim_load)(const char *);
+typedef void (*fn_sim_clear)(void);
+typedef void (*fn_sim_reset)(void);
+typedef int (*fn_sim_step_to)(uint32_t);
+typedef int (*fn_sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
 
 static uint16_t sample_px(fn_pixels pixels, int x, int y)
 {
@@ -311,7 +321,9 @@ int wmain(int argc, wchar_t **argv)
         "ui_page_total", "ui_page_name_at", "ui_set_page", "ui_page_index",
         "ui_goto_page", "ui_scroll", "ui_wheel", "ui_pointer_event",
         "ui_key_event", "ui_encoder_event", "ui_mem_info",
-        "ui_mock_load_file", "ui_mock_clear"
+        "ui_mock_load_file", "ui_mock_clear",
+        "ui_sim_load_file", "ui_sim_clear", "ui_sim_reset",
+        "ui_sim_step_to", "ui_sim_get_info"
     };
     for(size_t i = 0; i < sizeof(k_exports) / sizeof(k_exports[0]); i++) {
         if(!GetProcAddress(dll, k_exports[i])) {
@@ -328,6 +340,11 @@ int wmain(int argc, wchar_t **argv)
     fn_pointer pointer = (fn_pointer)GetProcAddress(dll, "ui_pointer_event");
     fn_wheel wheel = (fn_wheel)GetProcAddress(dll, "ui_wheel");
     fn_scroll scroll = (fn_scroll)GetProcAddress(dll, "ui_scroll");
+    fn_sim_load sim_load = (fn_sim_load)GetProcAddress(dll, "ui_sim_load_file");
+    fn_sim_clear sim_clear = (fn_sim_clear)GetProcAddress(dll, "ui_sim_clear");
+    fn_sim_reset sim_reset = (fn_sim_reset)GetProcAddress(dll, "ui_sim_reset");
+    fn_sim_step_to sim_step_to = (fn_sim_step_to)GetProcAddress(dll, "ui_sim_step_to");
+    fn_sim_get_info sim_get_info = (fn_sim_get_info)GetProcAddress(dll, "ui_sim_get_info");
 
     /* Before attach, ui_pointer_event must fail cleanly with negative value. */
     if(pointer(0, 0, 0) >= 0) return fail("ui_pointer_event succeeded before attach", 4);
@@ -447,8 +464,35 @@ int wmain(int argc, wchar_t **argv)
     }
 
     detach();
+    /* 7. M25a: exercise ui_sim_* ABI headlessly against an optional trace arg. */
+    if(argc >= 3) {
+        char trace_utf8[2048];
+        if(WideCharToMultiByte(CP_UTF8, 0, argv[2], -1, trace_utf8, (int)sizeof(trace_utf8), NULL, NULL) <= 0) {
+            return fail("trace path UTF-8 conversion failed", 38);
+        }
+        if(sim_step_to(0u) >= 0) return fail("ui_sim_step_to succeeded before load", 39);
+        if(sim_load(trace_utf8) != 0) return fail("ui_sim_load_file failed", 40);
+        /* Atomic load failure must keep the previously loaded valid trace intact. */
+        if(sim_load("Z:\\definitely_missing_sim_trace.json") == 0) return fail("missing trace unexpectedly loaded", 41);
+        uint32_t cur = 0, dur = 0, tms = 0, evs = 0, drop = 0;
+        if(sim_get_info(&cur, &dur, &tms, &evs, &drop) != 0 || dur != 100u || tms != 16u || evs != 2u) {
+            fprintf(stderr, "FAIL: unexpected ui_sim_get_info cur=%u dur=%u tms=%u evs=%u\\n", cur, dur, tms, evs);
+            return 42;
+        }
+        if(attach(240, 320) != 0) return fail("sim attach failed", 43);
+        if(sim_step_to(50u) != 1) return fail("expected ui_sim_step_to(50)==1", 44);
+        if(sim_step_to(100u) != 0) return fail("expected ui_sim_step_to(100)==0", 45);
+        if(sim_get_info(&cur, &dur, &tms, &evs, &drop) != 0 || cur != 100u) {
+            fprintf(stderr, "FAIL: expected cur==100 after step_to(100), got %u\\n", cur);
+            return 46;
+        }
+        sim_reset();
+        detach();
+        sim_clear();
+        if(sim_get_info(&cur, &dur, &tms, &evs, &drop) == 0) return fail("ui_sim_get_info succeeded after clear", 47);
+    }
     FreeLibrary(dll);
-    printf("OK exports=17 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d scr2Wheel=%d scr2Scroll=%d\\n",
+    printf("OK exports=22 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d scr2Wheel=%d scr2Scroll=%d\\n",
            clicks1, sw1, longs1, slider75, slider100, scroll_rel, scroll_after, clicks_post_reload, scr2_wheel, scr2_scroll);
     return 0;
 }
@@ -611,7 +655,18 @@ test('ui.dll exports ui_pointer_event and handles click, longpress, drag, scroll
     ...process.env,
     PATH: `${path.join(sysRoot, 'System32')};${sysRoot}`,
   };
-  const run = spawnSync(probeExe, [dllPath], {
+  const tracePath = path.join(tmpDir, 'probe-sim-trace.json');
+  fs.writeFileSync(tracePath, JSON.stringify({
+    protocol: 'lvglui-sim-v1',
+    durationMs: 100,
+    tickMs: 16,
+    events: [
+      { t: 0, set: { temp: 21.5 }, push: [{ topic: 'pulse', value: 10 }] },
+      { t: 60, set: { temp: 24.0 }, push: [{ topic: 'pulse', value: 20 }] },
+    ],
+  }), 'utf8');
+
+  const run = spawnSync(probeExe, [dllPath, tracePath], {
     cwd: tmpDir,
     env: cleanEnv,
     encoding: 'utf8',
@@ -626,9 +681,31 @@ test('ui.dll exports ui_pointer_event and handles click, longpress, drag, scroll
   const lastLine = String(run.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
   assert.match(
     lastLine,
-    /^OK exports=17 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1 scr2Wheel=[1-9]\d* scr2Scroll=\d+$/,
+    /^OK exports=22 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1 scr2Wheel=[1-9]\d* scr2Scroll=\d+$/,
     `unexpected probe output: ${JSON.stringify(run.stdout)}`,
   );
+
+  // M25a: headless preview.exe invalid-arg checks (must exit 2 BEFORE CreateWindowExW; zero GUI popup).
+  for (const badArgs of [
+    ['--sim-speed', '99'],
+    ['--sim-speed', '0.1'],
+    ['--tick-ms', '0'],
+    ['--tick-ms', '34'],
+  ]) {
+    const pv = spawnSync(previewExe, badArgs, {
+      cwd: tmpDir,
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    assert.equal(
+      pv.status,
+      2,
+      `preview.exe ${badArgs.join(' ')} expected exit 2, got ${pv.status}\nstdout: ${pv.stdout}\nstderr: ${pv.stderr}`,
+    );
+    assert.ok(String(pv.stderr ?? '').trim().length > 0, `expected stderr message for preview.exe ${badArgs.join(' ')}`);
+  }
   const scrollMatch = lastLine.match(/scrollRel=(\d+)\s+scrollAfter=(\d+)/);
   assert.ok(scrollMatch && Number(scrollMatch[2]) > Number(scrollMatch[1]),
     `expected scroll inertia to continue after release: ${lastLine}`);

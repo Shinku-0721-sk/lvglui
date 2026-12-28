@@ -23,8 +23,13 @@
  * window keeps painting the old UI until the new ui.dll loads. A failed build
  * keeps the old DLL and reports it in the title bar.
  */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +44,11 @@
 #define BUILD_POLL_MS   33
 #define FILE_POLL_MS    50
 #define DEBOUNCE_MS     100
+#define SIM_TIMER_ID    1
+#define SIM_TIMER_MS    16
+#define SIM_TITLE_MS    100
+#define SIM_MIN_SPEED   0.25
+#define SIM_MAX_SPEED   10.0
 
 static HWND    g_hwnd;
 static HMODULE g_dll;
@@ -60,6 +70,11 @@ static int                    (*p_encoder)(int, int);
 static int                    (*p_mem)(char *, int);
 static int                    (*p_mock_load)(const char *);
 static void                   (*p_mock_clear)(void);
+static int                    (*p_sim_load)(const char *);
+static void                   (*p_sim_clear)(void);
+static void                   (*p_sim_reset)(void);
+static int                    (*p_sim_step_to)(uint32_t);
+static int                    (*p_sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
 
 static int      g_ptr_down;
 static int      g_ptr_dirty;
@@ -99,6 +114,27 @@ static int     g_mock_change_pending;
 static int     g_mock_init_failed;
 static int     g_mock_init_retries;
 static DWORD   g_mock_change_tick;
+static wchar_t g_sim_trace[PATH_CAP];  /* --sim-trace: lvglui-sim-v1 JSON  */
+static char    g_sim_trace_utf8[PATH_CAP * 4];
+static unsigned long long g_sim_stamp;
+static unsigned long long g_sim_pending_stamp;
+static int     g_sim_stamp_valid;
+static int     g_sim_change_pending;
+static int     g_sim_init_failed;
+static int     g_sim_init_retries;
+static DWORD   g_sim_change_tick;
+static int     g_sim_active;
+static int     g_sim_paused;
+static int     g_sim_done;
+static int     g_sim_loop;
+static int     g_sim_tick_override;
+static uint32_t g_sim_tick_ms = 33u;
+static uint32_t g_sim_vt_ms;
+static uint32_t g_sim_duration_ms;
+static double  g_sim_speed = 1.0;
+static double  g_sim_accum_ms;
+static ULONGLONG g_sim_last_wall;
+static ULONGLONG g_sim_last_title_ms;
 static unsigned g_live_seq;
 
 /* rebuild acceleration: one captured VS environment, then plain cmake */
@@ -574,7 +610,8 @@ static void usage(void)
             "                   [--project <root>] [--ui-dir <dir>] [--build-dir <dir>]\n"
             "                   [--fast-build <build-ui.cmd>] [--cmake <exe>] [--vcvars <bat>]\n"
             "                   [--width <n>] [--height <n>] [--topmost] [--round] [--page <name>]\n"
-            "                   [--mock-file <json>] [--watch <path>]...\n");
+            "                   [--mock-file <json>] [--sim-trace <json>] [--tick-ms <1..33>]\n"
+            "                   [--sim-speed <0.25..10>] [--sim-loop] [--watch <path>]...\n");
 }
 
 /* ---- fingerprint ----------------------------------------------------- */
@@ -685,11 +722,49 @@ static unsigned long long mock_stamp(void)
     return h;
 }
 
+static unsigned long long sim_stamp(void)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    if(!g_sim_trace[0]) return 0;
+    fp_add_stat(&h, g_sim_trace);
+    return h;
+}
+
+static void format_sim_suffix(wchar_t *out, size_t cap)
+{
+    wchar_t spd[24];
+    const wchar_t *state;
+    double cur_s;
+    double dur_s;
+    double rounded;
+
+    if(!out || cap == 0) return;
+    out[0] = 0;
+    if(!g_sim_active) return;
+
+    cur_s = (double)g_sim_vt_ms / 1000.0;
+    dur_s = (double)g_sim_duration_ms / 1000.0;
+    rounded = floor(g_sim_speed + 0.5);
+    if(fabs(g_sim_speed - rounded) < 0.001) {
+        swprintf(spd, 24, L"%.0f", rounded);
+    }
+    else {
+        swprintf(spd, 24, L"%.2g", g_sim_speed);
+    }
+    if(g_sim_done) state = L"DONE";
+    else if(g_sim_paused) state = L"PAUSED";
+    else state = L"PLAY";
+
+    swprintf(out, cap, L" \u00b7 SIM %.1f/%.1fs \u00b7 %lsx \u00b7 %ls%ls",
+             cur_s, dur_s, spd, state, g_sim_loop ? L" \u00b7 LOOP" : L"");
+}
+
 /* ---- title ----------------------------------------------------------- */
 static void set_title(const wchar_t *state)
 {
-    wchar_t title[400];
+    wchar_t title[512];
     wchar_t page[96] = L"";
+    wchar_t sim_buf[128] = L"";
     wchar_t label[64];
     if(state) {
         lstrcpynW(g_title_state, state, 128);
@@ -702,13 +777,16 @@ static void set_title(const wchar_t *state)
             swprintf(page, 96, L" \u00b7 %dp", g_page_total);
         }
     }
+    if(g_sim_active && wcsncmp(g_title_state, L"building", 8) != 0) {
+        format_sim_suffix(sim_buf, sizeof(sim_buf) / sizeof(sim_buf[0]));
+    }
     if(wcsncmp(g_title_state, L"building", 8) == 0) {
         if(g_page_total > 1) {
-            swprintf(title, 400, L"%ls%ls%ls",
+            swprintf(title, 512, L"%ls%ls%ls",
                      g_title_state, page, g_topmost ? L" [top]" : L"");
         }
         else {
-            swprintf(title, 400, L"%ls \u00b7 %dx%d%ls",
+            swprintf(title, 512, L"%ls \u00b7 %dx%d%ls",
                      g_title_state, g_w, g_h, g_topmost ? L" [top]" : L"");
         }
     }
@@ -717,12 +795,23 @@ static void set_title(const wchar_t *state)
         if(g_page_total > 1 && g_page_index >= 0 && g_page_name[0]) {
             utf8_to_wide(g_page_name, label, 64);
         }
-        swprintf(title, 400, L"%ls%ls \u00b7 %dx%d%ls%ls%ls",
+        swprintf(title, 512, L"%ls%ls \u00b7 %dx%d%ls%ls%ls%ls",
                  g_title_state, page, g_w, g_h,
                  label[0] ? L" \u00b7 " : L"", label,
+                 sim_buf,
                  g_topmost ? L" [top]" : L"");
     }
     if(g_hwnd) SetWindowTextW(g_hwnd, title);
+}
+
+static void update_sim_title(int force)
+{
+    ULONGLONG now;
+    if(!g_sim_active) return;
+    now = GetTickCount64();
+    if(!force && now - g_sim_last_title_ms < SIM_TITLE_MS) return;
+    g_sim_last_title_ms = now;
+    set_title(NULL);
 }
 
 /* ---- always-on-top --------------------------------------------------- */
@@ -881,6 +970,7 @@ static void unload_ui(void)
     release_inputs();
     if(g_dll) {
         if(p_detach) p_detach();
+        if(p_sim_clear) p_sim_clear();
         if(p_mock_clear) p_mock_clear();
         FreeLibrary(g_dll);
         g_dll = NULL;
@@ -890,6 +980,9 @@ static void unload_ui(void)
         p_key = NULL; p_encoder = NULL;
         p_mem = NULL;
         p_mock_load = NULL; p_mock_clear = NULL;
+        p_sim_load = NULL; p_sim_clear = NULL; p_sim_reset = NULL;
+        p_sim_step_to = NULL; p_sim_get_info = NULL;
+        g_sim_active = 0;
         g_page_total = 0;
     }
     if(g_live_path[0]) {
@@ -957,8 +1050,16 @@ static int load_ui(void)
     int (*mem)(char *, int);
     int (*mock_load)(const char *);
     void (*mock_clear)(void);
-    /* The page and input exports are optional: an older ui.dll built without
-       them simply omits those features and keeps working without crashing. */
+    int (*sim_load)(const char *);
+    void (*sim_clear)(void);
+    void (*sim_reset)(void);
+    int (*sim_step_to)(uint32_t);
+    int (*sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+    int sim_has_exports = 0;
+    int sim_init_ok = 1;
+    int sim_loaded_here = 0;
+    /* The page, input and sim exports are optional: an older ui.dll built
+       without them simply omits those features and keeps working without crashing. */
     page_total    = (int (*)(void))               GetProcAddress(lib, "ui_page_total");
     page_name     = (const char *(*)(int))        GetProcAddress(lib, "ui_page_name_at");
     page_index_fn = (int (*)(const char *))       GetProcAddress(lib, "ui_page_index");
@@ -971,6 +1072,12 @@ static int load_ui(void)
     mem           = (int (*)(char *, int))        GetProcAddress(lib, "ui_mem_info");
     mock_load     = (int (*)(const char *))       GetProcAddress(lib, "ui_mock_load_file");
     mock_clear    = (void (*)(void))              GetProcAddress(lib, "ui_mock_clear");
+    sim_load      = (int (*)(const char *))       GetProcAddress(lib, "ui_sim_load_file");
+    sim_clear     = (void (*)(void))              GetProcAddress(lib, "ui_sim_clear");
+    sim_reset     = (void (*)(void))              GetProcAddress(lib, "ui_sim_reset");
+    sim_step_to   = (int (*)(uint32_t))           GetProcAddress(lib, "ui_sim_step_to");
+    sim_get_info  = (int (*)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *))GetProcAddress(lib, "ui_sim_get_info");
+    sim_has_exports = (sim_load && sim_clear && sim_reset && sim_step_to && sim_get_info) ? 1 : 0;
 
     /* Resolve the page before attach so the very first screen is the one the
        user asked for; on hot reload the page they are looking at wins. */
@@ -1039,11 +1146,31 @@ static int load_ui(void)
         }
     }
 
+    if(g_sim_trace_utf8[0]) {
+        if(!sim_has_exports) {
+            fprintf(stderr, "[host] ui.dll does not export ui_sim_*; running without live simulation\n");
+            sim_init_ok = 0;
+        }
+        else if(sim_load(g_sim_trace_utf8) != 0) {
+            sim_init_ok = 0;
+            fprintf(stderr, "[host] failed to load sim trace %ls; will retry\n", g_sim_trace);
+        }
+        else {
+            sim_loaded_here = 1;
+            /* Apply t=0 set/push events before attach() sees initial state. */
+            (void)sim_step_to(0u);
+        }
+    }
+
     if(attach(g_w, g_h) != 0) {
         printf("[host] ui_attach failed; keeping the previous UI\n");
+        if(sim_loaded_here && sim_clear) sim_clear();
         FreeLibrary(lib);
         DeleteFileW(live);
         return -1;
+    }
+    if(sim_loaded_here) {
+        tick(0u);
     }
 
     g_page_total = total;
@@ -1094,6 +1221,51 @@ static int load_ui(void)
     p_mem = mem;
     p_mock_load = mock_load;
     p_mock_clear = mock_clear;
+    p_sim_load = sim_load;
+    p_sim_clear = sim_clear;
+    p_sim_reset = sim_reset;
+    p_sim_step_to = sim_step_to;
+    p_sim_get_info = sim_get_info;
+    if(g_sim_trace[0]) {
+        g_sim_stamp = sim_stamp();
+        g_sim_stamp_valid = 1;
+        g_sim_change_pending = 0;
+        if(sim_loaded_here) {
+            uint32_t cur = 0u, dur = 0u, tms = 33u, evs = 0u, drop = 0u;
+            g_sim_active = 1;
+            g_sim_paused = 0;
+            g_sim_done = 0;
+            g_sim_vt_ms = 0u;
+            g_sim_duration_ms = 0u;
+            g_sim_accum_ms = 0.0;
+            g_sim_last_wall = GetTickCount64();
+            g_sim_last_title_ms = 0ULL;
+            g_sim_init_failed = 0;
+            g_sim_init_retries = 0;
+            if(p_sim_get_info && p_sim_get_info(&cur, &dur, &tms, &evs, &drop) == 0) {
+                g_sim_vt_ms = cur;
+                g_sim_duration_ms = dur;
+                if(!g_sim_tick_override && tms >= 1u && tms <= 33u) {
+                    g_sim_tick_ms = tms;
+                }
+            }
+        }
+        else {
+            g_sim_active = 0;
+            if(sim_has_exports && !sim_init_ok) {
+                g_sim_init_failed = 1;
+                g_sim_init_retries = 0;
+                g_sim_pending_stamp = g_sim_stamp;
+                g_sim_change_tick = GetTickCount();
+            }
+            else {
+                g_sim_init_failed = 0;
+            }
+        }
+    }
+    else {
+        g_sim_active = 0;
+    }
     log_memory();
     g_loaded_stamp = dll_stamp();
     if(g_mock_file[0]) {
@@ -1375,6 +1547,143 @@ static void finish_build(void)
     }
 }
 
+static void sync_sim_info(void)
+{
+    if(!p_sim_get_info) return;
+    uint32_t cur = 0u, dur = 0u, tms = 33u, evs = 0u, drop = 0u;
+    if(p_sim_get_info(&cur, &dur, &tms, &evs, &drop) == 0) {
+        g_sim_vt_ms = cur;
+        g_sim_duration_ms = dur;
+        if(!g_sim_tick_override && tms >= 1u && tms <= 33u) {
+            g_sim_tick_ms = tms;
+        }
+    }
+}
+
+static void restart_sim(void)
+{
+    if(!g_sim_active || !g_dll || !p_detach || !p_attach || !p_sim_reset || !p_sim_step_to) return;
+    release_pointer();
+    release_inputs();
+    p_detach();
+    if(p_mock_clear) p_mock_clear();
+    if(g_mock_file_utf8[0] && p_mock_load) {
+        if(p_mock_load(g_mock_file_utf8) != 0) {
+            fprintf(stderr, "[host] failed to reload mock file %ls during sim restart\n", g_mock_file);
+        }
+    }
+    p_sim_reset();
+    if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
+    (void)p_sim_step_to(0u);
+    if(p_attach(g_w, g_h) != 0) {
+        fprintf(stderr, "[host] ui_attach failed during sim restart\n");
+        g_sim_done = 1;
+        set_title(L"sim restart failed");
+        return;
+    }
+    if(p_tick) p_tick(0u);
+    g_sim_vt_ms = 0u;
+    g_sim_accum_ms = 0.0;
+    g_sim_done = 0;
+    g_sim_last_wall = GetTickCount64();
+    sync_sim_info();
+    if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+    update_sim_title(1);
+}
+
+static int reload_sim(void)
+{
+    if(!g_sim_trace_utf8[0] || !g_dll || !p_sim_load || !p_sim_reset || !p_sim_step_to || !p_attach || !p_detach) {
+        return -1;
+    }
+    printf("[host] sim trace changed, reloading (no rebuild)\n");
+    /* Parse atomically before tearing down the live UI so partial/invalid saves
+     * preserve the running trace and visible frame. */
+    if(p_sim_load(g_sim_trace_utf8) != 0) {
+        printf("[host] sim reload failed; keeping previous trace (will retry)\n");
+        return -1;
+    }
+    release_pointer();
+    release_inputs();
+    p_detach();
+    if(p_mock_clear) p_mock_clear();
+    if(g_mock_file_utf8[0] && p_mock_load) {
+        if(p_mock_load(g_mock_file_utf8) != 0) {
+            fprintf(stderr, "[host] failed to reload mock file %ls during sim reload\n", g_mock_file);
+        }
+    }
+    if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
+    (void)p_sim_step_to(0u);
+    if(p_attach(g_w, g_h) != 0) {
+        fprintf(stderr, "[host] ui_attach failed after sim reload; waiting for trace change\n");
+        g_sim_active = 0;
+        set_title(L"sim reload failed");
+        return -2;
+    }
+    if(p_tick) p_tick(0u);
+    g_sim_active = 1;
+    g_sim_paused = 0;
+    g_sim_done = 0;
+    g_sim_vt_ms = 0u;
+    g_sim_accum_ms = 0.0;
+    g_sim_last_wall = GetTickCount64();
+    sync_sim_info();
+    log_memory();
+    if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+    set_title(L"ready");
+    return 0;
+}
+
+static void sim_on_timer(void)
+{
+    ULONGLONG now;
+    ULONGLONG raw_dt;
+    uint32_t advance;
+    uint32_t target;
+    int rc;
+
+    if(!g_sim_active || !p_sim_step_to || g_building) return;
+    now = GetTickCount64();
+    if(g_sim_last_wall == 0ULL) {
+        g_sim_last_wall = now;
+        return;
+    }
+    raw_dt = now - g_sim_last_wall;
+    g_sim_last_wall = now;
+    if(raw_dt > 100ULL) raw_dt = 100ULL;
+    if(g_sim_paused || g_sim_done) return;
+
+    g_sim_accum_ms += (double)raw_dt * g_sim_speed;
+    advance = (uint32_t)g_sim_accum_ms;
+    if(advance == 0u) return;
+    g_sim_accum_ms -= (double)advance;
+
+    if(advance >= g_sim_duration_ms || g_sim_vt_ms >= g_sim_duration_ms - advance) {
+        target = g_sim_duration_ms;
+    }
+    else {
+        target = g_sim_vt_ms + advance;
+    }
+    rc = p_sim_step_to(target);
+    if(rc < 0) {
+        g_sim_done = 1;
+        update_sim_title(1);
+        return;
+    }
+    g_sim_vt_ms = target;
+    if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+    if(rc == 0 || target >= g_sim_duration_ms) {
+        if(g_sim_loop && g_sim_duration_ms > 0u) {
+            restart_sim();
+            return;
+        }
+        g_sim_done = 1;
+        update_sim_title(1);
+        return;
+    }
+    update_sim_title(0);
+}
+
 static int reload_mock(void)
 {
     if(!g_mock_file_utf8[0] || !g_dll || !p_mock_load || !p_attach || !p_detach) return -1;
@@ -1389,11 +1698,22 @@ static int reload_mock(void)
     release_pointer();
     release_inputs();
     p_detach();
+    if(g_sim_active && p_sim_reset && p_sim_step_to) {
+        p_sim_reset();
+        (void)p_sim_step_to(0u);
+    }
     if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
     if(p_attach(g_w, g_h) != 0) {
         fprintf(stderr, "[host] ui_attach failed after mock reload; waiting for mock file change\n");
         set_title(L"mock reload failed");
         return -2;
+    }
+    if(g_sim_active) {
+        g_sim_vt_ms = 0u;
+        g_sim_accum_ms = 0.0;
+        g_sim_done = 0;
+        g_sim_last_wall = GetTickCount64();
+        sync_sim_info();
     }
     log_memory();
     refresh_now(g_hwnd);
@@ -1497,6 +1817,55 @@ static void poll_files(void)
         }
         else {
             g_mock_change_pending = 0;
+        }
+    }
+
+    if(g_sim_trace[0] && g_dll && p_sim_load && p_sim_reset && p_sim_step_to) {
+        unsigned long long sstamp = sim_stamp();
+        if(!g_sim_stamp_valid) {
+            g_sim_stamp = sstamp;
+            g_sim_stamp_valid = 1;
+            g_sim_change_pending = 0;
+        }
+        else if(sstamp != g_sim_stamp) {
+            DWORD stick = GetTickCount();
+            if(!g_sim_change_pending || sstamp != g_sim_pending_stamp) {
+                g_sim_change_pending = 1;
+                g_sim_pending_stamp = sstamp;
+                g_sim_change_tick = stick;
+            }
+            else if(stick - g_sim_change_tick >= DEBOUNCE_MS) {
+                g_sim_change_pending = 0;
+                int r = reload_sim();
+                if(r == 0 || r == -2) {
+                    g_sim_stamp = sstamp;
+                    g_sim_init_failed = 0;
+                    g_sim_init_retries = 0;
+                }
+            }
+        }
+        else if(g_sim_init_failed) {
+            DWORD stick = GetTickCount();
+            if(stick - g_sim_change_tick >= DEBOUNCE_MS * 3) {
+                int r = reload_sim();
+                if(r == 0 || r == -2) {
+                    g_sim_stamp = sstamp;
+                    g_sim_init_failed = 0;
+                    g_sim_init_retries = 0;
+                }
+                else {
+                    g_sim_init_retries++;
+                    g_sim_change_tick = stick;
+                    if(g_sim_init_retries >= 3) {
+                        fprintf(stderr, "[host] initial sim load failed after %d retries; waiting for trace file change\n",
+                                g_sim_init_retries);
+                        g_sim_init_failed = 0;
+                    }
+                }
+            }
+        }
+        else {
+            g_sim_change_pending = 0;
         }
     }
 }
@@ -1644,7 +2013,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SIZE:
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
-        case WM_DESTROY: save_window_pos(); PostQuitMessage(0); return 0;
+        case WM_TIMER:
+            if(wp == SIM_TIMER_ID) {
+                sim_on_timer();
+                return 0;
+            }
+            break;
+        case WM_DESTROY:
+            KillTimer(hwnd, SIM_TIMER_ID);
+            save_window_pos();
+            PostQuitMessage(0);
+            return 0;
         case WM_EXITSIZEMOVE: save_window_pos(); break;
         case WM_NCLBUTTONDOWN: case WM_NCLBUTTONUP:
         case WM_ENTERSIZEMOVE: case WM_MOVING: case WM_SIZING:
@@ -1793,7 +2172,83 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             int alt_down = (msg == WM_SYSKEYDOWN) || ((GetKeyState(VK_MENU) & 0x8000) != 0);
+            int ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             int shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if(g_sim_active && msg == WM_KEYDOWN && ctrl_down && !alt_down) {
+                static const double k_speeds[] = { 0.5, 1.0, 2.0, 5.0 };
+                const int k_speed_count = (int)(sizeof(k_speeds) / sizeof(k_speeds[0]));
+                if(wp == 'P') {
+                    if(g_sim_done) {
+                        restart_sim();
+                        g_sim_paused = 0;
+                    }
+                    else {
+                        g_sim_paused = !g_sim_paused;
+                        g_sim_accum_ms = 0.0;
+                        g_sim_last_wall = GetTickCount64();
+                    }
+                    update_sim_title(1);
+                    return 0;
+                }
+                if(wp == 'R') {
+                    g_sim_paused = 0;
+                    restart_sim();
+                    return 0;
+                }
+                if(wp == VK_OEM_PERIOD) {
+                    g_sim_paused = 1;
+                    g_sim_accum_ms = 0.0;
+                    g_sim_last_wall = GetTickCount64();
+                    if(!g_sim_done && g_sim_vt_ms < g_sim_duration_ms && p_sim_step_to) {
+                        uint32_t step = (g_sim_tick_ms >= 1u) ? g_sim_tick_ms : 33u;
+                        uint32_t target = (step >= g_sim_duration_ms || g_sim_vt_ms >= g_sim_duration_ms - step)
+                            ? g_sim_duration_ms
+                            : g_sim_vt_ms + step;
+                        int rc = p_sim_step_to(target);
+                        if(rc < 0) {
+                            g_sim_done = 1;
+                        }
+                        else {
+                            g_sim_vt_ms = target;
+                            if(rc == 0 || target >= g_sim_duration_ms) g_sim_done = 1;
+                        }
+                        if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+                    }
+                    update_sim_title(1);
+                    return 0;
+                }
+                if(wp == VK_OEM_4) {
+                    double next = k_speeds[0];
+                    for(int i = k_speed_count - 1; i >= 0; --i) {
+                        if(k_speeds[i] < g_sim_speed - 0.001) {
+                            next = k_speeds[i];
+                            break;
+                        }
+                    }
+                    g_sim_speed = next;
+                    g_sim_accum_ms = 0.0;
+                    update_sim_title(1);
+                    return 0;
+                }
+                if(wp == VK_OEM_6) {
+                    double next = k_speeds[k_speed_count - 1];
+                    for(int i = 0; i < k_speed_count; ++i) {
+                        if(k_speeds[i] > g_sim_speed + 0.001) {
+                            next = k_speeds[i];
+                            break;
+                        }
+                    }
+                    g_sim_speed = next;
+                    g_sim_accum_ms = 0.0;
+                    update_sim_title(1);
+                    return 0;
+                }
+                if(wp == 'L') {
+                    g_sim_loop = !g_sim_loop;
+                    update_sim_title(1);
+                    return 0;
+                }
+            }
             if(msg == WM_KEYDOWN && wp == VK_ESCAPE) {
                 PostQuitMessage(0);
                 return 0;
@@ -1859,6 +2314,30 @@ static void make_dib(void)
     ReleaseDC(NULL, screen);
 }
 
+static int parse_wide_int_range(const wchar_t *s, int min_v, int max_v, int *out)
+{
+    wchar_t *end = NULL;
+    long v;
+    if(!s || *s < L'0' || *s > L'9') return 0;
+    errno = 0;
+    v = wcstol(s, &end, 10);
+    if(errno == ERANGE || !end || *end != 0 || v < min_v || v > max_v) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static int parse_wide_double_range(const wchar_t *s, double min_v, double max_v, double *out)
+{
+    wchar_t *end = NULL;
+    double v;
+    if(!s || !*s || (*s == L' ' || *s == L'\t')) return 0;
+    errno = 0;
+    v = wcstod(s, &end);
+    if(errno == ERANGE || !end || *end != 0 || !isfinite(v) || v < min_v || v > max_v) return 0;
+    *out = v;
+    return 1;
+}
+
 /* ---- entry ----------------------------------------------------------- */
 static int parse_args(int argc, wchar_t **argv)
 {
@@ -1921,6 +2400,37 @@ static int parse_args(int argc, wchar_t **argv)
         else if(!wcscmp(a, L"--mock-file")) {
             if(++i >= argc || !argv[i][0] || set_wstr(g_mock_file, PATH_CAP, argv[i]) != 0) return 2;
             if(wide_to_utf8(g_mock_file, g_mock_file_utf8, (int)sizeof(g_mock_file_utf8)) <= 0) return 2;
+        }
+        else if(!wcscmp(a, L"--sim-trace")) {
+            if(++i >= argc || !argv[i][0] || set_wstr(g_sim_trace, PATH_CAP, argv[i]) != 0) {
+                fprintf(stderr, "[host] invalid --sim-trace: expected non-empty path\n");
+                return 2;
+            }
+            if(wide_to_utf8(g_sim_trace, g_sim_trace_utf8, (int)sizeof(g_sim_trace_utf8)) <= 0) {
+                fprintf(stderr, "[host] invalid --sim-trace: UTF-8 conversion failed\n");
+                return 2;
+            }
+        }
+        else if(!wcscmp(a, L"--tick-ms")) {
+            int val = 0;
+            if(++i >= argc || !parse_wide_int_range(argv[i], 1, 33, &val)) {
+                fprintf(stderr, "[host] invalid --tick-ms: expected integer 1..33\n");
+                return 2;
+            }
+            g_sim_tick_override = 1;
+            g_sim_tick_ms = (uint32_t)val;
+        }
+        else if(!wcscmp(a, L"--sim-speed")) {
+            double spd = 1.0;
+            if(++i >= argc || !parse_wide_double_range(argv[i], SIM_MIN_SPEED, SIM_MAX_SPEED, &spd)) {
+                fprintf(stderr, "[host] invalid --sim-speed: expected number %.2f..%.1f\n",
+                        SIM_MIN_SPEED, SIM_MAX_SPEED);
+                return 2;
+            }
+            g_sim_speed = spd;
+        }
+        else if(!wcscmp(a, L"--sim-loop")) {
+            g_sim_loop = 1;
         }
         else {
             return 2;
@@ -2067,6 +2577,10 @@ int wmain(int argc, wchar_t **argv)
         start_env_capture();
     }
 
+    if(g_sim_trace[0]) {
+        SetTimer(g_hwnd, SIM_TIMER_ID, SIM_TIMER_MS, NULL);
+    }
+
     LARGE_INTEGER freq, prev;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&prev);
@@ -2090,7 +2604,7 @@ int wmain(int argc, wchar_t **argv)
         QueryPerformanceCounter(&now);
         uint32_t ms = (uint32_t)((now.QuadPart - prev.QuadPart) * 1000 / freq.QuadPart);
         prev = now;
-        if(ms) {
+        if(ms && !g_sim_active) {
             if(p_tick && p_tick(ms)) InvalidateRect(g_hwnd, NULL, FALSE);
         }
 
@@ -2111,6 +2625,7 @@ int wmain(int argc, wchar_t **argv)
         Sleep(g_ptr_down ? 8 : 16);
     }
 done:
+    if(g_hwnd) KillTimer(g_hwnd, SIM_TIMER_ID);
     g_building = 0;
     /* Kill the compiler before releasing the lock: it must not keep writing
      * .ninja_deps / CMakeCache.txt after the directory is handed to someone

@@ -14,7 +14,7 @@ import { buildErrors, buildHost } from '../core/build.mjs';
 import { loadContext } from '../core/context.mjs';
 import { doctor as runDoctor } from '../core/doctor.mjs';
 import { initProject } from '../core/init.mjs';
-import { previewProject, stopPreview } from '../core/preview.mjs';
+import { previewProjectAsync, SIM_SPEED_MAX, SIM_SPEED_MIN, stopPreview } from '../core/preview.mjs';
 import { renderProjectAsync } from '../core/render.mjs';
 import { FRAME_MS, MAX_TAPS, MAX_WAIT_MS } from '../core/taps.mjs';
 import { ENC_ACTIONS, KEY_NAMES, MAX_ENC_STEPS, MAX_STEPS, MAX_TOTAL_MS } from '../core/gestures.mjs';
@@ -581,6 +581,40 @@ const TOOLS = [
         shape: SHAPE_ARG,
         mock: MOCK_ARG,
         mockFile: MOCK_FILE_ARG,
+        simCommand: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string', minLength: 1 },
+          description: '可选：独立传感器模拟进程命令数组（无 shell 启动；协议 lvglui-sim-v1），生成 trace 后在预览窗实时回放。',
+        },
+        simDurationMs: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_SIM_DURATION_MS,
+          description: `可选：模拟虚拟时钟总时长（1..${MAX_SIM_DURATION_MS} ms，默认 5000；需配合 simCommand）`,
+        },
+        simTimeoutMs: {
+          type: 'integer',
+          minimum: MIN_SIM_TIMEOUT_MS,
+          maximum: MAX_SIM_TIMEOUT_MS,
+          description: `可选：模拟进程墙钟超时（${MIN_SIM_TIMEOUT_MS}..${MAX_SIM_TIMEOUT_MS} ms，默认 10000；需配合 simCommand）`,
+        },
+        tickMs: {
+          type: 'integer',
+          minimum: MIN_TICK_MS,
+          maximum: MAX_TICK_MS,
+          description: `可选：虚拟时钟帧步长（${MIN_TICK_MS}..${MAX_TICK_MS} ms，默认 33）`,
+        },
+        simSpeed: {
+          type: 'number',
+          minimum: SIM_SPEED_MIN,
+          maximum: SIM_SPEED_MAX,
+          description: `可选：实时仿真倍速（${SIM_SPEED_MIN}..${SIM_SPEED_MAX}，默认 1.0；需配合 simCommand）`,
+        },
+        simLoop: {
+          type: 'boolean',
+          description: '可选：到达 durationMs 后自动从 t=0 循环播放（需配合 simCommand）',
+        },
         topmost: { type: 'boolean', description: '让窗口保持在其它窗口之上（Ctrl+Alt+T 也可以随时切换）' },
         page: { type: 'string', description: '启动页：页名或从 1 开始的页号（需要 ui_page_* 契约）' },
         stop: { type: 'boolean', description: '关闭本工具启动的预览窗口，不再打开新窗口' },
@@ -1283,6 +1317,63 @@ export async function callTool(name, args = {}, serverOptions = {}) {
   }
 
   if (name === 'preview_ui') {
+    if (args.stop === true && (args.simCommand !== undefined || args.simDurationMs !== undefined
+      || args.simTimeoutMs !== undefined || args.tickMs !== undefined
+      || args.simSpeed !== undefined || args.simLoop !== undefined)) {
+      return errorResult('stop: true 不能与 simCommand / simDurationMs / simTimeoutMs / tickMs / simSpeed / simLoop 同时使用');
+    }
+    if (args.simCommand !== undefined) {
+      if (!Array.isArray(args.simCommand)) {
+        return errorResult('simCommand 必须是非空字符串数组');
+      }
+      try {
+        normalizeSimCommandArgv(args.simCommand);
+      } catch (e) {
+        return errorResult(e.message);
+      }
+    }
+    if (args.simDurationMs !== undefined) {
+      if (args.simCommand === undefined) {
+        return errorResult('simDurationMs 必须配合 simCommand 使用');
+      }
+      if (!Number.isSafeInteger(args.simDurationMs)
+        || args.simDurationMs < 1
+        || args.simDurationMs > MAX_SIM_DURATION_MS) {
+        return errorResult(`simDurationMs 必须是 1..${MAX_SIM_DURATION_MS} 的整数`);
+      }
+    }
+    if (args.simTimeoutMs !== undefined) {
+      if (args.simCommand === undefined) {
+        return errorResult('simTimeoutMs 必须配合 simCommand 使用');
+      }
+      if (!Number.isSafeInteger(args.simTimeoutMs)
+        || args.simTimeoutMs < MIN_SIM_TIMEOUT_MS
+        || args.simTimeoutMs > MAX_SIM_TIMEOUT_MS) {
+        return errorResult(`simTimeoutMs 必须是 ${MIN_SIM_TIMEOUT_MS}..${MAX_SIM_TIMEOUT_MS} 的整数`);
+      }
+    }
+    if (args.tickMs !== undefined) {
+      if (!Number.isSafeInteger(args.tickMs)
+        || args.tickMs < MIN_TICK_MS
+        || args.tickMs > MAX_TICK_MS) {
+        return errorResult(`tickMs 必须是 ${MIN_TICK_MS}..${MAX_TICK_MS} 的整数`);
+      }
+    }
+    if (args.simSpeed !== undefined) {
+      if (args.simCommand === undefined) {
+        return errorResult('simSpeed 必须配合 simCommand 使用');
+      }
+      if (typeof args.simSpeed !== 'number'
+        || !Number.isFinite(args.simSpeed)
+        || args.simSpeed < SIM_SPEED_MIN
+        || args.simSpeed > SIM_SPEED_MAX) {
+        return errorResult(`simSpeed 必须是 ${SIM_SPEED_MIN}..${SIM_SPEED_MAX} 之间的有限数值`);
+      }
+    }
+    if (args.simLoop !== undefined && args.simCommand === undefined) {
+      return errorResult('simLoop 必须配合 simCommand 使用');
+    }
+
     const ctx = load(project, true, args);
     if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
     if (args.stop === true) {
@@ -1294,7 +1385,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     }
     // ui_port.h lives outside uiDir; the preview window must watch it too.
     const extraWatch = typeof ctx.portInclude === 'string' && ctx.portInclude !== '' ? [ctx.portInclude] : [];
-    const p = previewProject(ctx, {
+    const p = await previewProjectAsync(ctx, {
       topmost: args.topmost === true,
       page: args.page,
       extraWatch,
@@ -1302,6 +1393,12 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       mock: args.mock,
       mockFile: args.mockFile,
       mockBaseDir: ctx.root,
+      sim: args.simCommand,
+      simDurationMs: args.simDurationMs,
+      simTimeoutMs: args.simTimeoutMs,
+      tickMs: args.tickMs,
+      simSpeed: args.simSpeed,
+      simLoop: args.simLoop,
     });
     return toolResult(p, !p.ok);
   }

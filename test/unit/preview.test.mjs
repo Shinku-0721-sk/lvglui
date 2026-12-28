@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LAUNCHER_SOURCES, previewArgs, previewPidPath, previewProject, stopPreview } from '../../core/preview.mjs';
+import { LAUNCHER_SOURCES, previewArgs, previewPidPath, previewProject, previewProjectAsync, stopPreview } from '../../core/preview.mjs';
 
 // Absolute paths on purpose: previewArgs must pass project/UI paths through
 // unchanged and never reconstruct them from the executable location.
@@ -32,7 +32,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
 
   // Regenerating preview.exe must notice a changed header or module-definition
   // file too, otherwise a fix there keeps the stale window behaviour.
-  for (const rel of ['host/ui.def', 'host/png_write.h', 'host/path_utf8.c', 'host/path_utf8.h', 'host/ui_mock.c', 'host/ui_mock.h']) {
+  for (const rel of ['host/ui.def', 'host/png_write.h', 'host/path_utf8.c', 'host/path_utf8.h', 'host/ui_mock.c', 'host/ui_mock.h', 'host/ui_sim.c', 'host/ui_sim.h']) {
     assert.ok(LAUNCHER_SOURCES.includes(rel), `${rel} must trigger a launcher rebuild`);
   }
   for (const rel of LAUNCHER_SOURCES) {
@@ -40,7 +40,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
   }
 });
 
-test('host ABI declares and exports 17 symbols including pointer, keypad, encoder and mock', () => {
+test('host ABI declares and exports 22 symbols including pointer, keypad, encoder, mock and sim', () => {
   const toolDir = path.resolve(import.meta.dirname, '../..');
   const def = fs.readFileSync(path.join(toolDir, 'host/ui.def'), 'utf8');
   const exports = def
@@ -48,7 +48,7 @@ test('host ABI declares and exports 17 symbols including pointer, keypad, encode
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('LIBRARY') && !line.startsWith('EXPORTS') && !line.startsWith(';'));
 
-  assert.equal(exports.length, 17);
+  assert.equal(exports.length, 22);
   assert.deepEqual(exports, [
     'ui_attach',
     'ui_tick',
@@ -67,6 +67,11 @@ test('host ABI declares and exports 17 symbols including pointer, keypad, encode
     'ui_mem_info',
     'ui_mock_load_file',
     'ui_mock_clear',
+    'ui_sim_load_file',
+    'ui_sim_clear',
+    'ui_sim_reset',
+    'ui_sim_step_to',
+    'ui_sim_get_info',
   ]);
 
   const header = fs.readFileSync(path.join(toolDir, 'host/ui_host.h'), 'utf8');
@@ -75,6 +80,11 @@ test('host ABI declares and exports 17 symbols including pointer, keypad, encode
   assert.match(header, /UI_EXPORT\s+int\s+ui_encoder_event\s*\(\s*int\s+diff\s*,\s*int\s+pressed\s*\)\s*;/);
   assert.match(header, /UI_EXPORT\s+int\s+ui_mock_load_file\s*\(\s*const\s+char\s*\*\s*utf8_path\s*\)\s*;/);
   assert.match(header, /UI_EXPORT\s+void\s+ui_mock_clear\s*\(\s*void\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+int\s+ui_sim_load_file\s*\(\s*const\s+char\s*\*\s*utf8_path\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+void\s+ui_sim_clear\s*\(\s*void\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+void\s+ui_sim_reset\s*\(\s*void\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+int\s+ui_sim_step_to\s*\(\s*uint32_t\s+target_ms\s*\)\s*;/);
+  assert.match(header, /UI_EXPORT\s+int\s+ui_sim_get_info\s*\(/);
 
   const preview = fs.readFileSync(path.join(toolDir, 'host/preview_main.c'), 'utf8');
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_pointer_event"\s*\)/);
@@ -82,6 +92,11 @@ test('host ABI declares and exports 17 symbols including pointer, keypad, encode
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_encoder_event"\s*\)/);
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_mock_load_file"\s*\)/);
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_mock_clear"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_load_file"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_clear"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_reset"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_step_to"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_get_info"\s*\)/);
   assert.doesNotMatch(preview, /if\s*\(\s*hit\s*==\s*HTCLIENT\s*\)\s*hit\s*=\s*HTCAPTION/);
 });
 
@@ -339,6 +354,140 @@ test('P0-7: stopPreview rejects non-positive or malformed pid without calling pr
     assert.deepEqual(killed, []);
   } finally {
     process.kill = origKill;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M25a: previewProjectAsync runs real sim_sensor.mjs, writes temp trace in os.tmpdir(), and cleans up', async () => {
+  const toolDir = path.resolve(import.meta.dirname, '../..');
+  const simScript = path.join(toolDir, 'examples', 'demo-sensor', 'sim_sensor.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-preview-sim-'));
+  const buildDir = path.join(dir, 'build');
+  const uiDir = path.join(dir, 'ui');
+  fs.mkdirSync(buildDir, { recursive: true });
+  fs.mkdirSync(uiDir, { recursive: true });
+  // Place fresh stub binaries so previewProjectAsync skips buildHost entirely.
+  fs.writeFileSync(path.join(buildDir, 'preview.exe'), 'stub-exe');
+  fs.writeFileSync(path.join(buildDir, 'ui.dll'), 'stub-dll');
+  const ctx = projectCtx({ toolDir: dir, root: dir, buildDir, uiDir });
+
+  const calls = [];
+  const fakeSpawn = (exe, argv, opts) => {
+    calls.push({ exe, argv, opts });
+    return {
+      pid: 999999,
+      on() {},
+      unref() {},
+    };
+  };
+
+  try {
+    // 1. Successful launch with real demo-sensor simulator.
+    const res = await previewProjectAsync(ctx, {
+      platform: 'win32',
+      sim: [process.execPath, simScript],
+      simDurationMs: 500,
+      tickMs: 16,
+      simSpeed: 2,
+      simLoop: true,
+      spawn: fakeSpawn,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res.error));
+    assert.equal(calls.length, 1);
+    const args1 = calls[0].argv;
+    const tracePath1 = valueOf(args1, '--sim-trace');
+    assert.equal(valueOf(args1, '--tick-ms'), '16');
+    assert.equal(valueOf(args1, '--sim-speed'), '2');
+    assert.ok(args1.includes('--sim-loop'));
+
+    // Temp trace must live strictly inside os.tmpdir(), NOT inside buildDir.
+    assert.equal(path.dirname(path.resolve(tracePath1)).toLowerCase(), path.resolve(os.tmpdir()).toLowerCase());
+    assert.equal(tracePath1.startsWith(buildDir), false);
+    assert.ok(fs.existsSync(tracePath1), 'managed temp trace file should exist while preview runs');
+
+    const traceJson = JSON.parse(fs.readFileSync(tracePath1, 'utf8'));
+    assert.equal(traceJson.protocol, 'lvglui-sim-v1');
+    assert.equal(traceJson.durationMs, 500);
+    assert.equal(traceJson.tickMs, 16);
+    assert.ok(Array.isArray(traceJson.events) && traceJson.events.length >= 2);
+
+    const pidData1 = JSON.parse(fs.readFileSync(previewPidPath(ctx), 'utf8'));
+    assert.equal(pidData1.simTraceFile, tracePath1);
+
+    // 2. Relaunching overwrites preview.pid and cleans up the previous temp trace.
+    const res2 = await previewProjectAsync(ctx, {
+      platform: 'win32',
+      sim: [process.execPath, simScript],
+      simDurationMs: 250,
+      spawn: fakeSpawn,
+    });
+    assert.equal(res2.ok, true, JSON.stringify(res2.error));
+    const tracePath2 = valueOf(calls[1].argv, '--sim-trace');
+    assert.notEqual(tracePath2, tracePath1);
+    assert.equal(fs.existsSync(tracePath1), false, 'previous managed trace must be deleted on relaunch');
+    assert.equal(fs.existsSync(tracePath2), true);
+    assert.equal(calls[1].argv.includes('--tick-ms'), false, 'omit --tick-ms when not explicitly set');
+    assert.equal(calls[1].argv.includes('--sim-loop'), false);
+
+    // 3. stopPreview removes both preview.pid and managed temp trace.
+    const stopped = stopPreview(ctx, { platform: 'win32' });
+    assert.equal(stopped.ok, true);
+    assert.equal(fs.existsSync(tracePath2), false, 'managed trace must be deleted by stopPreview');
+    assert.equal(fs.existsSync(previewPidPath(ctx)), false);
+
+    // 4. Spawn failure cleans up managed temp trace.
+    const beforeTmp = new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('lvglui-preview-sim-')));
+    const failSpawn = await previewProjectAsync(ctx, {
+      platform: 'win32',
+      sim: [process.execPath, simScript],
+      simDurationMs: 250,
+      spawn: () => { throw new Error('boom'); },
+    });
+    assert.equal(failSpawn.ok, false);
+    assert.equal(failSpawn.error.stage, 'spawn');
+    const afterTmp = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('lvglui-preview-sim-') && !beforeTmp.has(n));
+    assert.deepEqual(afterTmp, [], `leaked temp sim trace on spawn error: ${afterTmp.join(', ')}`);
+
+    // 5. Non-Windows returns platform error without leaking temp files.
+    const posix = await previewProjectAsync(ctx, {
+      platform: 'linux',
+      sim: [process.execPath, simScript],
+      simDurationMs: 250,
+      spawn: fakeSpawn,
+    });
+    assert.equal(posix.ok, false);
+    assert.equal(posix.error.stage, 'platform');
+    const afterPosix = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('lvglui-preview-sim-') && !beforeTmp.has(n));
+    assert.deepEqual(afterPosix, []);
+
+    // 6. Mutual exclusion & invalid controls.
+    const conflict = await previewProjectAsync(ctx, {
+      platform: 'win32',
+      sim: [process.execPath, simScript],
+      simTrace: { protocol: 'lvglui-sim-v1', durationMs: 100, tickMs: 33, events: [] },
+      spawn: fakeSpawn,
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.error.stage, 'sim');
+
+    const badSpeed = await previewProjectAsync(ctx, {
+      platform: 'win32',
+      sim: [process.execPath, simScript],
+      simSpeed: 99,
+      spawn: fakeSpawn,
+    });
+    assert.equal(badSpeed.ok, false);
+    assert.equal(badSpeed.error.stage, 'sim');
+
+    const badLoop = await previewProjectAsync(ctx, {
+      platform: 'win32',
+      sim: [process.execPath, simScript],
+      simLoop: 'yes',
+      spawn: fakeSpawn,
+    });
+    assert.equal(badLoop.ok, false);
+    assert.equal(badLoop.error.stage, 'sim');
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

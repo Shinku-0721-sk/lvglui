@@ -5,7 +5,9 @@
 // `previewArgs` is pure so the command line can be asserted in unit tests;
 // `previewProject` resolves/builds the host binary when needed and spawns it.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 
@@ -13,8 +15,71 @@ import { buildHost } from './build.mjs';
 import { findToolchain } from './toolchain.mjs';
 import { resolveMockData } from './mock.mjs';
 import { LAUNCHER_SOURCES } from './hostsources.mjs';
+import {
+  DEFAULT_SIM_DURATION_MS,
+  DEFAULT_SIM_TICK_MS,
+  DEFAULT_SIM_TIMEOUT_MS,
+  MAX_TICK_MS,
+  MIN_TICK_MS,
+  runSimulator,
+  validateSimOptions,
+  validateSimTrace,
+} from './sim.mjs';
 
 export { LAUNCHER_SOURCES };
+
+export const SIM_SPEED_MIN = 0.25;
+export const SIM_SPEED_MAX = 10;
+
+const MANAGED_SIM_TRACE_RE = /^lvglui-preview-sim-\d+-[0-9a-f]+\.json$/;
+
+function validateSimPreviewControls(opts = {}) {
+  if (opts.tickMs !== undefined) {
+    if (!Number.isSafeInteger(opts.tickMs) || opts.tickMs < MIN_TICK_MS || opts.tickMs > MAX_TICK_MS) {
+      throw new Error(`tickMs must be an integer in ${MIN_TICK_MS}..${MAX_TICK_MS}, got ${JSON.stringify(opts.tickMs)}`);
+    }
+  }
+  if (opts.simSpeed !== undefined) {
+    if (typeof opts.simSpeed !== 'number'
+      || !Number.isFinite(opts.simSpeed)
+      || opts.simSpeed < SIM_SPEED_MIN
+      || opts.simSpeed > SIM_SPEED_MAX) {
+      throw new Error(`simSpeed must be a finite number in ${SIM_SPEED_MIN}..${SIM_SPEED_MAX}, got ${JSON.stringify(opts.simSpeed)}`);
+    }
+  }
+  if (opts.simLoop !== undefined && typeof opts.simLoop !== 'boolean') {
+    throw new Error(`simLoop must be a boolean, got ${JSON.stringify(opts.simLoop)}`);
+  }
+}
+
+function sameDir(a, b) {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+function removeManagedSimTraceFile(filePath) {
+  if (typeof filePath !== 'string' || filePath === '') return false;
+  try {
+    const resolved = path.resolve(filePath);
+    if (!sameDir(path.dirname(resolved), os.tmpdir())) return false;
+    if (!MANAGED_SIM_TRACE_RE.test(path.basename(resolved))) return false;
+    const st = fs.lstatSync(resolved);
+    if (!st.isFile()) return false;
+    fs.rmSync(resolved, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeManagedSimTraceFile(traceObj) {
+  const normalized = validateSimTrace(traceObj);
+  const name = `lvglui-preview-sim-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`;
+  const target = path.join(os.tmpdir(), name);
+  fs.writeFileSync(target, `${JSON.stringify(normalized)}\n`, 'utf8');
+  return target;
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -276,6 +341,21 @@ export function previewArgs(ctx, options = {}) {
   if (typeof opts.mockFile === 'string' && opts.mockFile !== '') {
     args.push('--mock-file', opts.mockFile);
   }
+
+  // Optional virtual-clock live simulation flags.
+  validateSimPreviewControls(opts);
+  if (typeof opts.simTrace === 'string' && opts.simTrace !== '') {
+    args.push('--sim-trace', opts.simTrace);
+  }
+  if (opts.tickMs !== undefined) {
+    args.push('--tick-ms', String(opts.tickMs));
+  }
+  if (opts.simSpeed !== undefined) {
+    args.push('--sim-speed', String(opts.simSpeed));
+  }
+  if (opts.simLoop === true) {
+    args.push('--sim-loop');
+  }
   return args;
 }
 
@@ -286,7 +366,8 @@ export function previewArgs(ctx, options = {}) {
  *
  * @param {object} ctx shared project context from `loadContext`
  * @param {{buildCmd?: string, extraWatch?: string[], page?: string,
- *   topmost?: boolean}} [options]
+ *   topmost?: boolean, simTrace?: string|object, tickMs?: number,
+ *   simSpeed?: number, simLoop?: boolean, spawn?: Function}} [options]
  * @returns {{ok: boolean, pid: number|null, args: string[],
  *   error: {stage: string, message: string}|null}}
  */
@@ -294,6 +375,10 @@ export function previewProject(ctx, options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const problem = projectProblem(ctx);
   if (problem) return failure('ctx', problem);
+
+  if (opts.sim !== undefined && opts.sim !== null) {
+    return failure('sim', 'previewProject() is synchronous; call await previewProjectAsync() when passing options.sim');
+  }
 
   const platform = typeof opts.platform === 'string' ? opts.platform : process.platform;
   if (platform !== 'win32') {
@@ -303,6 +388,12 @@ export function previewProject(ctx, options = {}) {
         + '在 Linux/macOS 上请使用 `lvglui serve` 启动浏览器热重载预览，'
         + '或使用无头 `lvglui render` / MCP `render_ui`。',
     );
+  }
+
+  try {
+    validateSimPreviewControls(opts);
+  } catch (e) {
+    return failure('sim', e.message);
   }
 
   const resolved = resolveToolchain(ctx, platform);
@@ -343,10 +434,41 @@ export function previewProject(ctx, options = {}) {
     }
   }
 
+  // Materialize an inline/baked simTrace object strictly inside os.tmpdir()
+  // so buildDir never changes and Fast Skip / isUiDllStale stay untouched.
+  let effectiveSimTracePath;
+  let managedSimTraceFile = null;
+  if (opts.simTrace !== undefined && opts.simTrace !== null) {
+    if (typeof opts.simTrace === 'string') {
+      if (opts.simTrace.trim() === '') return failure('sim', 'simTrace path must be non-empty');
+      effectiveSimTracePath = opts.simTrace;
+    } else {
+      try {
+        managedSimTraceFile = writeManagedSimTraceFile(opts.simTrace);
+        effectiveSimTracePath = managedSimTraceFile;
+      } catch (e) {
+        return failure('sim', e.message);
+      }
+    }
+  }
+
+  const cleanupManaged = () => {
+    if (managedSimTraceFile) {
+      removeManagedSimTraceFile(managedSimTraceFile);
+      managedSimTraceFile = null;
+    }
+  };
+
   let args;
   try {
-    args = previewArgs(ctx, { ...opts, toolchain, mockFile: effectiveMockFile });
+    args = previewArgs(ctx, {
+      ...opts,
+      toolchain,
+      mockFile: effectiveMockFile,
+      simTrace: effectiveSimTracePath,
+    });
   } catch (e) {
+    cleanupManaged();
     return failure('ctx', e.message);
   }
 
@@ -361,7 +483,10 @@ export function previewProject(ctx, options = {}) {
   if (needExe || needUi) {
     const targets = needExe ? ['ui', 'preview'] : ['ui'];
     if (!toolchain) {
-      if (!hadExe || !hadDll) return failure('toolchain', resolved.message, args);
+      if (!hadExe || !hadDll) {
+        cleanupManaged();
+        return failure('toolchain', resolved.message, args);
+      }
     } else {
       const build = buildHost({ ...ctx, buildDir, toolchain }, { targets, platform });
       if (!build.ok) {
@@ -369,21 +494,27 @@ export function previewProject(ctx, options = {}) {
         const label = needExe ? 'preview.exe' : 'ui.dll';
         const message = `${label} build failed (exit ${build.exitCode ?? '?'})`
           + (detail ? `: ${tail(detail)}` : '');
-        if (!hadExe || !hadDll) return failure('build', message, args);
+        if (!hadExe || !hadDll) {
+          cleanupManaged();
+          return failure('build', message, args);
+        }
         console.error(`[lvglui] ${label} 重建失败，先用旧二进制：${message}`);
       }
     }
     if (!fs.existsSync(exe)) {
+      cleanupManaged();
       return failure('build', `preview.exe not found after build: ${exe}`, args);
     }
     if (!fs.existsSync(dll)) {
+      cleanupManaged();
       return failure('build', `ui.dll not found after build: ${dll}`, args);
     }
   }
 
+  const spawnFn = typeof opts.spawn === 'function' ? opts.spawn : spawn;
   let child;
   try {
-    child = spawn(exe, args, {
+    child = spawnFn(exe, args, {
       cwd: buildDir,
       // The preview window must outlive the CLI process that launched it;
       // otherwise the terminal closing the console takes the window with it.
@@ -391,31 +522,130 @@ export function previewProject(ctx, options = {}) {
       stdio: 'ignore',
     });
   } catch (e) {
+    cleanupManaged();
     return failure('spawn', `cannot start ${exe}: ${e.message}`, args);
   }
-  if (!child) return failure('spawn', `cannot start ${exe}`, args);
+  if (!child) {
+    cleanupManaged();
+    return failure('spawn', `cannot start ${exe}`, args);
+  }
 
   // spawn errors are asynchronous; attach the handler before checking pid so a
   // failed launch cannot become an unhandled 'error' event.
-  child.on('error', (error) => {
-    console.error(`[preview] ${error.message}`);
-  });
+  if (typeof child.on === 'function') {
+    child.on('error', (error) => {
+      console.error(`[preview] ${error.message}`);
+    });
+  }
   if (typeof child.pid !== 'number') {
+    cleanupManaged();
     return failure('spawn', `cannot start ${exe}`, args);
   }
+  const pidFile = previewPidPath(ctx);
   try {
-    fs.writeFileSync(previewPidPath(ctx), JSON.stringify({
+    const prev = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    if (prev?.simTraceFile && prev.simTraceFile !== managedSimTraceFile) {
+      removeManagedSimTraceFile(prev.simTraceFile);
+    }
+  } catch {
+    // No previous pid file or malformed JSON.
+  }
+  try {
+    fs.mkdirSync(buildDir, { recursive: true });
+    fs.writeFileSync(pidFile, JSON.stringify({
       pid: child.pid,
       startedAt: new Date().toISOString(),
       args,
+      ...(managedSimTraceFile ? { simTraceFile: managedSimTraceFile } : {}),
     }));
   } catch {
     // The pid file only powers preview stop; failing to write it must not
     // prevent the window from opening.
   }
-  child.unref();
+  if (typeof child.unref === 'function') child.unref();
 
-  return { ok: true, pid: child.pid, args, error: null };
+  return {
+    ok: true,
+    pid: child.pid,
+    args,
+    error: null,
+    ...(managedSimTraceFile ? { simTraceFile: managedSimTraceFile } : {}),
+  };
+}
+
+/**
+ * Async wrapper around `previewProject` that executes an external
+ * `lvglui-sim-v1` simulator process when `options.sim` is provided, writes the
+ * normalized trace into `os.tmpdir()`, and passes `--sim-trace` to
+ * `preview.exe`.
+ */
+export async function previewProjectAsync(ctx, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const problem = projectProblem(ctx);
+  if (problem) return failure('ctx', problem);
+
+  const platform = typeof opts.platform === 'string' ? opts.platform : process.platform;
+  if (platform !== 'win32') {
+    return failure(
+      'platform',
+      '原生 Win32 预览窗口 (preview.exe) 仅支持 Windows；'
+        + '在 Linux/macOS 上请使用 `lvglui serve` 启动浏览器热重载预览，'
+        + '或使用无头 `lvglui render` / MCP `render_ui`。',
+    );
+  }
+
+  const hasSim = opts.sim !== undefined && opts.sim !== null;
+  const hasSimTrace = opts.simTrace !== undefined && opts.simTrace !== null;
+  if (hasSim && hasSimTrace) {
+    return failure('sim', 'sim and simTrace cannot be combined; pass only one');
+  }
+  try {
+    validateSimPreviewControls(opts);
+  } catch (e) {
+    return failure('sim', e.message);
+  }
+  if (!hasSim) {
+    return previewProject(ctx, opts);
+  }
+
+  let simDurationMs = opts.simDurationMs ?? DEFAULT_SIM_DURATION_MS;
+  let simTickMs = opts.tickMs ?? DEFAULT_SIM_TICK_MS;
+  let simTimeoutMs = opts.simTimeoutMs ?? DEFAULT_SIM_TIMEOUT_MS;
+  let seed = 1;
+  try {
+    ({ durationMs: simDurationMs, tickMs: simTickMs, timeoutMs: simTimeoutMs } = validateSimOptions({
+      durationMs: simDurationMs,
+      tickMs: simTickMs,
+      timeoutMs: simTimeoutMs,
+      seed,
+    }));
+  } catch (e) {
+    return failure('sim', e.message);
+  }
+
+  let simResult;
+  try {
+    simResult = await runSimulator({
+      command: opts.sim,
+      durationMs: simDurationMs,
+      tickMs: simTickMs,
+      timeoutMs: simTimeoutMs,
+      seed,
+      cwd: opts.simCwd ?? opts.mockBaseDir ?? ctx.root ?? process.cwd(),
+    });
+  } catch (e) {
+    return failure('sim', e.message);
+  }
+
+  const nextOpts = { ...opts };
+  delete nextOpts.sim;
+  return previewProject(ctx, {
+    ...nextOpts,
+    simTrace: simResult.simTrace,
+    // Only emit explicit --tick-ms when caller requested it; otherwise
+    // preview.exe reads tickMs from the generated sim-trace.json.
+    ...(opts.tickMs !== undefined ? { tickMs: opts.tickMs } : {}),
+  });
 }
 
 export function previewPidPath(ctx) {
@@ -437,8 +667,10 @@ export function stopPreview(ctx, options = {}) {
   } catch {
     return { ok: true, stopped: false, pid: null, message: 'no preview pid file; the window was not started by lvglui' };
   }
+  const cleanupPidTrace = () => removeManagedSimTraceFile(data?.simTraceFile);
   const pid = Number.isInteger(data?.pid) && data.pid > 0 ? data.pid : null;
   if (pid === null) {
+    cleanupPidTrace();
     try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
     return { ok: true, stopped: false, pid: null, message: 'preview pid file is malformed' };
   }
@@ -447,6 +679,7 @@ export function stopPreview(ctx, options = {}) {
   try {
     process.kill(pid, 0);
   } catch {
+    cleanupPidTrace();
     try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
     return { ok: true, stopped: false, pid, message: 'preview is not running' };
   }
@@ -458,6 +691,7 @@ export function stopPreview(ctx, options = {}) {
     } catch {
       ok = false;
     }
+    cleanupPidTrace();
     try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
     return ok
       ? { ok: true, stopped: true, pid, message: 'preview stopped' }
@@ -470,6 +704,7 @@ export function stopPreview(ctx, options = {}) {
   } catch {
     status = null;
   }
+  cleanupPidTrace();
   try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
   if (status !== 0) {
     return { ok: false, stopped: false, pid, message: 'taskkill failed; close the window manually' };

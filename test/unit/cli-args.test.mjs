@@ -293,7 +293,7 @@ test('M24a: CLI gates --sim, --sim-duration, --sim-timeout and --tick-ms to rend
 
   for (const argv of [
     ['build', '--sim', 'node sim.mjs'],
-    ['preview', '--tick-ms', '16'],
+    ['build', '--tick-ms', '16'],
     ['render', '--sim', 'node sim.mjs', '--all-pages'],
     ['render', '--sim-duration', '1000'],
     ['render', '--sim-timeout', '5000'],
@@ -306,5 +306,52 @@ test('M24a: CLI gates --sim, --sim-duration, --sim-timeout and --tick-ms to rend
   ]) {
     const parsed = parseArgs(argv);
     assert.ok(validationProblem(parsed.command, parsed.flags, parsed.positionals), `expected rejection: ${argv.join(' ')}`);
+  }
+});
+
+test('M25a: CLI gates preview sim flags, mutual exclusion, and ranges with exit code 2', () => {
+  const okPreview = parseArgs([
+    'preview', '--sim', 'node sim.mjs',
+    '--sim-duration', '2000', '--sim-timeout', '8000',
+    '--tick-ms', '16', '--sim-speed', '2.5', '--sim-loop',
+  ]);
+  assert.equal(validationProblem(okPreview.command, okPreview.flags, okPreview.positionals), null);
+  assert.equal(okPreview.flags.simSpeed, 2.5);
+  assert.equal(okPreview.flags.simLoop, true);
+
+  const okTickOnly = parseArgs(['preview', '--tick-ms', '16']);
+  assert.equal(validationProblem(okTickOnly.command, okTickOnly.flags, okTickOnly.positionals), null);
+
+  for (const argv of [
+    ['preview', '--stop', '--sim', 'node sim.mjs'],
+    ['preview', '--stop', '--sim-loop'],
+    ['preview', '--stop', '--tick-ms', '16'],
+    ['preview', '--sim', 'node sim.mjs', '--sim-loop=false'],
+    ['preview', '--sim', 'node sim.mjs', '--sim-speed', '99'],
+    ['preview', '--sim', 'node sim.mjs', '--sim-speed', '0.1'],
+    ['preview', '--sim', 'node sim.mjs', '--sim-speed', 'fast'],
+    ['preview', '--sim-loop'],
+    ['preview', '--sim-speed', '2'],
+    ['preview', '--sim-duration', '1000'],
+    ['preview', '--sim-timeout', '5000'],
+    ['render', '--sim', 'node sim.mjs', '--sim-speed', '2'],
+    ['render', '--sim', 'node sim.mjs', '--sim-loop'],
+  ]) {
+    const parsed = parseArgs(argv);
+    assert.ok(validationProblem(parsed.command, parsed.flags, parsed.positionals), `expected rejection: ${argv.join(' ')}`);
+  }
+
+  for (const argv of [
+    ['preview', '--stop', '--sim', 'node sim.mjs'],
+    ['preview', '--sim', 'node sim.mjs', '--sim-loop=false'],
+    ['preview', '--sim', 'node sim.mjs', '--sim-speed', '99'],
+    ['preview', '--sim-loop'],
+  ]) {
+    const run = spawnSync(process.execPath, [CLI, ...argv], {
+      encoding: 'utf8',
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    assert.equal(run.status, 2, `${argv.join(' ')}: stdout=${run.stdout} stderr=${run.stderr}`);
   }
 });

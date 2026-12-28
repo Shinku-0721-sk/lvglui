@@ -179,6 +179,16 @@ UI_EXPORT int         ui_mem_info(char *buf, int cap);
 UI_EXPORT int         ui_mock_load_file(const char *utf8_path);
 UI_EXPORT void        ui_mock_clear(void);
 
+/* ---- runtime virtual-clock simulation trace (optional) -----------------
+ * Load and replay lvglui-sim-v1 JSON trace files inside live preview. */
+UI_EXPORT int         ui_sim_load_file(const char *utf8_path);
+UI_EXPORT void        ui_sim_clear(void);
+UI_EXPORT void        ui_sim_reset(void);
+UI_EXPORT int         ui_sim_step_to(uint32_t target_ms);
+UI_EXPORT int         ui_sim_get_info(uint32_t *cur_ms, uint32_t *duration_ms,
+                                      uint32_t *tick_ms, uint32_t *event_count,
+                                      uint32_t *dropped);
+
 #ifdef __cplusplus
 }
 #endif

@@ -47,6 +47,24 @@ lvglui render --project . \
   --sim-duration 2000 --tick-ms 16
 ```
 
+Run live in the Windows preview window with loop playback:
+
+```bash
+lvglui preview --project . \
+  --sim "node examples/demo-sensor/sim_sensor.mjs" \
+  --sim-loop
+```
+
+Live simulation playback hotkeys inside `preview.exe`:
+
+| Hotkey | Action |
+| --- | --- |
+| `Ctrl+P` | Pause / resume (restarts from `t=0` if `DONE`) |
+| `Ctrl+R` | Restart from `t=0` |
+| `Ctrl+.` | Pause and single-step by one `tickMs` |
+| `Ctrl+[` / `Ctrl+]` | Slow down / speed up (`0.5x` / `1x` / `2x` / `5x`) |
+| `Ctrl+L` | Toggle loop playback (`LOOP ON/OFF`) |
+
 ## Files
 
 - `include/ui.h` — `ui_start(lv_obj_t *parent)`

@@ -510,6 +510,27 @@ test('P1-37: tools/list schemas use integer bounds and disallow runtime-rejected
       { type: render.tickMs.type, minimum: render.tickMs.minimum, maximum: render.tickMs.maximum },
       { type: 'integer', minimum: 1, maximum: 33 },
     );
+
+    const preview = tools.get('preview_ui').inputSchema.properties;
+    assert.equal(preview.simCommand.type, 'array');
+    assert.equal(preview.simCommand.minItems, 1);
+    assert.deepEqual(
+      { type: preview.simDurationMs.type, minimum: preview.simDurationMs.minimum, maximum: preview.simDurationMs.maximum },
+      { type: 'integer', minimum: 1, maximum: 600000 },
+    );
+    assert.deepEqual(
+      { type: preview.simTimeoutMs.type, minimum: preview.simTimeoutMs.minimum, maximum: preview.simTimeoutMs.maximum },
+      { type: 'integer', minimum: 100, maximum: 120000 },
+    );
+    assert.deepEqual(
+      { type: preview.tickMs.type, minimum: preview.tickMs.minimum, maximum: preview.tickMs.maximum },
+      { type: 'integer', minimum: 1, maximum: 33 },
+    );
+    assert.deepEqual(
+      { type: preview.simSpeed.type, minimum: preview.simSpeed.minimum, maximum: preview.simSpeed.maximum },
+      { type: 'number', minimum: 0.25, maximum: 10 },
+    );
+    assert.equal(preview.simLoop.type, 'boolean');
   } finally {
     await srv.close();
   }
@@ -612,5 +633,28 @@ test('M24c P0-1: MCP stdio server drains async requests on immediate EOF and pre
     assert.deepEqual(orderRes.received.map((m) => m.id), [10, 11]);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('M25a: preview_ui validates simCommand, stop mutual exclusion, simSpeed and simLoop', async () => {
+  for (const args of [
+    { stop: true, simCommand: ['node', 'sim.mjs'] },
+    { stop: true, simLoop: true },
+    { stop: true, tickMs: 16 },
+    { simCommand: 'node sim.mjs' },
+    { simCommand: [] },
+    { simCommand: ['node', 'sim.mjs'], simSpeed: 99 },
+    { simCommand: ['node', 'sim.mjs'], simSpeed: 0.1 },
+    { simCommand: ['node', 'sim.mjs'], simSpeed: '2' },
+    { simCommand: ['node', 'sim.mjs'], simLoop: 'true' },
+    { simLoop: true },
+    { simSpeed: 1.5 },
+    { simDurationMs: 500 },
+    { simTimeoutMs: 1000 },
+    { tickMs: 0 },
+    { tickMs: 34 },
+  ]) {
+    const r = await callTool('preview_ui', args);
+    assert.equal(r.isError, true, `expected rejection for preview_ui ${JSON.stringify(args)}`);
   }
 });

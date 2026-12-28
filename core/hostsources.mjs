@@ -10,6 +10,8 @@ export const LAUNCHER_SOURCES = [
   'host/ui_host.h',
   'host/ui_mock.c',
   'host/ui_mock.h',
+  'host/ui_sim.c',
+  'host/ui_sim.h',
   'host/shot_main.c',
   'host/png_write.c',
   'host/png_write.h',
