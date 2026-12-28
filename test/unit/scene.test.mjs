@@ -556,3 +556,55 @@ test('M24a: scenes validate baked simTrace, tickMs, simDurationMs, and remain ba
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('M26a: budgets.strictSim is saved only when enabled, validated, and backwards compatible', () => {
+  const base = tempDir('lvglui-scene-strict-');
+  try {
+    const ctx = makeProject(base);
+    const render = {
+      ok: true,
+      meta: { frames: 2, seed: 1, png: { sha256: 'abc' }, warnings: [] },
+    };
+    const off = buildSceneFromRender(ctx, render, { name: 'strict-off' });
+    assert.equal(Object.hasOwn(off.budgets, 'strictSim'), false);
+    assert.deepEqual(off.budgets, {});
+
+    const on = buildSceneFromRender(ctx, render, { name: 'strict-on', strictSim: true });
+    assert.equal(on.budgets.strictSim, true);
+
+    const p = resolveScenePath(ctx, 'strict-on');
+    saveScene(p, on);
+    const pOff = resolveScenePath(ctx, 'strict-off');
+    saveScene(pOff, off);
+    assert.equal(loadScene(p).budgets.strictSim, true);
+    assert.deepEqual(loadScene(pOff).budgets, {});
+
+    // Non-boolean strictSim / non-object budgets rejected by validateSceneObject.
+    const badStrict = path.join(base, 'bad-strict.json');
+    fs.writeFileSync(badStrict, JSON.stringify({ ...on, budgets: { ...on.budgets, strictSim: 'yes' } }), 'utf8');
+    assert.throws(() => loadScene(badStrict), /budgets\.strictSim/);
+    const badInt = path.join(base, 'bad-strict-int.json');
+    fs.writeFileSync(badInt, JSON.stringify({ ...on, budgets: { strictSim: 1 } }), 'utf8');
+    assert.throws(() => loadScene(badInt), /budgets\.strictSim/);
+    const badBudgets = path.join(base, 'bad-budgets.json');
+    fs.writeFileSync(badBudgets, JSON.stringify({ ...on, budgets: [] }), 'utf8');
+    assert.throws(() => loadScene(badBudgets), /budgets/);
+
+    // Legacy scene without budgets.strictSim still loads cleanly.
+    const legacyPath = path.join(base, 'legacy-strict.json');
+    fs.writeFileSync(legacyPath, JSON.stringify({ ...on, budgets: { maxHeapPct: 80 } }), 'utf8');
+    assert.equal(loadScene(legacyPath).budgets.maxHeapPct, 80);
+    assert.equal(loadScene(legacyPath).budgets.strictSim, undefined);
+
+    // replayScene --strict-sim requires a baked simTrace and rejects non-boolean opts.
+    const noTracePath = path.join(base, 'no-trace.json');
+    fs.writeFileSync(noTracePath, JSON.stringify({ ...on, budgets: { strictSim: true } }), 'utf8');
+    assert.throws(() => replayScene(ctx, { scene: noTracePath, allowOutsideRoot: true, baseDir: base }), /simTrace/);
+    assert.throws(
+      () => replayScene(ctx, { scene: legacyPath, allowOutsideRoot: true, baseDir: base, strictSim: 'yes' }),
+      /boolean/,
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

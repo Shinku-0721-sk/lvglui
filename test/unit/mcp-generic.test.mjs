@@ -659,3 +659,47 @@ test('M25a: preview_ui validates simCommand, stop mutual exclusion, simSpeed and
     assert.equal(r.isError, true, `expected rejection for preview_ui ${JSON.stringify(args)}`);
   }
 });
+
+test('M26a: render_ui and replay_scene expose boolean strictSim and validate it', async () => {
+  const { renderToolOptions } = await import('../../cli/lvglui-mcp.mjs');
+  assert.equal(renderToolOptions({ strictSim: true }).strictSim, true);
+  assert.equal(renderToolOptions({}).strictSim, undefined);
+
+  const srv = startServer([], { cwd: ROOT, env: process.env });
+  try {
+    const list = await srv.request('tools/list', {});
+    const tools = new Map(list.result.tools.map((tool) => [tool.name, tool]));
+    const render = tools.get('render_ui').inputSchema.properties;
+    const replay = tools.get('replay_scene').inputSchema.properties;
+    const preview = tools.get('preview_ui').inputSchema.properties;
+    assert.equal(render.strictSim.type, 'boolean');
+    assert.equal(replay.strictSim.type, 'boolean');
+    assert.equal(preview.strictSim, undefined);
+  } finally {
+    await srv.close();
+  }
+
+  for (const args of [
+    { strictSim: 'true', simCommand: ['node', 'sim.mjs'] },
+    { strictSim: 1, simCommand: ['node', 'sim.mjs'] },
+  ]) {
+    const r = await callTool('render_ui', args);
+    assert.equal(r.isError, true, `expected rejection for ${JSON.stringify(args)}`);
+    assert.match(r.content[0].text, /strictSim.*boolean/);
+  }
+  const noSim = await callTool('render_ui', { strictSim: true });
+  assert.equal(noSim.isError, true);
+  assert.match(noSim.content[0].text, /strictSim.*simCommand/);
+
+  for (const args of [
+    { scene: 's1', strictSim: 'true' },
+    { scene: 's1', strictSim: 0 },
+  ]) {
+    const r = await callTool('replay_scene', args);
+    assert.equal(r.isError, true, `expected rejection for ${JSON.stringify(args)}`);
+    assert.match(r.content[0].text, /strictSim.*boolean/);
+  }
+  const listConflict = await callTool('replay_scene', { list: true, strictSim: true });
+  assert.equal(listConflict.isError, true);
+  assert.match(listConflict.content[0].text, /list: true/);
+});

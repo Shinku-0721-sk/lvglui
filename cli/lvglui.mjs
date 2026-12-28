@@ -123,6 +123,7 @@ const KNOWN_FLAGS = new Set([
   'tickMs',
   'simSpeed',
   'simLoop',
+  'strictSim',
   'save',
   'saveOnFail',
   'toStep',
@@ -154,7 +155,7 @@ const STRING_VALUE_FLAGS = new Set([
 ]);
 const BOOLEAN_FLAGS = new Set([
   'json', 'yes', 'force', 'noBuild', 'rebuild', 'forceBuild', 'noRender',
-  'topmost', 'stop', 'simLoop', 'verify', 'list', 'allPages', 'dryRun', 'help',
+  'topmost', 'stop', 'simLoop', 'strictSim', 'verify', 'list', 'allPages', 'dryRun', 'help',
 ]);
 
 // Per-command allowlist of flags that the command actually reads. Anything
@@ -162,8 +163,8 @@ const BOOLEAN_FLAGS = new Set([
 // must never create files, `watch --no-build` must not pretend to skip builds).
 const COMMON_FLAGS = ['project', 'help'];
 export const COMMAND_ALLOWED_FLAGS = {
-  render: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'noBuild', 'rebuild', 'forceBuild', 'page', 'allPages', 'scroll', 'tap', 'gesture', 'maxHeapPct', 'mock', 'mockFile', 'sim', 'simDuration', 'simTimeout', 'tickMs', 'save', 'saveOnFail', 'expect'],
-  replay: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'out', 'noBuild', 'verify', 'list', 'toStep', 'branchGesture', 'branchMock', 'save', 'expect', 'maxHeapPct'],
+  render: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'frames', 'seed', 'out', 'noBuild', 'rebuild', 'forceBuild', 'page', 'allPages', 'scroll', 'tap', 'gesture', 'maxHeapPct', 'mock', 'mockFile', 'sim', 'simDuration', 'simTimeout', 'tickMs', 'strictSim', 'save', 'saveOnFail', 'expect'],
+  replay: [...COMMON_FLAGS, 'json', 'width', 'height', 'shape', 'out', 'noBuild', 'verify', 'list', 'toStep', 'branchGesture', 'branchMock', 'save', 'expect', 'maxHeapPct', 'strictSim'],
   scenes: [...COMMON_FLAGS, 'json', 'width', 'height'],
   build: [...COMMON_FLAGS, 'json', 'width', 'height'],
   watch: [...COMMON_FLAGS, 'width', 'height', 'frames', 'out'],
@@ -251,6 +252,8 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --sim-loop          preview 仿真到达末尾后自动从 t=0 循环播放（需配合 --sim）
                       preview 仿真播控热键: Ctrl+P 暂停/继续、Ctrl+R 重播、Ctrl+. 单步、
                       Ctrl+[ / Ctrl+] 减速/加速（0.25x/0.5x/1x/2x/5x/10x）、Ctrl+L 开关循环
+  --strict-sim        render（需配合 --sim）/replay 严格覆盖门禁：UI 读取但模拟未提供的 key/topic
+                      （missing）直接判定失败退出码 1；仅多发未使用的 key/topic（unused）仍通过并告警
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
   --dry-run         new/setup 只报告计划动作，不发起网络请求也不落盘
   --yes             setup 在非交互终端下显式确认下载安装
@@ -428,6 +431,7 @@ function stepLogLine(step) {
 function exitForRender(result) {
   switch (result.error?.stage) {
     case 'build':
+    case 'strict-sim':
       return 1;
     case 'ctx':
     case 'toolchain':
@@ -472,6 +476,14 @@ function reportRenderFailure(result) {
   console.error(`[lvglui] render failed (${stage}): ${result.error?.message ?? 'unknown error'}`);
   if (result.error?.buildLog) console.error(`[lvglui] build log: ${result.error.buildLog}`);
   printDiagnostics(result.diagnostics);
+}
+
+// Print `[sim-missing]` / `[sim-unused]` coverage diagnostics in text mode.
+function printSimCoverage(sim) {
+  if (!sim?.coverage) return;
+  for (const warning of sim.warnings ?? []) {
+    if (typeof warning === 'string' && warning !== '') console.warn(`[lvglui] ${warning}`);
+  }
 }
 
 function loadFor(command, flags) {
@@ -614,8 +626,8 @@ export function validationProblem(command, flags, positionals) {
         || flags.branchMock !== undefined || flags.save !== undefined || flags.verify !== undefined
         || flags.expect !== undefined || flags.maxHeapPct !== undefined || flags.noBuild !== undefined
         || flags.width !== undefined || flags.height !== undefined || flags.shape !== undefined
-        || flags.out !== undefined) {
-        return 'replay --list 不能与 --to-step/--branch-gesture/--branch-mock/--save/--verify/--expect/--max-heap-pct/--no-build/--width/--height/--shape/--out 同用';
+        || flags.out !== undefined || flags.strictSim !== undefined) {
+        return 'replay --list 不能与 --to-step/--branch-gesture/--branch-mock/--save/--verify/--expect/--max-heap-pct/--no-build/--width/--height/--shape/--out/--strict-sim 同用';
       }
     } else {
       if (positionals.length === 0) return 'replay 需要一个剧本名称或路径: lvglui replay <name|path>';
@@ -877,6 +889,10 @@ export function validationProblem(command, flags, positionals) {
     if (command !== 'preview') return '--sim-loop 只用于 preview';
     if (flags.sim === undefined) return '--sim-loop 必须配合 --sim 使用';
   }
+  if (flags.strictSim !== undefined) {
+    if (command !== 'render' && command !== 'replay') return '--strict-sim 只用于 render 或 replay';
+    if (command === 'render' && flags.sim === undefined) return '--strict-sim 必须配合 --sim 使用';
+  }
   if ((flags.yes !== undefined || flags.url !== undefined || flags.sha256 !== undefined || flags.dir !== undefined) && command !== 'setup') {
     return '--yes / --url / --sha256 / --dir 只用于 setup';
   }
@@ -959,6 +975,7 @@ async function runRender(flags) {
     simDurationMs: flags.simDuration,
     simTimeoutMs: flags.simTimeout,
     tickMs: flags.tickMs,
+    strictSim: flags.strictSim === true ? true : undefined,
   };
   let orderedSteps = [];
   if (flags.gesture !== undefined) {
@@ -998,7 +1015,7 @@ async function runRender(flags) {
   }
 
   if (!result.ok && prevalidatedSaveOnFailPath
-    && (result.error?.stage === 'shot' || result.error?.stage === 'taps')) {
+    && (result.error?.stage === 'shot' || result.error?.stage === 'taps' || result.error?.stage === 'strict-sim')) {
     try {
       const failure = {
         stage: result.error.stage,
@@ -1020,6 +1037,7 @@ async function runRender(flags) {
         steps: orderedSteps,
         maxHeapPct: flags.maxHeapPct,
         expect: expectList,
+        strictSim: flags.strictSim === true,
         failure,
       });
       saveScene(prevalidatedSaveOnFailPath, sceneObj);
@@ -1057,6 +1075,7 @@ async function runRender(flags) {
           steps: orderedSteps,
           maxHeapPct: flags.maxHeapPct,
           expect: expectList,
+          strictSim: flags.strictSim === true,
           failure,
         });
         saveScene(savePath, sceneObj);
@@ -1103,6 +1122,7 @@ async function runRender(flags) {
     }
     if (result.sim) {
       console.log(`[lvglui] sim events=${result.sim.events} set=${result.sim.set} push=${result.sim.push} dropped=${result.sim.dropped} remaining=${result.sim.remaining}`);
+      printSimCoverage(result.sim);
     }
     if (assertions) {
       console.log(`[lvglui] assertions: ${assertions.passed} passed, ${assertions.failed} failed`);
@@ -1171,6 +1191,7 @@ async function runReplay(flags, positionals) {
       maxHeapPct: flags.maxHeapPct,
       verify: flags.verify === true,
       saveAs: flags.save,
+      strictSim: flags.strictSim === true ? true : undefined,
       width: flags.width,
       height: flags.height,
       shape: flags.shape,
@@ -1185,7 +1206,17 @@ async function runReplay(flags, positionals) {
 
   if (!res.ok) {
     if (flags.json) {
-      writeJson({ ok: false, stage: res.error?.stage ?? 'render', error: res.error, scenePath: res.scenePath, diagnostics: res.diagnostics });
+      writeJson({
+        ok: false,
+        stage: res.error?.stage ?? 'render',
+        error: res.error,
+        scenePath: res.scenePath,
+        diagnostics: res.diagnostics,
+        ...(res.strictSimOk !== undefined ? { strictSimOk: res.strictSimOk } : {}),
+        ...(res.render?.sim ? { sim: res.render.sim } : {}),
+        ...(res.render?.meta?.sim ? { sim: res.render.meta.sim } : {}),
+        ...(res.render?.simWarnings ? { simWarnings: res.render.simWarnings } : {}),
+      });
     }
     reportRenderFailure(res);
     return exitForRender(res);
@@ -1195,6 +1226,7 @@ async function runReplay(flags, positionals) {
   const outValue = {
     ok: exitOk,
     verifyOk: res.verifyOk,
+    ...(res.strictSimOk !== undefined ? { strictSimOk: res.strictSimOk } : {}),
     replay: res.replay,
     pngPath: res.render.pngPath,
     treePath: res.render.treePath,
@@ -1203,6 +1235,8 @@ async function runReplay(flags, positionals) {
     shotMs: res.render.shotMs,
     encodeMs: res.render.encodeMs,
     meta: res.render.meta,
+    ...(res.render.sim ? { sim: res.render.sim } : {}),
+    ...(res.render.simWarnings ? { simWarnings: res.render.simWarnings } : {}),
     ...(res.render.interaction ? { interaction: res.render.interaction } : {}),
     ...(res.assertions ? { assertions: res.assertions } : {}),
     ...(res.savedAs ? { savedAs: res.savedAs, savedScene: res.savedAs } : {}),
@@ -1226,6 +1260,7 @@ async function runReplay(flags, positionals) {
     if (res.assertions) {
       console.log(`[lvglui] assertions: ${res.assertions.passed} passed, ${res.assertions.failed} failed`);
     }
+    printSimCoverage(res.render.sim ?? res.render.meta?.sim);
     if (res.savedAs) {
       console.log(`[lvglui] saved scene: ${res.savedAs.path} (${res.savedAs.stepCount} steps)`);
     }

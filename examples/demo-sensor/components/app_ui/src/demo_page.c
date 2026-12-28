@@ -1,5 +1,9 @@
+#include <stdio.h>
+#include <string.h>
+
 #include "demo_page.h"
 #include "demo_avatar.h"
+#include "ui_port.h"
 
 #define C_BG       0x0B1220
 #define C_CARD     0x141E32
@@ -10,6 +14,18 @@
 #define C_BLUE     0x60A5FA
 #define C_AMBER    0xFBBF24
 #define C_GREEN    0x34D399
+
+typedef struct {
+    lv_obj_t *lbl_temp;
+    lv_obj_t *lbl_lux;
+    lv_obj_t *lbl_status;
+    lv_obj_t *lbl_pulse;
+    lv_timer_t *timer;
+    int pulse_count;
+    int64_t pulse_last;
+} demo_state_t;
+
+static demo_state_t s_state;
 
 static lv_obj_t *card_new(lv_obj_t *parent)
 {
@@ -29,7 +45,7 @@ static lv_obj_t *card_new(lv_obj_t *parent)
     return card;
 }
 
-static void metric_card(lv_obj_t *parent, const char *caption, const char *value, uint32_t color)
+static lv_obj_t *metric_card(lv_obj_t *parent, const char *caption, const char *value, uint32_t color)
 {
     lv_obj_t *card = card_new(parent);
     lv_obj_set_height(card, 54);
@@ -43,6 +59,7 @@ static void metric_card(lv_obj_t *parent, const char *caption, const char *value
     lv_obj_t *val = lv_label_create(card);
     lv_label_set_text(val, value);
     lv_obj_set_style_text_color(val, lv_color_hex(color), 0);
+    return val;
 }
 
 static lv_obj_t *row_new(lv_obj_t *parent)
@@ -61,8 +78,55 @@ static lv_obj_t *row_new(lv_obj_t *parent)
     return row;
 }
 
+static void refresh_sensor_ui(void)
+{
+    char buf[64];
+    double temp = ui_port_get_temp();
+    int64_t lux = ui_port_get_lux();
+    const char *status = ui_port_get_status();
+
+    if(s_state.lbl_temp) {
+        snprintf(buf, sizeof(buf), "%.1f °C", temp);
+        lv_label_set_text(s_state.lbl_temp, buf);
+    }
+    if(s_state.lbl_lux) {
+        snprintf(buf, sizeof(buf), "%lld lx", (long long)lux);
+        lv_label_set_text(s_state.lbl_lux, buf);
+    }
+    if(s_state.lbl_status) {
+        lv_label_set_text(s_state.lbl_status, (status && status[0]) ? status : "在线");
+    }
+    if(s_state.lbl_pulse && s_state.pulse_count > 0) {
+        snprintf(buf, sizeof(buf), "脉搏 %d · %lld", s_state.pulse_count, (long long)s_state.pulse_last);
+        lv_label_set_text(s_state.lbl_pulse, buf);
+    }
+}
+
+static void sensor_timer_cb(lv_timer_t *timer)
+{
+    LV_UNUSED(timer);
+    ui_port_msg_t msg;
+    while(ui_port_pop_pulse(&msg)) {
+        s_state.pulse_count++;
+        if(msg.type == 1) s_state.pulse_last = msg.i_val;
+        else if(msg.type == 2) s_state.pulse_last = (int64_t)msg.d_val;
+    }
+    refresh_sensor_ui();
+}
+
+static void on_root_delete(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    if(s_state.timer) {
+        lv_timer_delete(s_state.timer);
+        s_state.timer = NULL;
+    }
+}
+
 lv_obj_t *demo_sensor_create(lv_obj_t *parent)
 {
+    memset(&s_state, 0, sizeof(s_state));
+
     lv_obj_t *root = lv_obj_create(parent);
 
     lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
@@ -112,6 +176,10 @@ lv_obj_t *demo_sensor_create(lv_obj_t *parent)
     lv_obj_t *online = lv_label_create(badge);
     lv_label_set_text(online, "在线");
     lv_obj_set_style_text_color(online, lv_color_hex(C_GREEN), 0);
+#if LV_USE_OBJ_NAME
+    lv_obj_set_name(online, "lbl_status");
+#endif
+    s_state.lbl_status = online;
 
     lv_obj_t *hero = card_new(root);
     lv_obj_set_size(hero, LV_PCT(100), 92);
@@ -155,6 +223,10 @@ lv_obj_t *demo_sensor_create(lv_obj_t *parent)
     lv_obj_t *temperature = lv_label_create(info);
     lv_label_set_text(temperature, "23.5 °C");
     lv_obj_set_style_text_color(temperature, lv_color_hex(C_TEXT), 0);
+#if LV_USE_OBJ_NAME
+    lv_obj_set_name(temperature, "lbl_temp");
+#endif
+    s_state.lbl_temp = temperature;
 
     lv_obj_t *comfort = lv_label_create(info);
     lv_label_set_text(comfort, "舒适 · 58% RH");
@@ -165,7 +237,11 @@ lv_obj_t *demo_sensor_create(lv_obj_t *parent)
     metric_card(row1, "气压", "1013 hPa", C_BLUE);
 
     lv_obj_t *row2 = row_new(root);
-    metric_card(row2, "光照", "320 lx", C_AMBER);
+    lv_obj_t *lux = metric_card(row2, "光照", "320 lx", C_AMBER);
+#if LV_USE_OBJ_NAME
+    lv_obj_set_name(lux, "lbl_lux");
+#endif
+    s_state.lbl_lux = lux;
     metric_card(row2, "空气质量", "优", C_GREEN);
 
     lv_obj_t *footer = lv_obj_create(root);
@@ -180,10 +256,18 @@ lv_obj_t *demo_sensor_create(lv_obj_t *parent)
     lv_obj_t *updated = lv_label_create(footer);
     lv_label_set_text(updated, "12:30 更新");
     lv_obj_set_style_text_color(updated, lv_color_hex(C_MUTED), 0);
+#if LV_USE_OBJ_NAME
+    lv_obj_set_name(updated, "lbl_pulse");
+#endif
+    s_state.lbl_pulse = updated;
 
     lv_obj_t *stack = lv_label_create(footer);
     lv_label_set_text(stack, "LVGL 9.6");
     lv_obj_set_style_text_color(stack, lv_color_hex(C_MUTED), 0);
+
+    refresh_sensor_ui();
+    s_state.timer = lv_timer_create(sensor_timer_cb, 50, NULL);
+    lv_obj_add_event_cb(root, on_root_delete, LV_EVENT_DELETE, NULL);
 
     return root;
 }

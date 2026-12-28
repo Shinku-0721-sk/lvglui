@@ -3,8 +3,10 @@ idf_component_register(
         "src/ui.c"
         "src/demo_page.c"
         "src/demo_avatar.c"
+        "src/ui_port_stub.c"
     INCLUDE_DIRS
         "include"
     REQUIRES
+        ui_port
         lvgl
 )

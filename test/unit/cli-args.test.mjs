@@ -354,3 +354,40 @@ test('M25a: CLI gates preview sim flags, mutual exclusion, and ranges with exit 
     assert.equal(run.status, 2, `${argv.join(' ')}: stdout=${run.stdout} stderr=${run.stderr}`);
   }
 });
+
+test('M26a: CLI gates --strict-sim to render (with --sim) and replay, rejects inline values and wrong commands', () => {
+  const okRender = parseArgs(['render', '--sim', 'node sim.mjs', '--strict-sim']);
+  assert.equal(validationProblem(okRender.command, okRender.flags, okRender.positionals), null);
+  assert.equal(okRender.flags.strictSim, true);
+
+  const okReplay = parseArgs(['replay', 'foo', '--strict-sim']);
+  assert.equal(validationProblem(okReplay.command, okReplay.flags, okReplay.positionals), null);
+  assert.equal(okReplay.flags.strictSim, true);
+
+  for (const argv of [
+    ['render', '--strict-sim'],
+    ['render', '--sim', '   ', '--strict-sim'],
+    ['render', '--sim', 'node sim.mjs', '--strict-sim=false'],
+    ['preview', '--strict-sim'],
+    ['preview', '--sim', 'node sim.mjs', '--strict-sim'],
+    ['replay', '--list', '--strict-sim'],
+    ['build', '--strict-sim'],
+  ]) {
+    const parsed = parseArgs(argv);
+    assert.ok(validationProblem(parsed.command, parsed.flags, parsed.positionals), `expected rejection: ${argv.join(' ')}`);
+  }
+
+  // Usage errors exit with code 2 without touching the project.
+  for (const argv of [
+    ['render', '--strict-sim'],
+    ['render', '--sim', 'node sim.mjs', '--strict-sim=false'],
+    ['preview', '--strict-sim'],
+  ]) {
+    const run = spawnSync(process.execPath, [CLI, ...argv], {
+      encoding: 'utf8',
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    assert.equal(run.status, 2, `${argv.join(' ')}: stdout=${run.stdout} stderr=${run.stderr}`);
+  }
+});

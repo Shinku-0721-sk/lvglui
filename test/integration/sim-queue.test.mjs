@@ -12,9 +12,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import { loadScene } from '../../core/scene.mjs';
-import { ensureFixture, runCli } from './helpers/fixture.mjs';
+import { ensureFixture, repoRoot, runCli } from './helpers/fixture.mjs';
 
 const fx = ensureFixture('sim-queue');
 
@@ -102,13 +103,20 @@ test('M24a sim-queue: lossless FIFO queue, Fast Skip, baked offline replay, and 
   const r1 = run1.json();
   assert.equal(r1.ok, true);
   assert.equal(r1.meta.virtualTimeMs, 100);
-  assert.deepEqual(r1.meta.sim, {
-    events: 3,
-    set: 7,
-    push: 9,
-    dropped: 0,
-    remaining: 0,
+  assert.equal(r1.meta.sim.events, 3);
+  assert.equal(r1.meta.sim.set, 7);
+  assert.equal(r1.meta.sim.push, 9);
+  assert.equal(r1.meta.sim.dropped, 0);
+  assert.equal(r1.meta.sim.remaining, 0);
+  assert.deepEqual(r1.meta.sim.coverage, {
+    accessedKeys: ['seq', 'status', 'tag', 'temp'],
+    missingKeys: [],
+    unusedKeys: [],
+    accessedTopics: ['pulse'],
+    missingTopics: [],
+    unusedTopics: [],
   });
+  assert.deepEqual(r1.meta.sim.warnings, []);
 
   const tree1 = readTree(r1.treePath).root;
   assert.equal(findByName(tree1, 'lbl_temp')?.text, '36.5C');
@@ -293,5 +301,261 @@ test('M24a sim-queue: lossless FIFO queue, Fast Skip, baked offline replay, and 
     ]);
     assert.equal(allPagesTick.status, 0, `all-pages tick-ms failed:\n${allPagesTick.stdout}\n${allPagesTick.stderr}`);
     assert.equal(allPagesTick.json().meta.tickMs, 10);
+  }
+});
+
+function findPythonCmd() {
+  for (const cmd of ['python', 'python3']) {
+    const probe = spawnSync(cmd, ['-c', 'import sys; print(sys.version_info[0])'], {
+      encoding: 'utf8',
+      timeout: 10000,
+      windowsHide: true,
+    });
+    if (probe.status === 0 && probe.stdout.trim() === '3') return cmd;
+  }
+  return null;
+}
+
+test('M26a: sim coverage diagnostics, strictSim gate (missing vs unused), baked replay --strict-sim, and Python thin SDK', {
+  skip: fx.skip,
+  timeout: 15 * 60 * 1000,
+}, (t) => {
+  const simDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-sim-cov-'));
+  t.after(() => fs.rmSync(simDir, { recursive: true, force: true }));
+
+  // Scenario 1 script: omits `tag` key and `pulse` topic, defines a typo key
+  // `temprature`, and pushes an unconsumed `typo_topic` at the very end
+  // (t=35, after the last 10ms timer drain at t=33).
+  const missingScript = path.join(simDir, 'missing.mjs');
+  fs.writeFileSync(missingScript, `
+    import readline from 'node:readline';
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const nextAck = () => new Promise((r) => rl.once('line', r));
+    const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+    emit({
+      set: { temp: 22.5, seq: 1, status: 'OK', temprature: 99 },
+      wait: 35,
+    });
+    await nextAck();
+    emit({
+      push: [{ topic: 'typo_topic', value: 1 }],
+      done: true,
+    });
+    rl.close();
+  `, 'utf8');
+  const missingCmd = `"${process.execPath}" "${missingScript}"`;
+
+  // 1a. Default mode: succeeds with missing + unused diagnostics.
+  const defaultRun = runCli([
+    'render',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'm26-missing-default'),
+    '--sim', missingCmd,
+    '--sim-duration', '36',
+    '--tick-ms', '33',
+    '--save', 'm26-missing-scene',
+    '--json',
+  ]);
+  assert.equal(defaultRun.status, 0, `default sim run failed:\n${defaultRun.stdout}\n${defaultRun.stderr}`);
+  const d = defaultRun.json();
+  assert.equal(d.ok, true);
+  const cov1 = d.meta.sim.coverage;
+  assert.ok(cov1, 'meta.sim.coverage missing');
+  assert.ok(cov1.missingKeys.includes('tag'), `expected missing tag: ${JSON.stringify(cov1)}`);
+  assert.ok(cov1.missingTopics.includes('pulse'), `expected missing pulse: ${JSON.stringify(cov1)}`);
+  assert.ok(cov1.unusedKeys.includes('temprature'), `expected unused temprature: ${JSON.stringify(cov1)}`);
+  assert.ok(cov1.unusedTopics.includes('typo_topic'), `expected unused typo_topic: ${JSON.stringify(cov1)}`);
+  assert.deepEqual(cov1, d.sim.coverage);
+  assert.ok(d.sim.warnings.some((w) => w.startsWith('[sim-missing]') && w.includes('tag')));
+  assert.ok(d.sim.warnings.some((w) => w.startsWith('[sim-unused]') && w.includes('temprature')));
+  // Diagnostics stay out of the tree-warning channel.
+  assert.ok(!(d.meta.warnings ?? []).some((w) => w.startsWith('[sim-')));
+  // meta.json carries coverage too.
+  assert.deepEqual(JSON.parse(fs.readFileSync(d.metaPath, 'utf8')).sim.coverage, cov1);
+  assert.equal(d.meta.sim.remaining, 1, 'typo_topic should remain queued unconsumed');
+
+  // 1b. --strict-sim fails with exit 1, stage strict-sim, and retained artifacts.
+  const strictRun = runCli([
+    'render',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'm26-missing-strict'),
+    '--sim', missingCmd,
+    '--sim-duration', '36',
+    '--tick-ms', '33',
+    '--strict-sim',
+    '--json',
+  ]);
+  assert.equal(strictRun.status, 1, `strict run exit: ${strictRun.stdout}\n${strictRun.stderr}`);
+  const s = strictRun.json();
+  assert.equal(s.ok, false);
+  assert.equal(s.error.stage, 'strict-sim');
+  assert.equal(s.strictSimOk, false);
+  assert.ok(s.error.missingKeys.includes('tag'));
+  assert.ok(s.error.missingTopics.includes('pulse'));
+  assert.match(s.error.message, /tag/);
+  assert.ok(fs.existsSync(s.metaPath), 'strict failure must still publish meta.json');
+  assert.ok(fs.existsSync(s.pngPath), 'strict failure must still publish shot.png');
+  assert.equal(s.meta.sim.coverage.missingKeys.includes('tag'), true);
+  assert.ok(s.simTrace && s.simTrace.events.length === 2, 'strict failure must retain simTrace for save-on-fail');
+  assert.ok(s.simMeta, 'strict failure must retain simMeta');
+
+  // Scenario 2 script: supplies every accessed key/topic plus one unused key
+  // and one unconsumed unused topic. --strict-sim must still pass.
+  const fullScript = path.join(simDir, 'full-unused.mjs');
+  fs.writeFileSync(fullScript, `
+    import readline from 'node:readline';
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const nextAck = () => new Promise((r) => rl.once('line', r));
+    const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+    emit({
+      set: { temp: 24.2, seq: 2, status: 'HOT', tag: 'SIM', extra_unused_key: 1 },
+      push: [{ topic: 'pulse', value: 80 }],
+      wait: 35,
+    });
+    await nextAck();
+    emit({
+      push: [{ topic: 'extra_unused_topic', value: 9 }],
+      done: true,
+    });
+    rl.close();
+  `, 'utf8');
+  const fullCmd = `"${process.execPath}" "${fullScript}"`;
+  const strictOkRun = runCli([
+    'render',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'm26-full-strict'),
+    '--sim', fullCmd,
+    '--sim-duration', '36',
+    '--tick-ms', '33',
+    '--strict-sim',
+    '--save', 'm26-strict-ok-scene',
+    '--json',
+  ]);
+  assert.equal(strictOkRun.status, 0, `strict ok run failed:\n${strictOkRun.stdout}\n${strictOkRun.stderr}`);
+  const okRes = strictOkRun.json();
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.strictSimOk, true);
+  const cov2 = okRes.meta.sim.coverage;
+  assert.deepEqual(cov2.missingKeys, []);
+  assert.deepEqual(cov2.missingTopics, []);
+  assert.ok(cov2.unusedKeys.includes('extra_unused_key'), JSON.stringify(cov2));
+  assert.ok(cov2.unusedTopics.includes('extra_unused_topic'), JSON.stringify(cov2));
+  assert.ok(okRes.sim.warnings.some((w) => w.startsWith('[sim-unused]') && w.includes('extra_unused_key')));
+  assert.ok(!okRes.sim.warnings.some((w) => w.startsWith('[sim-missing]')));
+  const tree2 = readTree(okRes.treePath).root;
+  assert.equal(findByName(tree2, 'lbl_tag')?.text, 'SIM');
+  assert.equal(findByName(tree2, 'lbl_temp')?.text, '24.2C');
+
+  // Baked scene records budgets.strictSim = true and replays inheriting it.
+  const bakedOk = loadScene(okRes.savedScene.path);
+  assert.equal(bakedOk.budgets.strictSim, true);
+  const replayOk = runCli([
+    'replay', 'm26-strict-ok-scene',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'm26-strict-ok-replay'),
+    '--verify',
+    '--json',
+  ]);
+  assert.equal(replayOk.status, 0, `strict ok replay failed:\n${replayOk.stdout}\n${replayOk.stderr}`);
+  const rOk = replayOk.json();
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.verifyOk, true);
+  assert.equal(rOk.strictSimOk, true);
+
+  // 3. Offline replay --strict-sim of the baked missing scene still detects missing.
+  const replayStrict = runCli([
+    'replay', 'm26-missing-scene',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'm26-missing-replay-strict'),
+    '--strict-sim',
+    '--json',
+  ]);
+  assert.equal(replayStrict.status, 1, `replay strict missing exit: ${replayStrict.stdout}\n${replayStrict.stderr}`);
+  const rs = replayStrict.json();
+  assert.equal(rs.ok, false);
+  assert.equal(rs.stage, 'strict-sim');
+  assert.equal(rs.error.stage, 'strict-sim');
+  assert.equal(rs.strictSimOk, false);
+  assert.ok(rs.error.missingKeys.includes('tag'));
+  assert.ok(rs.sim?.coverage?.missingKeys?.includes('tag'), JSON.stringify(rs.sim));
+
+  // Replaying the same baked scene without --strict-sim stays ok with diagnostics.
+  const replayDefault = runCli([
+    'replay', 'm26-missing-scene',
+    '--project', fx.projectDir,
+    '--out', path.join(fx.outDir, 'm26-missing-replay-default'),
+    '--json',
+  ]);
+  assert.equal(replayDefault.status, 0, `replay default failed:\n${replayDefault.stdout}\n${replayDefault.stderr}`);
+  const rd = replayDefault.json();
+  assert.equal(rd.ok, true);
+  assert.ok(rd.meta.sim.coverage.missingKeys.includes('tag'));
+  assert.ok(rd.meta.sim.coverage.unusedKeys.includes('temprature'));
+
+  // 4. Python thin SDK real run against examples/demo-sensor (no manual PYTHONPATH).
+  const python = findPythonCmd();
+  if (python) {
+    const demoProject = path.join(simDir, 'demo-project');
+    fs.cpSync(path.join(repoRoot, 'examples', 'demo-sensor', 'components'), path.join(demoProject, 'components'), { recursive: true });
+    fs.mkdirSync(path.join(demoProject, 'main'), { recursive: true });
+    fs.writeFileSync(path.join(demoProject, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.16)\nproject(demo_sensor_fixture)\n', 'utf8');
+    fs.writeFileSync(path.join(demoProject, 'main', 'app_main.c'), '#include "ui.h"\nvoid app_main(void) { ui_start(NULL); }\n', 'utf8');
+    fs.copyFileSync(path.join(repoRoot, 'test', 'fixtures', 'sim-queue', 'sdkconfig'), path.join(demoProject, 'sdkconfig'));
+    fs.writeFileSync(path.join(demoProject, 'lvglui.json'), `${JSON.stringify({
+      schema: 1,
+      idfPath: fx.idfDir,
+      lvglDir: fx.lvglDir,
+      uiDir: 'components/app_ui',
+      entry: 'ui_start',
+      display: { width: 240, height: 320, colorDepth: 16 },
+      build: { dir: '.lvglui/build' },
+      font: { mode: 'off' },
+    }, null, 2)}\n`, 'utf8');
+
+    const pyRun = runCli([
+      'render',
+      '--project', demoProject,
+      '--out', path.join(simDir, 'demo-out'),
+      '--sim', `${python} -u examples/demo-sensor/sim_sensor.py`,
+      '--sim-duration', '1000',
+      '--tick-ms', '20',
+      '--strict-sim',
+      '--json',
+    ]);
+    assert.equal(pyRun.status, 0, `demo-sensor python sim failed:\n${pyRun.stdout}\n${pyRun.stderr}`);
+    const pyRes = pyRun.json();
+    assert.equal(pyRes.ok, true);
+    assert.equal(pyRes.strictSimOk, true);
+    assert.deepEqual(pyRes.meta.sim.coverage.missingKeys, []);
+    assert.deepEqual(pyRes.meta.sim.coverage.unusedKeys, []);
+    assert.deepEqual(pyRes.meta.sim.coverage.missingTopics, []);
+    assert.deepEqual(pyRes.meta.sim.coverage.unusedTopics, []);
+    const pyTree = readTree(pyRes.treePath).root;
+    assert.match(findByName(pyTree, 'lbl_temp')?.text ?? '', /^-?\d+\.\d °C$/);
+    assert.notEqual(findByName(pyTree, 'lbl_temp')?.text, '23.8 °C');
+    assert.match(findByName(pyTree, 'lbl_lux')?.text ?? '', /^\d+ lx$/);
+    assert.notEqual(findByName(pyTree, 'lbl_lux')?.text, '420 lx');
+    assert.ok(['OK', 'WARM'].includes(findByName(pyTree, 'lbl_status')?.text ?? ''));
+    assert.match(findByName(pyTree, 'lbl_pulse')?.text ?? '', /^脉搏 \d+ · \d+$/);
+
+    // Node example stays in sync with the ui_port keys under --strict-sim.
+    const nodeRun = runCli([
+      'render',
+      '--project', demoProject,
+      '--out', path.join(simDir, 'demo-node-out'),
+      '--sim', `"${process.execPath}" "${path.join(repoRoot, 'examples', 'demo-sensor', 'sim_sensor.mjs')}"`,
+      '--sim-duration', '1000',
+      '--tick-ms', '20',
+      '--strict-sim',
+      '--json',
+    ]);
+    assert.equal(nodeRun.status, 0, `demo-sensor node sim failed:\n${nodeRun.stdout}\n${nodeRun.stderr}`);
+    const nodeRes = nodeRun.json();
+    assert.equal(nodeRes.ok, true);
+    assert.deepEqual(nodeRes.meta.sim.coverage.missingKeys, []);
+    assert.deepEqual(nodeRes.meta.sim.coverage.unusedKeys, []);
+    assert.deepEqual(nodeRes.meta.sim.coverage.unusedTopics, []);
+  } else {
+    t.diagnostic('python/python3 not available; skipping demo-sensor Python thin SDK run');
   }
 });

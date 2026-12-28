@@ -736,6 +736,8 @@ int main(int argc, char ** argv)
     }
     if(pages_path) return list_pages(pages_path);
 
+    ui_mock_coverage_reset();
+
     if(page >= 0 && ui_set_page(page) != 0) {
         fprintf(stderr, "unknown page %d (no ui_page_* contract, or index out of range)\n", page);
         return 3;
@@ -901,7 +903,8 @@ int main(int argc, char ** argv)
                 ok = 1;
                 break;
             case STEP_MOCK_CLEAR:
-                ui_mock_clear();
+                /* Keep accumulated simulation coverage across mid-timeline clears. */
+                ui_mock_clear_keep_coverage();
                 tick_advance(MOCK_SETTLE_MS);
                 ok = 1;
                 break;
@@ -944,6 +947,7 @@ int main(int argc, char ** argv)
         printf("sim events=%zu set=%zu push=%zu dropped=%u remaining=%d\n",
                ev_count, set_ops, push_ops,
                (unsigned)ui_mock_msg_dropped(), ui_mock_msg_count());
+        ui_mock_dump_coverage_json(stdout);
     }
     ui_set_advance_fn(NULL);
     ui_sim_clear();

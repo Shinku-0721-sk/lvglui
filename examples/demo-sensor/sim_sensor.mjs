@@ -3,7 +3,7 @@
 // Run together with headless rendering:
 //   node cli/lvglui.mjs render --project <dir> \
 //     --sim "node examples/demo-sensor/sim_sensor.mjs" \
-//     --sim-duration 2000 --tick-ms 16
+//     --sim-duration 2000 --tick-ms 16 --strict-sim
 //
 // Demonstrates the active `for`-loop protocol:
 //   - `set`: incremental KV updates (updates only the specified keys)
@@ -28,12 +28,12 @@ let seq = 0;
 while (t < durationMs) {
   seq += 1;
   const temp = Number((22.0 + Math.sin((seq + seed) * 0.6) * 4.5).toFixed(1));
-  const hum = Number((48.0 + Math.cos(seq * 0.4) * 6.0).toFixed(1));
+  const lux = 320 + (seq % 5) * 40;
+  const status = temp < 26.0 ? 'OK' : 'WARM';
   emit({
-    set: { temp, hum, online: true },
+    set: { temp, lux, status },
     push: [
       { topic: 'pulse', value: 70 + (seq % 12) },
-      { topic: 'log', value: `sample#${seq}@${t}ms` },
     ],
     wait: stepMs,
   });

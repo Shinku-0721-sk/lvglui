@@ -46,6 +46,157 @@ static int s_q_tail = 0;
 static int s_q_count = 0;
 static uint32_t s_q_dropped = 0;
 
+/* ---- runtime access coverage tracking (fixed capacity, zero heap) -------- */
+#define UI_MOCK_COV_STR_MAX 64
+
+typedef struct {
+    char items[UI_MOCK_COV_CAP][UI_MOCK_COV_STR_MAX + 1];
+    int count;
+} cov_set_t;
+
+static cov_set_t s_accessed_keys;
+static cov_set_t s_defined_keys;
+static cov_set_t s_sim_defined_keys;
+static cov_set_t s_sim_defined_topics;
+static cov_set_t s_accessed_topics;
+static cov_set_t s_consumed_topics;
+
+void ui_mock_coverage_reset(void)
+{
+    memset(&s_accessed_keys, 0, sizeof(s_accessed_keys));
+    memset(&s_defined_keys, 0, sizeof(s_defined_keys));
+    memset(&s_sim_defined_keys, 0, sizeof(s_sim_defined_keys));
+    memset(&s_sim_defined_topics, 0, sizeof(s_sim_defined_topics));
+    memset(&s_accessed_topics, 0, sizeof(s_accessed_topics));
+    memset(&s_consumed_topics, 0, sizeof(s_consumed_topics));
+}
+
+static int cov_set_contains(const cov_set_t * set, const char * value)
+{
+    if(!set || !value) return 0;
+    for(int i = 0; i < set->count; i++) {
+        if(strcmp(set->items[i], value) == 0) return 1;
+    }
+    return 0;
+}
+
+static void cov_set_append(cov_set_t * set, const char * value)
+{
+    if(!set || !value) return;
+    if(set->count >= UI_MOCK_COV_CAP) return; /* silently drop on overflow */
+    size_t len = strlen(value);
+    if(len > UI_MOCK_COV_STR_MAX) len = UI_MOCK_COV_STR_MAX;
+    memcpy(set->items[set->count], value, len);
+    set->items[set->count][len] = '\0';
+    set->count++;
+}
+
+static void cov_set_add(cov_set_t * set, const char * value)
+{
+    if(!set || !value || !value[0]) return;
+    char norm[UI_MOCK_COV_STR_MAX + 1];
+    size_t len = strlen(value);
+    if(len > UI_MOCK_COV_STR_MAX) len = UI_MOCK_COV_STR_MAX;
+    memcpy(norm, value, len);
+    norm[len] = '\0';
+    if(cov_set_contains(set, norm)) return;
+    cov_set_append(set, norm);
+}
+
+static int cov_cmp_str(const void * a, const void * b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static void cov_derive_missing(const cov_set_t * accessed, const cov_set_t * defined, cov_set_t * out)
+{
+    memset(out, 0, sizeof(*out));
+    for(int i = 0; i < accessed->count; i++) {
+        if(!cov_set_contains(defined, accessed->items[i])) cov_set_append(out, accessed->items[i]);
+    }
+    if(out->count > 1) {
+        qsort(out->items, (size_t)out->count, sizeof(out->items[0]), cov_cmp_str);
+    }
+}
+
+static void cov_write_json_string(FILE * out, const char * s)
+{
+    fputc('"', out);
+    if(s) {
+        for(const unsigned char * p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            switch(c) {
+                case '"':  fputs("\\\"", out); break;
+                case '\\': fputs("\\\\", out); break;
+                case '\n': fputs("\\n", out); break;
+                case '\r': fputs("\\r", out); break;
+                case '\t': fputs("\\t", out); break;
+                default:
+                    if(c < 0x20u) fprintf(out, "\\u%04x", (unsigned int)c);
+                    else fputc((int)c, out);
+                    break;
+            }
+        }
+    }
+    fputc('"', out);
+}
+
+static void cov_write_json_array(FILE * out, const cov_set_t * set)
+{
+    fputc('[', out);
+    for(int i = 0; i < set->count; i++) {
+        if(i > 0) fputc(',', out);
+        cov_write_json_string(out, set->items[i]);
+    }
+    fputc(']', out);
+}
+
+void ui_mock_dump_coverage_json(FILE * out)
+{
+    if(!out) return;
+    cov_set_t missing_keys;
+    cov_set_t unused_keys;
+    cov_set_t missing_topics;
+    cov_set_t unused_topics;
+
+    cov_derive_missing(&s_accessed_keys, &s_defined_keys, &missing_keys);
+    cov_derive_missing(&s_sim_defined_keys, &s_accessed_keys, &unused_keys);
+    cov_derive_missing(&s_accessed_topics, &s_sim_defined_topics, &missing_topics);
+
+    memset(&unused_topics, 0, sizeof(unused_topics));
+    for(int i = 0; i < s_sim_defined_topics.count; i++) {
+        const char * topic = s_sim_defined_topics.items[i];
+        if(!cov_set_contains(&s_accessed_topics, topic) && !cov_set_contains(&s_consumed_topics, topic)) {
+            cov_set_append(&unused_topics, topic);
+        }
+    }
+    if(unused_topics.count > 1) {
+        qsort(unused_topics.items, (size_t)unused_topics.count, sizeof(unused_topics.items[0]), cov_cmp_str);
+    }
+
+    /* Sort the directly-reported sets in place for deterministic output. */
+    if(s_accessed_keys.count > 1) {
+        qsort(s_accessed_keys.items, (size_t)s_accessed_keys.count, sizeof(s_accessed_keys.items[0]), cov_cmp_str);
+    }
+    if(s_accessed_topics.count > 1) {
+        qsort(s_accessed_topics.items, (size_t)s_accessed_topics.count, sizeof(s_accessed_topics.items[0]), cov_cmp_str);
+    }
+
+    fputs("sim_cov {\"accessedKeys\":", out);
+    cov_write_json_array(out, &s_accessed_keys);
+    fputs(",\"missingKeys\":", out);
+    cov_write_json_array(out, &missing_keys);
+    fputs(",\"unusedKeys\":", out);
+    cov_write_json_array(out, &unused_keys);
+    fputs(",\"accessedTopics\":", out);
+    cov_write_json_array(out, &s_accessed_topics);
+    fputs(",\"missingTopics\":", out);
+    cov_write_json_array(out, &missing_topics);
+    fputs(",\"unusedTopics\":", out);
+    cov_write_json_array(out, &unused_topics);
+    fputs("}\n", out);
+}
+
 void ui_mock_queue_clear(void)
 {
     memset(s_queue, 0, sizeof(s_queue));
@@ -55,11 +206,19 @@ void ui_mock_queue_clear(void)
     s_q_dropped = 0;
 }
 
+void ui_mock_clear_keep_coverage(void)
+{
+    memset(s_entries, 0, sizeof(s_entries));
+    s_count = 0;
+    ui_mock_queue_clear();
+}
+
 void ui_mock_clear(void)
 {
     memset(s_entries, 0, sizeof(s_entries));
     s_count = 0;
     ui_mock_queue_clear();
+    ui_mock_coverage_reset();
 }
 
 static const mock_entry_t * find_entry(const char * key)
@@ -475,6 +634,9 @@ commit:
         }
         s_count = next_count;
     }
+    for(int i = 0; i < next_count; i++) {
+        cov_set_add(&s_defined_keys, next_entries[i].key);
+    }
     free(next_entries);
     free(buf);
     return 0;
@@ -507,6 +669,8 @@ int ui_mock_set_int(const char * key, int64_t v)
     slot->bool_val = v != 0 ? 1 : 0;
     snprintf(slot->str_val, sizeof(slot->str_val), "%lld", (long long)v);
     slot->str_val[UI_MOCK_MAX_STR] = '\0';
+    cov_set_add(&s_defined_keys, key);
+    cov_set_add(&s_sim_defined_keys, key);
     return 0;
 }
 
@@ -523,6 +687,8 @@ int ui_mock_set_double(const char * key, double v)
     slot->bool_val = v != 0.0 ? 1 : 0;
     snprintf(slot->str_val, sizeof(slot->str_val), "%.15g", v);
     slot->str_val[UI_MOCK_MAX_STR] = '\0';
+    cov_set_add(&s_defined_keys, key);
+    cov_set_add(&s_sim_defined_keys, key);
     return 0;
 }
 
@@ -538,6 +704,8 @@ int ui_mock_set_bool(const char * key, int v)
     slot->num_val = b ? 1.0 : 0.0;
     slot->bool_val = b;
     strcpy(slot->str_val, b ? "true" : "false");
+    cov_set_add(&s_defined_keys, key);
+    cov_set_add(&s_sim_defined_keys, key);
     return 0;
 }
 
@@ -553,16 +721,20 @@ int ui_mock_set_str(const char * key, const char * v)
     slot->num_val = 0.0;
     slot->bool_val = 0;
     copy_bounded_str(slot->str_val, sizeof(slot->str_val), v, UI_MOCK_MAX_STR);
+    cov_set_add(&s_defined_keys, key);
+    cov_set_add(&s_sim_defined_keys, key);
     return 0;
 }
 
 int lvglui_mock_has(const char * key)
 {
+    cov_set_add(&s_accessed_keys, key);
     return find_entry(key) != NULL ? 1 : 0;
 }
 
 double lvglui_mock_num(const char * key, double fallback)
 {
+    cov_set_add(&s_accessed_keys, key);
     const mock_entry_t * e = find_entry(key);
     if(!e) return fallback;
     if(e->type == MOCK_TYPE_NUM) return e->num_val;
@@ -577,6 +749,7 @@ double lvglui_mock_num(const char * key, double fallback)
 
 int lvglui_mock_bool(const char * key, int fallback)
 {
+    cov_set_add(&s_accessed_keys, key);
     const mock_entry_t * e = find_entry(key);
     if(!e) return fallback;
     if(e->type == MOCK_TYPE_BOOL) return e->bool_val ? 1 : 0;
@@ -588,6 +761,7 @@ int lvglui_mock_bool(const char * key, int fallback)
 
 const char * lvglui_mock_str(const char * key, const char * fallback)
 {
+    cov_set_add(&s_accessed_keys, key);
     const mock_entry_t * e = find_entry(key);
     if(!e) return fallback;
     return e->str_val;
@@ -600,6 +774,7 @@ int ui_mock_has(const char * key)
 
 int64_t ui_mock_get_int(const char * key, int64_t fallback)
 {
+    cov_set_add(&s_accessed_keys, key);
     const mock_entry_t * e = find_entry(key);
     if(!e) return fallback;
     if(e->type == MOCK_TYPE_NUM) {
@@ -655,6 +830,7 @@ static void push_msg_commit(const ui_mock_msg_t * msg)
     s_queue[s_q_tail] = *msg;
     s_q_tail = (s_q_tail + 1) % UI_MOCK_QUEUE_CAP;
     s_q_count++;
+    cov_set_add(&s_sim_defined_topics, msg->topic);
 }
 
 int ui_mock_push_int(uint32_t time_ms, const char * topic, int64_t v)
@@ -712,6 +888,7 @@ int ui_mock_pop_msg(ui_mock_msg_t * out)
 {
     if(!out || s_q_count <= 0) return 0;
     *out = s_queue[s_q_head];
+    cov_set_add(&s_consumed_topics, out->topic);
     s_queue[s_q_head].topic[0] = '\0';
     s_queue[s_q_head].s_val[0] = '\0';
     s_q_head = (s_q_head + 1) % UI_MOCK_QUEUE_CAP;
@@ -721,6 +898,7 @@ int ui_mock_pop_msg(ui_mock_msg_t * out)
 
 int ui_mock_pop_msg_by_topic(const char * topic, ui_mock_msg_t * out)
 {
+    if(topic && topic[0]) cov_set_add(&s_accessed_topics, topic);
     if(!topic || !topic[0] || !out || s_q_count <= 0) return 0;
     int match_offset = -1;
     for(int i = 0; i < s_q_count; i++) {
@@ -733,6 +911,7 @@ int ui_mock_pop_msg_by_topic(const char * topic, ui_mock_msg_t * out)
     if(match_offset < 0) return 0;
     int match_idx = (s_q_head + match_offset) % UI_MOCK_QUEUE_CAP;
     *out = s_queue[match_idx];
+    cov_set_add(&s_consumed_topics, out->topic);
     for(int i = match_offset; i < s_q_count - 1; i++) {
         int dst = (s_q_head + i) % UI_MOCK_QUEUE_CAP;
         int src = (s_q_head + i + 1) % UI_MOCK_QUEUE_CAP;

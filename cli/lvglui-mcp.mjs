@@ -460,6 +460,10 @@ const TOOLS = [
           maximum: MAX_TICK_MS,
           description: `可选：虚拟时钟帧步长（${MIN_TICK_MS}..${MAX_TICK_MS} ms，默认 33）`,
         },
+        strictSim: {
+          type: 'boolean',
+          description: '可选：严格仿真覆盖门禁。UI 读取但模拟未提供的 key/topic（missing）判定失败（isError=true，stage="strict-sim"）；仅多发未使用的 key/topic（unused）仍通过并告警。需要配合 simCommand 使用',
+        },
         saveScene: {
           type: 'string',
           minLength: 1,
@@ -561,6 +565,10 @@ const TOOLS = [
           description: 'LVGL 堆使用率上限（1-100）',
         },
         verify: { type: 'boolean', description: '严格校验指纹匹配时的像素 SHA-256、虚拟时间、断言与堆预算' },
+        strictSim: {
+          type: 'boolean',
+          description: '可选：严格仿真覆盖门禁。重放含 simTrace 的剧本时，UI 读取但模拟未提供的 key/topic（missing）判定失败；仅未使用的 key/topic（unused）仍通过并告警',
+        },
         saveAs: { type: 'string', minLength: 1, description: '可选：将本次重放/分叉结果保存为新剧本' },
         includeImage: { type: 'boolean', description: '是否附带 base64 PNG 图片块（默认 true）' },
         treeMode: { type: 'string', enum: TREE_MODES, description: '控件树返回模式（默认 compact）' },
@@ -714,6 +722,7 @@ export function renderToolOptions(args = {}) {
     simDurationMs: args.simDurationMs,
     simTimeoutMs: args.simTimeoutMs,
     tickMs: args.tickMs,
+    strictSim: args.strictSim,
   };
 }
 
@@ -898,6 +907,12 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         return errorResult(`tickMs 必须是 ${MIN_TICK_MS}..${MAX_TICK_MS} 的整数`);
       }
     }
+    if (args.strictSim !== undefined && typeof args.strictSim !== 'boolean') {
+      return errorResult('strictSim 必须是 boolean（true 或 false）');
+    }
+    if (args.strictSim === true && args.simCommand === undefined) {
+      return errorResult('strictSim 必须配合 simCommand 使用');
+    }
     if (args.expect !== undefined) {
       const stepCount = Array.isArray(args.gestures)
         ? args.gestures.length
@@ -936,7 +951,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     const r = await renderProjectAsync(ctx, renderToolOptions(args));
     if (!r.ok) {
       let failedSavedScene;
-      if (prevalidatedSaveOnFailPath && (r.error?.stage === 'shot' || r.error?.stage === 'taps')) {
+      if (prevalidatedSaveOnFailPath && (r.error?.stage === 'shot' || r.error?.stage === 'taps' || r.error?.stage === 'strict-sim')) {
         try {
           const failure = { stage: r.error.stage, message: r.error.message ?? 'render failed' };
           const rawSteps = args.gestures ?? (args.taps ?? []).map((t) => ({ type: 'tap', ...t }));
@@ -956,6 +971,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
             steps: rawSteps,
             maxHeapPct: args.maxHeapPct,
             expect: args.expect,
+            strictSim: args.strictSim === true,
             failure,
           });
           saveScene(prevalidatedSaveOnFailPath, sceneObj);
@@ -981,6 +997,11 @@ export async function callTool(name, args = {}, serverOptions = {}) {
           holder: r.error?.holder ?? null,
           diagnostics: r.diagnostics,
           buildLog: r.error?.buildLog ?? r.buildLog ?? null,
+          ...(r.meta?.sim ? { sim: r.meta.sim } : {}),
+          ...(r.simWarnings ? { simWarnings: r.simWarnings } : {}),
+          ...(r.strictSimOk !== undefined ? { strictSimOk: r.strictSimOk } : {}),
+          ...(r.error?.missingKeys ? { missingKeys: r.error.missingKeys } : {}),
+          ...(r.error?.missingTopics ? { missingTopics: r.error.missingTopics } : {}),
           ...(failedSavedScene ? { savedScene: failedSavedScene } : {}),
           problems: ctx.problems,
         },
@@ -1035,6 +1056,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
           steps: rawSteps,
           maxHeapPct: args.maxHeapPct,
           expect: args.expect,
+          strictSim: args.strictSim === true,
           failure,
         });
         saveScene(savePath, sceneObj);
@@ -1071,6 +1093,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       memory: r.meta?.memory ?? null,
       budget: r.meta?.budget ?? null,
       meta: r.meta,
+      ...(r.meta?.sim ? { sim: r.meta.sim } : {}),
+      ...(r.simWarnings ? { simWarnings: r.simWarnings } : {}),
+      ...(r.strictSimOk !== undefined ? { strictSimOk: r.strictSimOk } : {}),
       ...treeField,
       diagnostics: r.diagnostics,
     };
@@ -1166,6 +1191,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     if (args.verify !== undefined && typeof args.verify !== 'boolean') {
       return errorResult('verify 必须是 boolean');
     }
+    if (args.strictSim !== undefined && typeof args.strictSim !== 'boolean') {
+      return errorResult('strictSim 必须是 boolean（true 或 false）');
+    }
     if (args.noBuild !== undefined && typeof args.noBuild !== 'boolean') {
       return errorResult('noBuild 必须是 boolean');
     }
@@ -1206,8 +1234,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         || args.expect !== undefined || args.maxHeapPct !== undefined
         || args.noBuild !== undefined || args.width !== undefined
         || args.height !== undefined || args.shape !== undefined
-        || args.includeImage !== undefined || args.treeMode !== undefined) {
-        return errorResult('list: true 不能与 scene / toStep / branchSteps / branchMock / saveAs / verify / expect / maxHeapPct / noBuild / width / height / shape / includeImage / treeMode 同时传入');
+        || args.includeImage !== undefined || args.treeMode !== undefined
+        || args.strictSim !== undefined) {
+        return errorResult('list: true 不能与 scene / toStep / branchSteps / branchMock / saveAs / verify / strictSim / expect / maxHeapPct / noBuild / width / height / shape / includeImage / treeMode 同时传入');
       }
       const ctx = load(project, true, args);
       if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
@@ -1253,6 +1282,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
         expect: args.expect,
         maxHeapPct: args.maxHeapPct,
         verify: args.verify === true,
+        strictSim: args.strictSim,
         saveAs: args.saveAs,
         width: args.width,
         height: args.height,
@@ -1271,6 +1301,11 @@ export async function callTool(name, args = {}, serverOptions = {}) {
           message: res.error?.message ?? 'replay render failed',
           scenePath: res.scenePath,
           diagnostics: res.diagnostics,
+          ...(res.strictSimOk !== undefined ? { strictSimOk: res.strictSimOk } : {}),
+          ...(res.error?.missingKeys ? { missingKeys: res.error.missingKeys } : {}),
+          ...(res.error?.missingTopics ? { missingTopics: res.error.missingTopics } : {}),
+          ...(res.render?.meta?.sim ? { sim: res.render.meta.sim } : {}),
+          ...(res.render?.simWarnings ? { simWarnings: res.render.simWarnings } : {}),
         },
         true,
       );
@@ -1291,12 +1326,15 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     const payload = {
       ok,
       verifyOk: res.verifyOk,
+      ...(res.strictSimOk !== undefined ? { strictSimOk: res.strictSimOk } : {}),
       ...(ok ? {} : { message: (res.replay.verifyReasons ?? []).join('; ') }),
       replay: res.replay,
       pngPath: r.pngPath,
       treePath: r.treePath,
       metaPath: r.metaPath,
       meta: r.meta,
+      ...(r.meta?.sim ? { sim: r.meta.sim } : {}),
+      ...(r.simWarnings ? { simWarnings: r.simWarnings } : {}),
       ...(r.interaction ? { interaction: r.interaction } : {}),
       ...(r.interaction?.stepDiffs ? { stepDiffs: r.interaction.stepDiffs } : {}),
       ...(res.assertions ? { assertions: res.assertions } : {}),

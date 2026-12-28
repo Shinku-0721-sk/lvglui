@@ -10,20 +10,28 @@ A 240×320 LVGL 9.6 page used for the README screenshot.
 - example avatar image (RGB565 C array), two-column metric cards, status badge
 - Chinese labels rendered from a project font subset
 - entry point `ui_start(parent)` that fits both the previewer and firmware
+- a lightweight 50 ms `lv_timer` that refreshes temperature, illuminance, status, and pulse readings through `ui_port_*`
 
 ## Use it in a project
 
-Copy `components/app_ui` into your project, then copy `lvglui.example.json` to the
-project root as `lvglui.json`:
+Copy `components/app_ui` and `components/ui_port` into your project, then copy
+`lvglui.example.json` to the project root as `lvglui.json`:
 
 ```bash
 cp -r examples/demo-sensor/components/app_ui ./components/app_ui
+cp -r examples/demo-sensor/components/ui_port ./components/ui_port
 cp examples/demo-sensor/lvglui.example.json ./lvglui.json
 ```
 
 If your LVGL component is managed as `lvgl__lvgl`, change the `REQUIRES` line in
 `components/app_ui/CMakeLists.txt` accordingly, or let `lvglui init` generate the
-component first and copy the three source files into it.
+component first and copy the source files into it.
+
+`components/ui_port/ui_port_impl.c` holds the firmware defaults; replace them
+with real sensor/BSP reads (`ui_port_get_temp`, `ui_port_get_lux`,
+`ui_port_get_status`, `ui_port_pop_pulse`). On the PC host,
+`components/app_ui/src/ui_port_stub.c` reads `ui_mock_*` values via `ui_mock.h`,
+so `--mock` and `--sim` work with zero rebuilds.
 
 Generate the Chinese font subset:
 
@@ -35,23 +43,48 @@ lvglui render
 The preview uses the same subset as the firmware. Without `font add`, English and
 digits still render; Chinese labels fall back to the project's LVGL fonts.
 
-## Virtual-clock sensor simulation (`sim_sensor.mjs`)
+## Virtual-clock sensor simulation (`sim_sensor.py` / `sim_sensor.mjs`)
 
-`sim_sensor.mjs` is a zero-dependency Node.js simulator using the
-`lvglui-sim-v1` lockstep protocol (`set` incremental KV updates, `push` FIFO
-ring-buffer messages, and `wait` virtual-clock advances):
+Both examples drive the `lvglui-sim-v1` lockstep protocol (`set` incremental KV
+updates, `push` FIFO ring-buffer messages, and `wait` virtual-clock advances).
+No installation is needed: when `--sim` launches a simulator process, LVGLUI
+automatically appends `sdk/python` to `PYTHONPATH` (keeping any user paths
+first) and exports `LVGLUI_SDK_DIR` / `LVGLUI_SDK_NODE`.
+
+Run with the zero-install Python thin SDK (`from lvglui_sim import send, push, wait`):
+
+```bash
+lvglui render --project . \
+  --sim "python -u examples/demo-sensor/sim_sensor.py" \
+  --sim-duration 2000 --tick-ms 16 --strict-sim
+```
+
+Run with the zero-dependency Node example:
 
 ```bash
 lvglui render --project . \
   --sim "node examples/demo-sensor/sim_sensor.mjs" \
-  --sim-duration 2000 --tick-ms 16
+  --sim-duration 2000 --tick-ms 16 --strict-sim
 ```
+
+Node scripts can also use the thin SDK directly through the injected path:
+
+```js
+const { send, push, wait, durationMs } = await import(process.env.LVGLUI_SDK_NODE);
+```
+
+`--strict-sim` reads `meta.sim.coverage` (from the host's `sim_cov {...}` line):
+if the UI reads a key or topic the simulator never supplied (`missingKeys` /
+`missingTopics`) the run fails with `stage: "strict-sim"` and exit code `1`;
+extra keys/topics the UI never uses (`unusedKeys` / `unusedTopics`) only raise
+`[sim-unused]` warnings and still pass. The same diagnostics are stored in
+`sim.warnings` and visible in the CLI text output / MCP `sim` payload.
 
 Run live in the Windows preview window with loop playback:
 
 ```bash
 lvglui preview --project . \
-  --sim "node examples/demo-sensor/sim_sensor.mjs" \
+  --sim "python -u examples/demo-sensor/sim_sensor.py" \
   --sim-loop
 ```
 
@@ -71,6 +104,11 @@ Live simulation playback hotkeys inside `preview.exe`:
 - `include/demo_page.h` — demo page constructor
 - `include/demo_avatar.h` — example RGB565 avatar image declaration
 - `src/ui.c` — entry point, returns the root object
-- `src/demo_page.c` — the page layout and styles
+- `src/demo_page.c` — the page layout, styles, and 50 ms sensor refresh timer
 - `src/demo_avatar.c` — example RGB565 avatar image data
-- `sim_sensor.mjs` — standalone virtual-clock sensor simulator example
+- `src/ui_port_stub.c` — PC host `ui_port_*` implementation backed by `ui_mock.h` (`temp`, `lux`, `status`, `pulse`)
+- `components/ui_port/CMakeLists.txt` — standalone `ui_port` component registration
+- `components/ui_port/include/ui_port.h` — `ui_port_*` getters, pulse consumer, and `ui_port_msg_t`
+- `components/ui_port/ui_port_impl.c` — firmware defaults with TODO markers for real sensors
+- `sim_sensor.py` — zero-install Python thin SDK simulator (`from lvglui_sim import send, push, wait`)
+- `sim_sensor.mjs` — standalone zero-dependency Node.js simulator example

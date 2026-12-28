@@ -649,6 +649,14 @@ function validateSceneObject(obj, sourceLabel = 'scene') {
   if (obj.setup.framesExplicit !== undefined && typeof obj.setup.framesExplicit !== 'boolean') {
     throw new Error(`${sourceLabel}: setup.framesExplicit 必须是 boolean`);
   }
+  if (obj.budgets !== undefined && obj.budgets !== null) {
+    if (!isPlainObject(obj.budgets)) {
+      throw new Error(`${sourceLabel}: budgets 必须是对象`);
+    }
+    if (obj.budgets.strictSim !== undefined && typeof obj.budgets.strictSim !== 'boolean') {
+      throw new Error(`${sourceLabel}: budgets.strictSim 必须是 boolean`);
+    }
+  }
   if (obj.simTrace !== undefined && obj.simTrace !== null) {
     validateSimTrace(obj.simTrace);
   }
@@ -844,6 +852,9 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
   if (Array.isArray(options.expect) && options.expect.length > 0) {
     budgets.expect = options.expect;
   }
+  if (options.strictSim === true) {
+    budgets.strictSim = true;
+  }
 
   const resolvedPage = options.page !== undefined ? options.page : (meta.page ?? null);
   const resolvedScroll = meta.scroll?.spec ?? options.scroll ?? null;
@@ -978,6 +989,19 @@ export function replayScene(ctx, opts = {}) {
     ? opts.maxHeapPct
     : (scene.budgets?.maxHeapPct ?? undefined);
 
+  let effectiveStrictSim;
+  if (opts.strictSim !== undefined && opts.strictSim !== null) {
+    if (typeof opts.strictSim !== 'boolean') {
+      throw new Error('strictSim 必须是 boolean');
+    }
+    effectiveStrictSim = opts.strictSim;
+  } else {
+    effectiveStrictSim = scene.budgets?.strictSim === true;
+  }
+  if (effectiveStrictSim && !scene.simTrace) {
+    throw new Error('strictSim 需要剧本包含 simTrace（该剧本未烘焙模拟事件流）');
+  }
+
   // Page: only pass page when the saved scene explicitly recorded one.
   // If the scene requires a page but the project lost ui_page_* support, fail
   // loudly instead of silently falling back to the single-entry path.
@@ -1039,13 +1063,17 @@ export function replayScene(ctx, opts = {}) {
     ...(effectiveSimDurationMs !== undefined && effectiveSimDurationMs !== null ? { simDurationMs: effectiveSimDurationMs } : {}),
     ...(simInitMs !== undefined ? { simInitMs } : {}),
     ...(effectiveSimTrace ? { simTrace: effectiveSimTrace } : {}),
+    ...(effectiveStrictSim ? { strictSim: true } : {}),
     ...(effectiveSteps.length > 0 ? { gestures: effectiveSteps } : {}),
   };
 
   const renderRes = renderProject(effectiveCtx, renderOpts);
   if (!renderRes.ok) {
+    const strictSimFailed = renderRes.error?.stage === 'strict-sim';
     return {
       ok: false,
+      ...(effectiveStrictSim ? { strictSimOk: strictSimFailed ? false : null } : {}),
+      ...(effectiveStrictSim ? { verifyOk: false } : {}),
       scenePath,
       sceneName: scene.name ?? sceneNameFromPath(scenePath),
       render: renderRes,
@@ -1133,8 +1161,12 @@ export function replayScene(ctx, opts = {}) {
     if (budgetExceeded) {
       verifyReasons.push(`堆预算超限 (${actualHeap?.usedPct}% > ${renderRes.budget?.heapPct}%)`);
     }
+    if (effectiveStrictSim && renderRes.strictSimOk === false) {
+      verifyReasons.push(`严格模拟覆盖检查失败 (${renderRes.error?.message ?? 'missing sim keys/topics'})`);
+    }
   }
-  const verifyOk = verify ? verifyReasons.length === 0 : null;
+  const strictSimOk = effectiveStrictSim ? renderRes.strictSimOk !== false : null;
+  const verifyOk = verify ? verifyReasons.length === 0 && (!effectiveStrictSim || strictSimOk === true) : null;
 
   let savedAs = null;
   let saveBlockedReason = null;
@@ -1173,6 +1205,7 @@ export function replayScene(ctx, opts = {}) {
         steps: effectiveSteps,
         maxHeapPct: effectiveMaxHeapPct,
         expect: effectiveExpect,
+        strictSim: effectiveStrictSim,
         failure,
         parent,
       });
@@ -1209,6 +1242,7 @@ export function replayScene(ctx, opts = {}) {
     heapDelta,
     verify,
     verifyOk,
+    ...(effectiveStrictSim ? { strictSimOk } : {}),
     ...(verifyReasons.length > 0 ? { verifyReasons } : {}),
     ...(savedAs ? { savedAs } : {}),
     ...(saveBlockedReason ? { saveBlockedReason } : {}),
@@ -1217,6 +1251,7 @@ export function replayScene(ctx, opts = {}) {
   return {
     ok: true,
     verifyOk,
+    ...(effectiveStrictSim ? { strictSimOk } : {}),
     replay,
     render: renderRes,
     assertions,

@@ -491,6 +491,53 @@ export function simInfo(stdout) {
   };
 }
 
+// Parse the trailing `sim_cov {...}` coverage line printed by shot.exe when
+// --sim-trace is active (reverse scan prevents spoofed UI printf lines).
+export function simCoverageInfo(stdout) {
+  const lines = String(stdout ?? '')
+    .split(/\r?\n/)
+    .map((value) => value.trim());
+  const line = [...lines].reverse().find((value) => value.startsWith('sim_cov '));
+  if (!line) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(line.slice('sim_cov '.length).trim());
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  const strings = (value) => (Array.isArray(value) ? value.filter((v) => typeof v === 'string') : []);
+  return {
+    accessedKeys: strings(parsed.accessedKeys),
+    missingKeys: strings(parsed.missingKeys),
+    unusedKeys: strings(parsed.unusedKeys),
+    accessedTopics: strings(parsed.accessedTopics),
+    missingTopics: strings(parsed.missingTopics),
+    unusedTopics: strings(parsed.unusedTopics),
+  };
+}
+
+// Human-readable `[sim-missing]` / `[sim-unused]` diagnostics for a coverage
+// report. Kept separate from tree diagnostics so existing `warnings` arrays
+// (and their tests) keep their exact shape.
+export function simCoverageWarnings(coverage) {
+  if (!coverage) return [];
+  const warnings = [];
+  if (coverage.missingKeys.length > 0 || coverage.missingTopics.length > 0) {
+    const parts = [];
+    if (coverage.missingKeys.length > 0) parts.push(`missing keys: ${coverage.missingKeys.join(', ')}`);
+    if (coverage.missingTopics.length > 0) parts.push(`missing topics: ${coverage.missingTopics.join(', ')}`);
+    warnings.push(`[sim-missing] ${parts.join('; ')}`);
+  }
+  if (coverage.unusedKeys.length > 0 || coverage.unusedTopics.length > 0) {
+    const parts = [];
+    if (coverage.unusedKeys.length > 0) parts.push(`unused keys: ${coverage.unusedKeys.join(', ')}`);
+    if (coverage.unusedTopics.length > 0) parts.push(`unused topics: ${coverage.unusedTopics.join(', ')}`);
+    warnings.push(`[sim-unused] ${parts.join('; ')}`);
+  }
+  return warnings;
+}
+
 // Ask shot.exe for the page list (one name per line, render order). The names
 // are runtime C strings, so this cannot come from a static scan.
 function listPages(shotPath, buildDir) {
@@ -821,6 +868,13 @@ export function renderProject(ctx, options = {}) {
   }
   if ((simTrace !== null || effectiveSimDurationMs !== null) && opts.allPages === true) {
     return fail('sim', 'sim / simTrace cannot be combined with --all-pages; render one page at a time');
+  }
+  if (opts.strictSim !== undefined && typeof opts.strictSim !== 'boolean') {
+    return fail('sim', 'strictSim must be a boolean');
+  }
+  const strictSim = opts.strictSim === true;
+  if (strictSim && simTrace === null) {
+    return fail('sim', 'strictSim requires sim or simTrace');
   }
   // Expose sim context immediately so save-on-fail preserves it even when
   // shot or taps stages fail.
@@ -1502,6 +1556,14 @@ export function renderProject(ctx, options = {}) {
 
   const memory = memInfo(shot.stdout);
   const sim = simInfo(shot.stdout);
+  const simCoverage = simCoverageInfo(shot.stdout);
+  const simWarnings = simCoverageWarnings(simCoverage);
+  const simReport = sim
+    ? {
+        ...sim,
+        ...(simCoverage ? { coverage: simCoverage, warnings: simWarnings } : {}),
+      }
+    : null;
   const reportedSeed = parseLabeledUint(shot.stdout, 'seed') ?? effectiveSeed;
   const reportedVt = parseLabeledUint(shot.stdout, 'vt');
   const budget = budgetPct === null
@@ -1526,7 +1588,7 @@ export function renderProject(ctx, options = {}) {
     ...(effectiveSimDurationMs !== null ? { simDurationMs: effectiveSimDurationMs } : {}),
     ...(simTrace !== null || effectiveSimDurationMs !== null ? { framesExplicit: hasExplicitFrames } : {}),
     ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
-    ...(sim ? { sim } : {}),
+    ...(simReport ? { sim: simReport } : {}),
     ...(pageIndex !== null ? { page: pageNames[pageIndex] } : {}),
     ...(scroll ? { scroll } : {}),
     ...(interaction ? { interaction } : {}),
@@ -1649,7 +1711,11 @@ export function renderProject(ctx, options = {}) {
     }
   }
 
-  return {
+  const strictMissing = strictSim && simCoverage !== null
+    && (simCoverage.missingKeys.length > 0 || simCoverage.missingTopics.length > 0);
+  const strictNoCoverage = strictSim && simCoverage === null;
+  const strictSimOk = strictSim ? !(strictMissing || strictNoCoverage) : undefined;
+  const finalResult = {
     ...result,
     ok: true,
     png,
@@ -1665,13 +1731,40 @@ export function renderProject(ctx, options = {}) {
     budget,
     font: fontReport,
     mock: mockData,
-    ...(sim ? { sim } : {}),
+    ...(simReport ? { sim: simReport } : {}),
     ...(simTrace ? { simTrace } : {}),
     ...(simMeta ? { simMeta } : {}),
+    ...(simWarnings.length > 0 ? { simWarnings } : {}),
+    ...(strictSim ? { strictSimOk } : {}),
     seed: reportedSeed,
     toolchain: activeToolchainKind,
     ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
   };
+  if (strictSim && !strictSimOk) {
+    const parts = [];
+    if (simCoverage && simCoverage.missingKeys.length > 0) {
+      parts.push(`missing keys: [${simCoverage.missingKeys.join(', ')}]`);
+    }
+    if (simCoverage && simCoverage.missingTopics.length > 0) {
+      parts.push(`missing topics: [${simCoverage.missingTopics.join(', ')}]`);
+    }
+    const message = strictNoCoverage
+      ? 'strict-sim failed: shot.exe did not report sim coverage (rebuild shot.exe)'
+      : `strict-sim failed: ${parts.join('; ')}`;
+    return {
+      ...finalResult,
+      ok: false,
+      error: {
+        stage: 'strict-sim',
+        message,
+        ...(simCoverage
+          ? { missingKeys: simCoverage.missingKeys, missingTopics: simCoverage.missingTopics }
+          : {}),
+        ...(simWarnings.length > 0 ? { warnings: simWarnings } : {}),
+      },
+    };
+  }
+  return finalResult;
 }
 
 /**

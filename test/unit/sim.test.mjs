@@ -8,9 +8,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 import {
   SIM_PROTOCOL,
+  SIM_SDK_DIR,
+  SIM_SDK_NODE_FILE,
+  SIM_SDK_PYTHON_DIR,
+  buildSimEnv,
   normalizeSimCommandArgv,
   parseSimCommand,
   runSimulator,
@@ -376,4 +382,266 @@ test('M24c P0-2: active mode allows final events and done:true after wait hits d
     assert.ok(ex.simTrace.events.length >= Math.ceil(dur / 250), `duration=${dur}: got ${ex.simTrace.events.length}`);
     assert.equal(ex.simTrace.protocol, SIM_PROTOCOL);
   }
+});
+
+test('M26a: buildSimEnv appends sdk/python to PYTHONPATH and injects SDK env vars', () => {
+  assert.equal(fs.existsSync(path.join(SIM_SDK_DIR, 'python', 'lvglui_sim.py')), true);
+  assert.equal(fs.existsSync(path.join(SIM_SDK_DIR, 'node', 'lvglui_sim.mjs')), true);
+  assert.equal(SIM_SDK_PYTHON_DIR, path.join(SIM_SDK_DIR, 'python'));
+  assert.equal(SIM_SDK_NODE_FILE, path.join(SIM_SDK_DIR, 'node', 'lvglui_sim.mjs'));
+
+  // No PYTHONPATH yet: injected fresh, plus SDK env vars.
+  const fresh = buildSimEnv({ Path: 'C:\\Windows' });
+  assert.equal(fresh.PYTHONPATH, SIM_SDK_PYTHON_DIR);
+  assert.equal(fresh.LVGLUI_SDK_DIR, SIM_SDK_DIR);
+  assert.equal(fresh.LVGLUI_SDK_NODE, SIM_SDK_NODE_FILE);
+
+  // Existing user path stays first; sdk/python appended at the end.
+  const custom = path.join(os.tmpdir(), 'custom-py-libs');
+  const withExisting = buildSimEnv({ PYTHONPATH: custom });
+  assert.equal(withExisting.PYTHONPATH, `${custom}${path.delimiter}${SIM_SDK_PYTHON_DIR}`);
+  assert.ok(withExisting.PYTHONPATH.startsWith(custom));
+
+  // Case-insensitive Windows key (`PythonPath`) is found and preserved.
+  const withWinKey = buildSimEnv({ PythonPath: custom });
+  const ppKeys = Object.keys(withWinKey).filter((k) => k.toLowerCase() === 'pythonpath');
+  assert.equal(ppKeys.length, 1);
+  assert.equal(withWinKey[ppKeys[0]], `${custom}${path.delimiter}${SIM_SDK_PYTHON_DIR}`);
+
+  // Trailing delimiter is not doubled.
+  const withTrailing = buildSimEnv({ PYTHONPATH: `${custom}${path.delimiter}` });
+  assert.equal(withTrailing.PYTHONPATH, `${custom}${path.delimiter}${SIM_SDK_PYTHON_DIR}`);
+
+  // Already contains sdk/python: never duplicated (case-insensitive on Windows).
+  const already = buildSimEnv({ PYTHONPATH: `${custom}${path.delimiter}${SIM_SDK_PYTHON_DIR}` });
+  assert.equal(already.PYTHONPATH, `${custom}${path.delimiter}${SIM_SDK_PYTHON_DIR}`);
+  const upper = process.platform === 'win32' ? SIM_SDK_PYTHON_DIR.toUpperCase() : SIM_SDK_PYTHON_DIR;
+  const alreadyUpper = buildSimEnv({ PYTHONPATH: upper });
+  assert.equal(alreadyUpper.PYTHONPATH, upper);
+});
+
+test('M26a: runSimulator injects SDK dir and PYTHONPATH into child env', async (t) => {
+  const dir = tempDir(t);
+  const delim = path.delimiter;
+  const script = writeScript(dir, 'env.mjs', `
+    process.stdout.write(JSON.stringify({
+      set: {
+        sdkNode: String(process.env.LVGLUI_SDK_NODE || ''),
+        sdkDir: String(process.env.LVGLUI_SDK_DIR || ''),
+        pyTail: String(process.env.PYTHONPATH || '').split(${JSON.stringify(delim)}).pop(),
+      },
+    }) + '\\n');
+    process.stdout.write('{"done":true}\\n');
+  `);
+  const res = await runSimulator({
+    command: [process.execPath, script],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  const set = res.simTrace.events[0].set;
+  assert.equal(set.sdkNode, SIM_SDK_NODE_FILE);
+  assert.equal(set.sdkDir, SIM_SDK_DIR);
+  assert.equal(set.pyTail, SIM_SDK_PYTHON_DIR);
+});
+
+test('M26a: Node thin SDK supports active send/push/wait/emit/done and idle beforeExit auto-done', async (t) => {
+  const dir = tempDir(t);
+  const sdkUrl = pathToFileURL(SIM_SDK_NODE_FILE).href;
+  const active = writeScript(dir, 'active-sdk.mjs', `
+    import { send, setValues, push, emit, wait, done, seed, durationMs, tickMs } from ${JSON.stringify(sdkUrl)};
+    await emit({
+      set: { seed: seed(), dur: durationMs(), tick: tickMs(), x: 1 },
+      push: [{ topic: 'boot', value: 'READY' }],
+      wait: 20,
+    });
+    send({ y: 2.5 });
+    push('pulse', 77);
+    if (await wait(30)) setValues({ z: true });
+    done();
+    done();
+  `);
+  const res = await runSimulator({
+    command: [process.execPath, active],
+    durationMs: 100,
+    tickMs: 16,
+    seed: 7,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(res.stats.exitCode, 0);
+  assert.deepEqual(res.simTrace.events, [
+    { t: 0, set: { seed: 7, dur: 100, tick: 16, x: 1 }, push: [{ topic: 'boot', type: 'str', value: 'READY' }] },
+    { t: 20, set: { y: 2.5 } },
+    { t: 20, push: [{ topic: 'pulse', type: 'int', value: 77 }] },
+    { t: 50, set: { z: true } },
+  ]);
+
+  const auto = writeScript(dir, 'auto-done.mjs', `
+    import { send } from ${JSON.stringify(sdkUrl)};
+    send({ auto: 1 });
+  `);
+  const resAuto = await runSimulator({
+    command: [process.execPath, auto],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(resAuto.stats.exitCode, 0);
+  assert.deepEqual(resAuto.simTrace.events, [{ t: 0, set: { auto: 1 } }]);
+});
+
+test('M26a: Node thin SDK runTick drives passive host-paced tick mode', async (t) => {
+  const dir = tempDir(t);
+  const sdkUrl = pathToFileURL(SIM_SDK_NODE_FILE).href;
+  const tickScript = writeScript(dir, 'tick-sdk.mjs', `
+    import { runTick } from ${JSON.stringify(sdkUrl)};
+    await runTick((t, dt, events) => {
+      if (t === 0) return { set: { count: 0, dt0: dt, evCount: events.length } };
+      if (t === 32) return { push: [{ topic: 'ev', value: 32 }] };
+      return {};
+    }, { interval: 16 });
+  `);
+  const res = await runSimulator({
+    command: [process.execPath, tickScript],
+    durationMs: 64,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(res.stats.mode, 'tick');
+  assert.equal(res.stats.exitCode, 0);
+  assert.deepEqual(res.simTrace.events, [
+    { t: 0, set: { count: 0, dt0: 0, evCount: 0 } },
+    { t: 32, push: [{ topic: 'ev', type: 'int', value: 32 }] },
+  ]);
+});
+
+test('M26a: Node thin SDK does not emit done when the script crashes', (t) => {
+  const dir = tempDir(t);
+  const sdkUrl = pathToFileURL(SIM_SDK_NODE_FILE).href;
+  const crash = writeScript(dir, 'crash-sdk.mjs', `
+    import { send } from ${JSON.stringify(sdkUrl)};
+    send({ a: 1 });
+    throw new Error('boom-node-sdk');
+  `);
+  const run = spawnSync(process.execPath, [crash], {
+    encoding: 'utf8',
+    input: '',
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /boom-node-sdk/);
+  assert.ok(!run.stdout.includes('"done"'), `unexpected done line: ${run.stdout}`);
+});
+
+function findPython() {
+  for (const cmd of ['python', 'python3']) {
+    const probe = spawnSync(cmd, ['-c', 'import sys; print(sys.version_info[0])'], {
+      encoding: 'utf8',
+      timeout: 10000,
+      windowsHide: true,
+    });
+    if (probe.status === 0 && probe.stdout.trim() === '3') return cmd;
+  }
+  return null;
+}
+
+test('M26a: Python thin SDK works from injected PYTHONPATH, run_tick, and suppresses done on crash', async (t) => {
+  const python = findPython();
+  if (!python) {
+    t.diagnostic('python/python3 not available; skipping Python thin SDK execution checks');
+    return;
+  }
+  const dir = tempDir(t);
+
+  const active = writeScript(dir, 'active_sdk.py', `
+import os
+from lvglui_sim import send, push, emit, wait, done, seed, duration_ms, tick_ms
+
+assert os.environ.get("LVGLUI_SDK_DIR"), "LVGLUI_SDK_DIR missing"
+send(temp=21.5, seq=1)
+push("pulse", 80)
+if wait(50):
+    emit(set={"ok": True, "seed": seed(), "dur": duration_ms(), "tick": tick_ms()}, wait=25)
+done()
+`);
+  const res = await runSimulator({
+    command: [python, '-u', active],
+    durationMs: 100,
+    tickMs: 16,
+    seed: 3,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(res.stats.exitCode, 0);
+  assert.deepEqual(res.simTrace.events, [
+    { t: 0, set: { temp: 21.5, seq: 1 } },
+    { t: 0, push: [{ topic: 'pulse', type: 'int', value: 80 }] },
+    { t: 50, set: { ok: true, seed: 3, dur: 100, tick: 16 } },
+  ]);
+
+  const crash = writeScript(dir, 'crash_sdk.py', `
+from lvglui_sim import send
+send(a=1)
+raise RuntimeError("boom-py-sdk")
+`);
+  const crashRun = spawnSync(python, ['-u', crash], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.notEqual(crashRun.status, 0);
+  assert.match(crashRun.stderr, /boom-py-sdk/);
+  assert.ok(!crashRun.stdout.includes('"done"'), `unexpected done line: ${crashRun.stdout}`);
+
+  const tickPy = writeScript(dir, 'tick_sdk.py', `
+from lvglui_sim import run_tick
+
+def handler(t, dt, events):
+    if t == 0:
+        return {"set": {"count": 0}}
+    if t == 32:
+        return {"push": [{"topic": "ev", "value": 5}]}
+    return {}
+
+run_tick(handler, 16)
+`);
+  const tickRes = await runSimulator({
+    command: [python, '-u', tickPy],
+    durationMs: 64,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(tickRes.stats.mode, 'tick');
+  assert.equal(tickRes.stats.exitCode, 0);
+  assert.deepEqual(tickRes.simTrace.events, [
+    { t: 0, set: { count: 0 } },
+    { t: 32, push: [{ topic: 'ev', type: 'int', value: 5 }] },
+  ]);
+
+  // The shipped example script imports lvglui_sim with no manual PYTHONPATH.
+  const examplePy = path.resolve(import.meta.dirname, '../../examples/demo-sensor/sim_sensor.py');
+  const ex = await runSimulator({
+    command: [python, '-u', examplePy],
+    durationMs: 1000,
+    tickMs: 16,
+    seed: 1,
+    timeoutMs: 5000,
+  });
+  assert.equal(ex.stats.exitCode, 0);
+  assert.equal(ex.simTrace.protocol, SIM_PROTOCOL);
+  const setEvents = ex.simTrace.events.filter((ev) => ev.set);
+  const pushEvents = ex.simTrace.events.filter((ev) => ev.push);
+  assert.ok(setEvents.length >= 4, `got ${setEvents.length}`);
+  assert.ok(setEvents.every((ev) => typeof ev.set.temp === 'number'
+    && typeof ev.set.lux === 'number'
+    && typeof ev.set.status === 'string'));
+  assert.ok(pushEvents.some((ev) => ev.push.some((p) => p.topic === 'pulse')));
 });

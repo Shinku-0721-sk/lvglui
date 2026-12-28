@@ -17,6 +17,7 @@
 #define LVGLUI_UI_MOCK_H
 
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,6 +29,7 @@ extern "C" {
 #define UI_MOCK_QUEUE_CAP   1024
 #define UI_MOCK_TOPIC_MAX   63
 #define UI_MOCK_MSG_STR_MAX 255
+#define UI_MOCK_COV_CAP     128
 
 typedef enum {
     UI_MOCK_VAL_INT = 1,
@@ -58,6 +60,18 @@ int ui_mock_merge_file(const char * utf8_path);
 
 /* Clear all loaded mock entries and reset the message queue (including dropped count). */
 void ui_mock_clear(void);
+
+/* Clear loaded mock entries and the message queue while keeping the runtime
+ * coverage counters collected so far (used by mid-sim `mock_clear` steps). */
+void ui_mock_clear_keep_coverage(void);
+
+/* Reset the runtime key/topic coverage sets (not exported by ui.def). */
+void ui_mock_coverage_reset(void);
+
+/* Write one strict JSON line describing runtime access coverage to `out`:
+ *   sim_cov {"accessedKeys":[...],...}
+ * All arrays are sorted lexicographically for deterministic output. */
+void ui_mock_dump_coverage_json(FILE * out);
 
 /* Query helpers for ui_port_stub.c (existing v1.3+ API). */
 int lvglui_mock_has(const char * key);
