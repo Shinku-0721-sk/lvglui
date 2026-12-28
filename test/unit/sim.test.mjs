@@ -15,6 +15,7 @@ import {
   SIM_PROTOCOL,
   SIM_SDK_DIR,
   SIM_SDK_NODE_FILE,
+  SIM_SDK_NODE_URL,
   SIM_SDK_PYTHON_DIR,
   buildSimEnv,
   normalizeSimCommandArgv,
@@ -389,12 +390,23 @@ test('M26a: buildSimEnv appends sdk/python to PYTHONPATH and injects SDK env var
   assert.equal(fs.existsSync(path.join(SIM_SDK_DIR, 'node', 'lvglui_sim.mjs')), true);
   assert.equal(SIM_SDK_PYTHON_DIR, path.join(SIM_SDK_DIR, 'python'));
   assert.equal(SIM_SDK_NODE_FILE, path.join(SIM_SDK_DIR, 'node', 'lvglui_sim.mjs'));
+  assert.equal(SIM_SDK_NODE_URL, pathToFileURL(SIM_SDK_NODE_FILE).href);
 
   // No PYTHONPATH yet: injected fresh, plus SDK env vars.
   const fresh = buildSimEnv({ Path: 'C:\\Windows' });
   assert.equal(fresh.PYTHONPATH, SIM_SDK_PYTHON_DIR);
   assert.equal(fresh.LVGLUI_SDK_DIR, SIM_SDK_DIR);
   assert.equal(fresh.LVGLUI_SDK_NODE, SIM_SDK_NODE_FILE);
+  assert.equal(fresh.LVGLUI_SDK_NODE_URL, SIM_SDK_NODE_URL);
+  assert.equal(fresh.PYTHONDONTWRITEBYTECODE, '1');
+
+  // Explicit user PYTHONDONTWRITEBYTECODE is respected (case-insensitive key).
+  const userNoPyc = buildSimEnv({ PYTHONDONTWRITEBYTECODE: '0' });
+  assert.equal(userNoPyc.PYTHONDONTWRITEBYTECODE, '0');
+  const userNoPycLower = buildSimEnv({ pythondontwritebytecode: '0' });
+  const pycKeys = Object.keys(userNoPycLower).filter((k) => k.toLowerCase() === 'pythondontwritebytecode');
+  assert.equal(pycKeys.length, 1);
+  assert.equal(userNoPycLower[pycKeys[0]], '0');
 
   // Existing user path stays first; sdk/python appended at the end.
   const custom = path.join(os.tmpdir(), 'custom-py-libs');
@@ -427,7 +439,9 @@ test('M26a: runSimulator injects SDK dir and PYTHONPATH into child env', async (
     process.stdout.write(JSON.stringify({
       set: {
         sdkNode: String(process.env.LVGLUI_SDK_NODE || ''),
+        sdkNodeUrl: String(process.env.LVGLUI_SDK_NODE_URL || ''),
         sdkDir: String(process.env.LVGLUI_SDK_DIR || ''),
+        pyNoPyc: String(process.env.PYTHONDONTWRITEBYTECODE || ''),
         pyTail: String(process.env.PYTHONPATH || '').split(${JSON.stringify(delim)}).pop(),
       },
     }) + '\\n');
@@ -442,7 +456,9 @@ test('M26a: runSimulator injects SDK dir and PYTHONPATH into child env', async (
   });
   const set = res.simTrace.events[0].set;
   assert.equal(set.sdkNode, SIM_SDK_NODE_FILE);
+  assert.equal(set.sdkNodeUrl, SIM_SDK_NODE_URL);
   assert.equal(set.sdkDir, SIM_SDK_DIR);
+  assert.equal(set.pyNoPyc, '1');
   assert.equal(set.pyTail, SIM_SDK_PYTHON_DIR);
 });
 
@@ -538,6 +554,67 @@ test('M26a: Node thin SDK does not emit done when the script crashes', (t) => {
   assert.ok(!run.stdout.includes('"done"'), `unexpected done line: ${run.stdout}`);
 });
 
+test('M26c: Node thin SDK imports via LVGLUI_SDK_NODE_URL in a real child process', async (t) => {
+  const dir = tempDir(t);
+  const script = writeScript(dir, 'url-import.mjs', `
+    const { send, wait } = await import(process.env.LVGLUI_SDK_NODE_URL);
+    send({ imported: true });
+    if (await wait(20)) send({ afterWait: true });
+    else process.exitCode = 2;
+  `);
+  const res = await runSimulator({
+    command: [process.execPath, script],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(res.stats.exitCode, 0);
+  assert.deepEqual(res.simTrace.events, [
+    { t: 0, set: { imported: true } },
+    { t: 20, set: { afterWait: true } },
+  ]);
+});
+
+test('M26c: Node thin SDK suppresses done on non-zero process.exitCode', (t) => {
+  const dir = tempDir(t);
+  const script = writeScript(dir, 'exitcode-sdk.mjs', `
+    const { send } = await import(process.env.LVGLUI_SDK_NODE_URL);
+    send({ a: 1 });
+    process.exitCode = 1;
+  `);
+  const run = spawnSync(process.execPath, [script], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(run.status, 1, `stderr=${run.stderr}`);
+  assert.ok(!run.stdout.includes('"done"'), `unexpected done line: ${run.stdout}`);
+});
+
+test('M26c: Node thin SDK emit returns false when stdout write fails', (t) => {
+  const dir = tempDir(t);
+  const script = writeScript(dir, 'emit-fail.mjs', `
+    const { emit } = await import(process.env.LVGLUI_SDK_NODE_URL);
+    const original = process.stdout.write.bind(process.stdout);
+    process.stdout.write = () => { throw new Error('broken-pipe-sim'); };
+    const ok = await emit({ set: { a: 1 } });
+    original(JSON.stringify({ ok }) + '\\n');
+    process.exit(0);
+  `);
+  const run = spawnSync(process.execPath, [script], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /"ok":false/);
+});
+
 function findPython() {
   for (const cmd of ['python', 'python3']) {
     const probe = spawnSync(cmd, ['-c', 'import sys; print(sys.version_info[0])'], {
@@ -600,6 +677,84 @@ raise RuntimeError("boom-py-sdk")
   assert.match(crashRun.stderr, /boom-py-sdk/);
   assert.ok(!crashRun.stdout.includes('"done"'), `unexpected done line: ${crashRun.stdout}`);
 
+  const exitPy = writeScript(dir, 'exit_sdk.py', `
+import sys
+from lvglui_sim import send
+send(a=1)
+sys.exit(1)
+`);
+  const exitRun = spawnSync(python, ['-u', exitPy], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(exitRun.status, 1, `stderr=${exitRun.stderr}`);
+  assert.ok(!exitRun.stdout.includes('"done"'), `unexpected done line: ${exitRun.stdout}`);
+
+  const exitStrPy = writeScript(dir, 'exit_str_sdk.py', `
+import sys
+from lvglui_sim import send
+send(a=1)
+sys.exit("fatal-py-sdk")
+`);
+  const exitStrRun = spawnSync(python, ['-u', exitStrPy], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(exitStrRun.status, 1, `stderr=${exitStrRun.stderr}`);
+  assert.match(exitStrRun.stderr, /fatal-py-sdk/);
+  assert.ok(!exitStrRun.stdout.includes('"done"'), `unexpected done line: ${exitStrRun.stdout}`);
+
+  // sys.exit(0) is a normal exit and still flushes the closing done frame.
+  const exitZeroPy = writeScript(dir, 'exit_zero_sdk.py', `
+import sys
+from lvglui_sim import send
+send(a=1)
+sys.exit(0)
+`);
+  const exitZeroRun = spawnSync(python, ['-u', exitZeroPy], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(exitZeroRun.status, 0, `stderr=${exitZeroRun.stderr}`);
+  assert.ok(exitZeroRun.stdout.includes('"done"'), `missing done line: ${exitZeroRun.stdout}`);
+
+  const emitFailPy = writeScript(dir, 'emit_fail_sdk.py', `
+import json
+import sys
+from lvglui_sim import emit
+
+class Boom:
+    def write(self, s):
+        raise OSError("broken")
+    def flush(self):
+        pass
+
+real = sys.stdout
+sys.stdout = Boom()
+ok = emit(set={"a": 1})
+sys.stdout = real
+sys.stdout.write(json.dumps({"ok": ok}) + "\\n")
+sys.exit(0)
+`);
+  const emitFailRun = spawnSync(python, ['-u', emitFailPy], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(emitFailRun.status, 0, `stderr=${emitFailRun.stderr}`);
+  assert.match(emitFailRun.stdout, /"ok": false/);
+
   const tickPy = writeScript(dir, 'tick_sdk.py', `
 from lvglui_sim import run_tick
 
@@ -644,4 +799,6 @@ run_tick(handler, 16)
     && typeof ev.set.lux === 'number'
     && typeof ev.set.status === 'string'));
   assert.ok(pushEvents.some((ev) => ev.push.some((p) => p.topic === 'pulse')));
+  assert.equal(fs.existsSync(path.join(SIM_SDK_PYTHON_DIR, '__pycache__')), false,
+    'running sim_sensor.py must not write sdk/python/__pycache__');
 });

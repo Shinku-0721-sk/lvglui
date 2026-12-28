@@ -68,7 +68,9 @@ def emit(set=None, push=None, at=None, wait=None):
         msg["at"] = at
     if wait is not None:
         msg["wait"] = int(wait)
-    _write(msg)
+    ok = _write(msg)
+    if not ok:
+        return False
     if wait is None:
         return True
     ack = _read_ack()
@@ -153,6 +155,21 @@ def _on_uncaught(exc_type, exc, tb):
     _original_hook(exc_type, exc, tb)
 
 
+def _guarded_exit(code=None):
+    if code is not None:
+        if isinstance(code, bool):
+            failed = bool(code)
+        elif isinstance(code, int):
+            failed = code != 0
+        else:
+            failed = True
+        if failed:
+            _state["crashed"] = True
+    _original_exit(code)
+
+
 _original_hook = sys.excepthook
 sys.excepthook = _on_uncaught
+_original_exit = sys.exit
+sys.exit = _guarded_exit
 atexit.register(_on_exit)

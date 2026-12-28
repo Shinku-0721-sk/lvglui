@@ -49,7 +49,9 @@ Both examples drive the `lvglui-sim-v1` lockstep protocol (`set` incremental KV
 updates, `push` FIFO ring-buffer messages, and `wait` virtual-clock advances).
 No installation is needed: when `--sim` launches a simulator process, LVGLUI
 automatically appends `sdk/python` to `PYTHONPATH` (keeping any user paths
-first) and exports `LVGLUI_SDK_DIR` / `LVGLUI_SDK_NODE`.
+first), exports `LVGLUI_SDK_DIR` / `LVGLUI_SDK_NODE` / `LVGLUI_SDK_NODE_URL`
+(a `file://` URL for Node `import()`), and sets `PYTHONDONTWRITEBYTECODE=1`
+by default so no `__pycache__` is written into the repository.
 
 Run with the zero-install Python thin SDK (`from lvglui_sim import send, push, wait`):
 
@@ -70,7 +72,7 @@ lvglui render --project . \
 Node scripts can also use the thin SDK directly through the injected path:
 
 ```js
-const { send, push, wait, durationMs } = await import(process.env.LVGLUI_SDK_NODE);
+const { send, push, wait, durationMs } = await import(process.env.LVGLUI_SDK_NODE_URL);
 ```
 
 `--strict-sim` reads `meta.sim.coverage` (from the host's `sim_cov {...}` line):

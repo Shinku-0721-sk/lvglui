@@ -3,6 +3,4 @@ idf_component_register(
         "ui_port_impl.c"
     INCLUDE_DIRS
         "include"
-    REQUIRES
-        lvgl
 )

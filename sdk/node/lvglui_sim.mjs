@@ -1,6 +1,7 @@
 // Zero-install LVGLUI virtual-clock simulator helper (lvglui-sim-v1).
 // Pure Node ESM with no third-party dependencies. `lvglui` exports
-// LVGLUI_SDK_NODE pointing at this file so scripts can import it directly.
+// LVGLUI_SDK_NODE_URL (a file:// URL) and LVGLUI_SDK_NODE (a plain path) so
+// scripts can `await import(process.env.LVGLUI_SDK_NODE_URL)` directly.
 
 const state = { done: false, crashed: false, tick: false, aborted: false };
 
@@ -112,7 +113,8 @@ export async function emit(message = {}) {
   if (input.at !== undefined && input.at !== null) msg.at = input.at;
   const hasWait = input.wait !== undefined && input.wait !== null;
   if (hasWait) msg.wait = Math.trunc(Number(input.wait));
-  writeLine(msg);
+  const ok = writeLine(msg);
+  if (!ok) return false;
   if (!hasWait) return true;
   return awaitAck();
 }
@@ -182,6 +184,6 @@ process.on('uncaughtExceptionMonitor', () => {
   state.crashed = true;
 });
 
-process.on('beforeExit', () => {
-  if (!state.done && !state.crashed && !state.tick && !state.aborted) done();
+process.on('beforeExit', (code) => {
+  if (code === 0 && (process.exitCode ?? 0) === 0 && !state.done && !state.crashed && !state.tick && !state.aborted) done();
 });

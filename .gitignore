@@ -12,3 +12,7 @@ dsh/cordis.patch.yml
 
 # npm pack artifacts
 *.tgz
+
+# Python bytecode
+__pycache__/
+*.pyc

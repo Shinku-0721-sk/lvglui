@@ -9,7 +9,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { MAX_MOCK_ENTRIES, validateMockObject } from './mock.mjs';
 
@@ -17,6 +17,7 @@ const TOOL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 export const SIM_SDK_DIR = path.join(TOOL_ROOT, 'sdk');
 export const SIM_SDK_PYTHON_DIR = path.join(SIM_SDK_DIR, 'python');
 export const SIM_SDK_NODE_FILE = path.join(SIM_SDK_DIR, 'node', 'lvglui_sim.mjs');
+export const SIM_SDK_NODE_URL = pathToFileURL(SIM_SDK_NODE_FILE).href;
 
 export const SIM_PROTOCOL = 'lvglui-sim-v1';
 export const DEFAULT_SIM_DURATION_MS = 5000;
@@ -425,7 +426,10 @@ function sameResolvedPath(a, b, platform) {
  * Build the child-process environment for a simulator process. Appends
  * `<toolRoot>/sdk/python` to the end of any existing PYTHONPATH (matched
  * case-insensitively so Windows `PythonPath` works too) without overriding
- * user entries, and exposes LVGLUI_SDK_DIR / LVGLUI_SDK_NODE for Node scripts.
+ * user entries; suppresses Python bytecode writes unless the caller already
+ * configured PYTHONDONTWRITEBYTECODE; and exposes LVGLUI_SDK_DIR,
+ * LVGLUI_SDK_NODE (plain path), LVGLUI_SDK_NODE_URL (file:// URL for
+ * `await import(process.env.LVGLUI_SDK_NODE_URL)`).
  */
 export function buildSimEnv(baseEnv = process.env, { platform = process.platform } = {}) {
   const env = { ...baseEnv };
@@ -443,8 +447,12 @@ export function buildSimEnv(baseEnv = process.env, { platform = process.platform
     if (existingKey && existingKey !== 'PYTHONPATH') delete env[existingKey];
     env.PYTHONPATH = next;
   }
+  if (!Object.keys(env).some((key) => key.toLowerCase() === 'pythondontwritebytecode')) {
+    env.PYTHONDONTWRITEBYTECODE = '1';
+  }
   env.LVGLUI_SDK_DIR = SIM_SDK_DIR;
   env.LVGLUI_SDK_NODE = SIM_SDK_NODE_FILE;
+  env.LVGLUI_SDK_NODE_URL = SIM_SDK_NODE_URL;
   return env;
 }
 
