@@ -4,6 +4,26 @@ All notable changes to LVGLUI are documented here.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-28
+
+虚拟时钟独立传感器模拟进程、轻量环形消息队列、剧本自动烘焙、Win32 实时仿真预览窗与零安装薄 SDK 发布。涵盖 M24 + M25 + M26 三个里程碑。
+
+### Added
+
+- **虚拟时钟独立传感器模拟进程（`lvglui-sim-v1`）**：新增 `core/sim.mjs` 与共享纯 C11 回放器 `host/ui_sim.{h,c}`，支持任意语言编写的独立模拟进程——既可用主动 `for` 循环通过 `set`/`push`/`wait`/`at` 步进，也可用被动 `tick` 回调响应；模拟进程以 `shell: false` 启动防注入，事件对齐精度最高 `1 ms`，`--tick-ms` 支持 `1..33`。
+- **纯 C11 轻量环形消息队列（`host/ui_mock.{h,c}`）**：在保留全部状态键值 `ui_mock_get_*` 基础上，新增固定容量 1024 的零堆碎片环形队列（`ui_mock_pop_msg`、`ui_mock_pop_msg_by_topic`、`ui_mock_msg_count`、`ui_mock_msg_dropped`），以及键值增量 upsert 与 `ui_mock_merge_file`。
+- **M19 剧本自动烘焙与脱机重放**：`--sim` 毫秒事件流自动烘焙进 `lvglui-scene-v1` 剧本，`replay --verify` 与分叉全程脱机、零外挂、不失步，且热路径保持 Fast Skip（`buildMs === 0`）。
+- **Win32 实时预览窗动态仿真与播控（`preview.exe` + `ui.dll`）**：`host/ui.def` 扩至 23 个导出符号，`preview --sim` 与 MCP `preview_ui` 支持实时虚拟时钟推进、标题栏进度显示、热重载联动与 6 组无冲突播控热键（`Ctrl+P` 暂停/继续、`Ctrl+R` 重播、`Ctrl+.` 单步、`Ctrl+[`/`]` 在 `0.25x..10x` 间调速、`Ctrl+L` 循环）。
+- **零安装薄 SDK、运行时覆盖诊断与 `--strict-sim`**：内置 `sdk/python/lvglui_sim.py` 与 `sdk/node/lvglui_sim.mjs`（自动注入 `PYTHONPATH`、`PYTHONDONTWRITEBYTECODE=1`、`LVGLUI_SDK_DIR`、`LVGLUI_SDK_NODE`/`LVGLUI_SDK_NODE_URL`）；`host/ui_mock.c` 新增运行时真实变量/主题覆盖追踪，自动输出 `missingKeys`/`missingTopics` 与 `unusedKeys`/`unusedTopics`；`--strict-sim` 与 MCP `strictSim` 对 `missing` 严格报错、对 `unused` 仅给警告。
+
+### Changed
+
+- **示例动态化与品牌名统一**：`examples/demo-sensor/` 补全 `ui_port` 双组件动态刷新并附带 `sim_sensor.py` / `sim_sensor.mjs` 示例；文档与展示名统一大写为 **`LVGLUI`**（保持 npm 包名、CLI 命令与文件名小写兼容）；MCP stdio 服务升级严格异步串行与 EOF 排空保护。
+
+### Verified
+
+- Windows 本地验证：526 个单元测试、37/37 个真实双后端（MinGW-w64 GCC + MSVC）集成测试与 `npm pack --dry-run`（洁净 `lvglui-1.5.0.tgz`，106 文件）全绿。
+
 ## [1.4.1] - 2026-12-27
 
 Security, boundary-hardening and audit-cleanup release. Resolves 33 findings from
