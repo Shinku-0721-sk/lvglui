@@ -140,6 +140,8 @@ int ui_encoder_press(int hold_ms, int wait_ms);
 /* Headless-only: return the current LVGL virtual clock in milliseconds
  * (driven strictly by lv_tick_inc(), independent of wall-clock time). */
 uint32_t ui_tick_get(void);
+/* Internal engine attachment query (shared across ui_obj; not exported). */
+int ui_is_attached(void);
 /* Headless-only: advance LVGL's virtual clock by `ms` without forcing a full
  * display repaint, and run due timers. */
 void ui_advance_ms(uint32_t ms);
@@ -188,6 +190,7 @@ UI_EXPORT int         ui_sim_step_to(uint32_t target_ms);
 UI_EXPORT int         ui_sim_get_info(uint32_t *cur_ms, uint32_t *duration_ms,
                                       uint32_t *tick_ms, uint32_t *event_count,
                                       uint32_t *dropped);
+UI_EXPORT void        ui_sim_set_tick_ms(uint32_t tick_ms);
 
 #ifdef __cplusplus
 }

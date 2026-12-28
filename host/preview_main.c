@@ -75,6 +75,7 @@ static void                   (*p_sim_clear)(void);
 static void                   (*p_sim_reset)(void);
 static int                    (*p_sim_step_to)(uint32_t);
 static int                    (*p_sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+static void                   (*p_sim_set_tick_ms)(uint32_t);
 
 static int      g_ptr_down;
 static int      g_ptr_dirty;
@@ -113,6 +114,7 @@ static int     g_mock_stamp_valid;
 static int     g_mock_change_pending;
 static int     g_mock_init_failed;
 static int     g_mock_init_retries;
+static int     g_mock_reload_retries;
 static DWORD   g_mock_change_tick;
 static wchar_t g_sim_trace[PATH_CAP];  /* --sim-trace: lvglui-sim-v1 JSON  */
 static char    g_sim_trace_utf8[PATH_CAP * 4];
@@ -122,6 +124,7 @@ static int     g_sim_stamp_valid;
 static int     g_sim_change_pending;
 static int     g_sim_init_failed;
 static int     g_sim_init_retries;
+static int     g_sim_reload_retries;
 static DWORD   g_sim_change_tick;
 static int     g_sim_active;
 static int     g_sim_paused;
@@ -981,7 +984,7 @@ static void unload_ui(void)
         p_mem = NULL;
         p_mock_load = NULL; p_mock_clear = NULL;
         p_sim_load = NULL; p_sim_clear = NULL; p_sim_reset = NULL;
-        p_sim_step_to = NULL; p_sim_get_info = NULL;
+        p_sim_step_to = NULL; p_sim_get_info = NULL; p_sim_set_tick_ms = NULL;
         g_sim_active = 0;
         g_page_total = 0;
     }
@@ -1055,9 +1058,11 @@ static int load_ui(void)
     void (*sim_reset)(void);
     int (*sim_step_to)(uint32_t);
     int (*sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+    void (*sim_set_tick_ms)(uint32_t);
     int sim_has_exports = 0;
     int sim_init_ok = 1;
     int sim_loaded_here = 0;
+    int mock_loaded_here = 0;
     /* The page, input and sim exports are optional: an older ui.dll built
        without them simply omits those features and keeps working without crashing. */
     page_total    = (int (*)(void))               GetProcAddress(lib, "ui_page_total");
@@ -1077,6 +1082,7 @@ static int load_ui(void)
     sim_reset     = (void (*)(void))              GetProcAddress(lib, "ui_sim_reset");
     sim_step_to   = (int (*)(uint32_t))           GetProcAddress(lib, "ui_sim_step_to");
     sim_get_info  = (int (*)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *))GetProcAddress(lib, "ui_sim_get_info");
+    sim_set_tick_ms = (void (*)(uint32_t))        GetProcAddress(lib, "ui_sim_set_tick_ms");
     sim_has_exports = (sim_load && sim_clear && sim_reset && sim_step_to && sim_get_info) ? 1 : 0;
 
     /* Resolve the page before attach so the very first screen is the one the
@@ -1144,6 +1150,9 @@ static int load_ui(void)
             mock_init_ok = 0;
             fprintf(stderr, "[host] failed to load mock file %ls; will retry\n", g_mock_file);
         }
+        else {
+            mock_loaded_here = 1;
+        }
     }
 
     if(g_sim_trace_utf8[0]) {
@@ -1157,6 +1166,9 @@ static int load_ui(void)
         }
         else {
             sim_loaded_here = 1;
+            if(g_sim_tick_override && sim_set_tick_ms) {
+                sim_set_tick_ms(g_sim_tick_ms);
+            }
             /* Apply t=0 set/push events before attach() sees initial state. */
             (void)sim_step_to(0u);
         }
@@ -1165,6 +1177,7 @@ static int load_ui(void)
     if(attach(g_w, g_h) != 0) {
         printf("[host] ui_attach failed; keeping the previous UI\n");
         if(sim_loaded_here && sim_clear) sim_clear();
+        if(mock_loaded_here && mock_clear) mock_clear();
         FreeLibrary(lib);
         DeleteFileW(live);
         return -1;
@@ -1199,6 +1212,8 @@ static int load_ui(void)
     release_inputs();
     if(g_dll) {
         if(p_detach) p_detach();
+        if(p_sim_clear) p_sim_clear();
+        if(p_mock_clear) p_mock_clear();
         FreeLibrary(g_dll);
     }
     if(g_live_path[0]) DeleteFileW(g_live_path);
@@ -1226,6 +1241,7 @@ static int load_ui(void)
     p_sim_reset = sim_reset;
     p_sim_step_to = sim_step_to;
     p_sim_get_info = sim_get_info;
+    p_sim_set_tick_ms = sim_set_tick_ms;
     if(g_sim_trace[0]) {
         g_sim_stamp = sim_stamp();
         g_sim_stamp_valid = 1;
@@ -1603,6 +1619,9 @@ static int reload_sim(void)
         printf("[host] sim reload failed; keeping previous trace (will retry)\n");
         return -1;
     }
+    if(g_sim_tick_override && p_sim_set_tick_ms) {
+        p_sim_set_tick_ms(g_sim_tick_ms);
+    }
     release_pointer();
     release_inputs();
     p_detach();
@@ -1705,6 +1724,8 @@ static int reload_mock(void)
     if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
     if(p_attach(g_w, g_h) != 0) {
         fprintf(stderr, "[host] ui_attach failed after mock reload; waiting for mock file change\n");
+        g_sim_done = 1;
+        g_sim_active = 0;
         set_title(L"mock reload failed");
         return -2;
     }
@@ -1784,14 +1805,28 @@ static void poll_files(void)
                 g_mock_change_pending = 1;
                 g_mock_pending_stamp = mstamp;
                 g_mock_change_tick = mtick;
+                g_mock_reload_retries = 0;
             }
             else if(mtick - g_mock_change_tick >= DEBOUNCE_MS) {
-                g_mock_change_pending = 0;
                 int r = reload_mock();
                 if(r == 0 || r == -2) {
+                    g_mock_change_pending = 0;
                     g_mock_stamp = mstamp;
                     g_mock_init_failed = 0;
                     g_mock_init_retries = 0;
+                    g_mock_reload_retries = 0;
+                }
+                else {
+                    g_mock_reload_retries++;
+                    g_mock_change_tick = mtick;
+                    if(g_mock_reload_retries >= 3) {
+                        fprintf(stderr, "[host] mock reload failed after %d retries; waiting for mock file change\n",
+                                g_mock_reload_retries);
+                        g_mock_change_pending = 0;
+                        g_mock_stamp = mstamp;
+                        g_mock_init_failed = 0;
+                        g_mock_reload_retries = 0;
+                    }
                 }
             }
         }
@@ -1833,14 +1868,28 @@ static void poll_files(void)
                 g_sim_change_pending = 1;
                 g_sim_pending_stamp = sstamp;
                 g_sim_change_tick = stick;
+                g_sim_reload_retries = 0;
             }
             else if(stick - g_sim_change_tick >= DEBOUNCE_MS) {
-                g_sim_change_pending = 0;
                 int r = reload_sim();
                 if(r == 0 || r == -2) {
+                    g_sim_change_pending = 0;
                     g_sim_stamp = sstamp;
                     g_sim_init_failed = 0;
                     g_sim_init_retries = 0;
+                    g_sim_reload_retries = 0;
+                }
+                else {
+                    g_sim_reload_retries++;
+                    g_sim_change_tick = stick;
+                    if(g_sim_reload_retries >= 3) {
+                        fprintf(stderr, "[host] sim reload failed after %d retries; waiting for trace file change\n",
+                                g_sim_reload_retries);
+                        g_sim_change_pending = 0;
+                        g_sim_stamp = sstamp;
+                        g_sim_init_failed = 0;
+                        g_sim_reload_retries = 0;
+                    }
                 }
             }
         }
@@ -2175,7 +2224,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             int shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if(g_sim_active && msg == WM_KEYDOWN && ctrl_down && !alt_down) {
-                static const double k_speeds[] = { 0.5, 1.0, 2.0, 5.0 };
+                static const double k_speeds[] = { 0.25, 0.5, 1.0, 2.0, 5.0, 10.0 };
                 const int k_speed_count = (int)(sizeof(k_speeds) / sizeof(k_speeds[0]));
                 if(wp == 'P') {
                     if(g_sim_done) {
@@ -2218,7 +2267,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if(wp == VK_OEM_4) {
-                    double next = k_speeds[0];
+                    double next = g_sim_speed;
                     for(int i = k_speed_count - 1; i >= 0; --i) {
                         if(k_speeds[i] < g_sim_speed - 0.001) {
                             next = k_speeds[i];
@@ -2231,7 +2280,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if(wp == VK_OEM_6) {
-                    double next = k_speeds[k_speed_count - 1];
+                    double next = g_sim_speed;
                     for(int i = 0; i < k_speed_count; ++i) {
                         if(k_speeds[i] > g_sim_speed + 0.001) {
                             next = k_speeds[i];

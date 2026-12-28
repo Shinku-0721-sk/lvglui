@@ -759,7 +759,7 @@ int main(int argc, char ** argv)
             has_sim_duration = 1;
         }
     }
-    ui_sim_set_tick_ms(tick_ms);
+    ui_sim_set_tick_ms((uint32_t)tick_ms);
 
     /* Apply t==0 simulation events before ui_attach() so initial UI setup sees
      * t=0 set overrides and initial queued messages. */

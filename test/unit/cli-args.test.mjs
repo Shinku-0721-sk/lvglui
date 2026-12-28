@@ -319,9 +319,6 @@ test('M25a: CLI gates preview sim flags, mutual exclusion, and ranges with exit 
   assert.equal(okPreview.flags.simSpeed, 2.5);
   assert.equal(okPreview.flags.simLoop, true);
 
-  const okTickOnly = parseArgs(['preview', '--tick-ms', '16']);
-  assert.equal(validationProblem(okTickOnly.command, okTickOnly.flags, okTickOnly.positionals), null);
-
   for (const argv of [
     ['preview', '--stop', '--sim', 'node sim.mjs'],
     ['preview', '--stop', '--sim-loop'],
@@ -334,6 +331,7 @@ test('M25a: CLI gates preview sim flags, mutual exclusion, and ranges with exit 
     ['preview', '--sim-speed', '2'],
     ['preview', '--sim-duration', '1000'],
     ['preview', '--sim-timeout', '5000'],
+    ['preview', '--tick-ms', '16'],
     ['render', '--sim', 'node sim.mjs', '--sim-speed', '2'],
     ['render', '--sim', 'node sim.mjs', '--sim-loop'],
   ]) {
@@ -346,6 +344,7 @@ test('M25a: CLI gates preview sim flags, mutual exclusion, and ranges with exit 
     ['preview', '--sim', 'node sim.mjs', '--sim-loop=false'],
     ['preview', '--sim', 'node sim.mjs', '--sim-speed', '99'],
     ['preview', '--sim-loop'],
+    ['preview', '--tick-ms', '16'],
   ]) {
     const run = spawnSync(process.execPath, [CLI, ...argv], {
       encoding: 'utf8',

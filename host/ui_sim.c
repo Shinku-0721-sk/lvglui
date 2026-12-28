@@ -778,9 +778,16 @@ void ui_sim_tick_hook(uint32_t vt)
 void ui_sim_advance_to(uint32_t target_t)
 {
     uint32_t cur_t = ui_tick_get();
+    uint32_t step = (uint32_t)g_tick_ms;
+    if(step == 0u) step = SIM_DEFAULT_TICK_MS;
     if(g_next_tick_t <= cur_t) {
-        uint32_t step = (uint32_t)g_tick_ms;
-        g_next_tick_t = ((cur_t / step) + 1u) * step;
+        uint32_t q = cur_t / step;
+        if(q >= UINT32_MAX / step) {
+            g_next_tick_t = UINT32_MAX;
+        }
+        else {
+            g_next_tick_t = (q + 1u) * step;
+        }
     }
     int refreshed_at_target = 1;
     while(cur_t < target_t) {
@@ -791,12 +798,14 @@ void ui_sim_advance_to(uint32_t target_t)
         }
         if(next_t > cur_t) {
             ui_advance_ms(next_t - cur_t);
-            cur_t = ui_tick_get();
+            uint32_t next_cur = ui_tick_get();
+            if(next_cur <= cur_t) break;
+            cur_t = next_cur;
         }
         ui_sim_apply_due(cur_t);
         if(cur_t == g_next_tick_t) {
             ui_tick(0u);
-            g_next_tick_t += (uint32_t)g_tick_ms;
+            g_next_tick_t = (g_next_tick_t > UINT32_MAX - step) ? UINT32_MAX : (g_next_tick_t + step);
             refreshed_at_target = 1;
         }
         else {
@@ -815,7 +824,9 @@ void ui_sim_advance_to(uint32_t target_t)
 void ui_sim_advance_by(uint32_t ms)
 {
     if(ms == 0u) return;
-    ui_sim_advance_to(ui_tick_get() + ms);
+    uint32_t cur_t = ui_tick_get();
+    uint32_t target_t = (ms > UINT32_MAX - cur_t) ? UINT32_MAX : (cur_t + ms);
+    ui_sim_advance_to(target_t);
 }
 
 int ui_sim_load_file(const char * utf8_path)
@@ -856,6 +867,7 @@ void ui_sim_reset(void)
 int ui_sim_step_to(uint32_t target_ms)
 {
     if(!g_sim.loaded) return -1;
+    if(target_ms > 0u && !ui_is_attached()) return -1;
     uint32_t cur_t = ui_tick_get();
     if(target_ms <= cur_t) {
         ui_sim_apply_due(cur_t);
@@ -917,11 +929,11 @@ int ui_sim_tick_ms(void)
     return g_tick_ms;
 }
 
-void ui_sim_set_tick_ms(int tick_ms)
+void ui_sim_set_tick_ms(uint32_t tick_ms)
 {
-    if(tick_ms >= SIM_MIN_TICK_MS && tick_ms <= SIM_MAX_TICK_MS) {
-        g_tick_ms = tick_ms;
-        g_next_tick_t = (uint32_t)g_tick_ms;
+    if(tick_ms >= (uint32_t)SIM_MIN_TICK_MS && tick_ms <= (uint32_t)SIM_MAX_TICK_MS) {
+        g_tick_ms = (int)tick_ms;
+        g_next_tick_t = tick_ms;
     }
 }
 

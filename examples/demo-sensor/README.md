@@ -62,7 +62,7 @@ Live simulation playback hotkeys inside `preview.exe`:
 | `Ctrl+P` | Pause / resume (restarts from `t=0` if `DONE`) |
 | `Ctrl+R` | Restart from `t=0` |
 | `Ctrl+.` | Pause and single-step by one `tickMs` |
-| `Ctrl+[` / `Ctrl+]` | Slow down / speed up (`0.5x` / `1x` / `2x` / `5x`) |
+| `Ctrl+[` / `Ctrl+]` | Slow down / speed up (`0.25x` / `0.5x` / `1x` / `2x` / `5x` / `10x`) |
 | `Ctrl+L` | Toggle loop playback (`LOOP ON/OFF`) |
 
 ## Files

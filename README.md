@@ -75,14 +75,14 @@ node cli/lvglui.mjs serve --project D:/my_project
 - `--all-pages`：渲染所有页面，并生成总览图 `shot-sheet.png`；多页工程需要实现 `ui_page_count()`、`ui_page_name(index)` 和 `ui_page_show(index, parent)`。`--page <name|n>` 只渲染指定页面（`render` 的数字页号从 0 开始），或指定 `preview` 的启动页（数字页号从 1 开始）。
 - `--gesture <spec>` / `--tap <x,y>`：无头执行手势或点击后再截图，支持像素坐标和 `@name` 控件名；`@name` 需要工程开启 `LV_USE_OBJ_NAME=1`。语法见下方折叠块。
 - `--mock <k=v>` / `--mock-file <path>`：在 `render` / `preview` 时向 `ui_port` 桩注入运行时测试数据。`ui_port_stub.c` 需要 `#include "ui_mock.h"` 并通过 `lvglui_mock_has` / `lvglui_mock_num` / `lvglui_mock_bool` / `lvglui_mock_str`（或 `ui_mock_get_int` / `ui_mock_get_double` / `ui_mock_get_bool` / `ui_mock_get_str`）读取；只改数据时不会触发重编。时间轴 `--gesture` 还支持中途动态切换：`mock:<json|@file>`、`mock-replace:<json|@file>`、`mock_clear`。
-- `--sim <cmd>` / `--sim-duration <ms>` / `--sim-timeout <ms>` / `--tick-ms <1..33>` / `--sim-speed <0.25..10>` / `--sim-loop`：`render` 与 `preview` 通过无 shell 的 `lvglui-sim-v1` JSONL 管道启动独立传感器模拟进程（支持主动 `for` 循环与被动 `tick` 回调），将 `set` 增量更新与 `push` FIFO 环形队列消息按 1 ms 虚拟时间对齐注入；配合 `render --save` 可把事件流烘焙进剧本，脱机 `replay --verify` 无需外部脚本。示例见 `examples/demo-sensor/sim_sensor.mjs`。`render` 下 `--sim` 不能与 `--all-pages` 同用；`--tick-ms` 可单独用于 `render`（含 `--all-pages`）和 `preview`。`preview` 实时仿真播控热键表如下：
+- `--sim <cmd>` / `--sim-duration <ms>` / `--sim-timeout <ms>` / `--tick-ms <1..33>` / `--sim-speed <0.25..10>` / `--sim-loop`：`render` 与 `preview` 通过无 shell 的 `lvglui-sim-v1` JSONL 管道启动独立传感器模拟进程（支持主动 `for` 循环与被动 `tick` 回调），将 `set` 增量更新与 `push` FIFO 环形队列消息按 1 ms 虚拟时间对齐注入；配合 `render --save` 可把事件流烘焙进剧本，脱机 `replay --verify` 无需外部脚本。示例见 `examples/demo-sensor/sim_sensor.mjs`。`render` 下 `--sim` 不能与 `--all-pages` 同用；`--tick-ms` 可单独用于 `render`（含 `--all-pages`），在 `preview` 下需配合 `--sim` 使用。`preview` 实时仿真播控热键表如下：
 
 | 热键 | 动作 |
 | --- | --- |
 | `Ctrl+P` | 暂停 / 继续（已到末尾 `DONE` 时自动从 `t=0` 重播） |
 | `Ctrl+R` | 立即从 `t=0` 确定性重播 |
 | `Ctrl+.` | 暂停并向前单步推进一个 `tickMs` |
-| `Ctrl+[` / `Ctrl+]` | 减速 / 加速（`0.5x` / `1x` / `2x` / `5x`） |
+| `Ctrl+[` / `Ctrl+]` | 减速 / 加速（`0.25x` / `0.5x` / `1x` / `2x` / `5x` / `10x`） |
 | `Ctrl+L` | 切换循环播放（`LOOP ON/OFF`） |
 - `--seed <uint32>` / `--save <name|path>` / `--save-on-fail <name|path>`：`render` 可固定 `rand()` 随机种子（默认 `1`），并把本次交互与基线摘要存为 `lvglui-scene-v1` JSON 剧本（`.lvglui/scenes/<name>.json`）；`--save` 与 `--save-on-fail` 不能和 `--all-pages` 同时使用。用 `lvglui replay <name|path>` 支持 `--to-step <n>` 回溯、`--branch-gesture` / `--branch-mock` 分叉、`--verify` 严格校验、`--save <new>` 另存分支，或用 `lvglui scenes` / `replay --list` 查看列表。
 - `--shape round`：按圆屏渲染，叠加表圈遮罩并启用 `[round-clip]` 诊断；`rect` 为默认值。

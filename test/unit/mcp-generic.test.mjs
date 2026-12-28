@@ -651,6 +651,7 @@ test('M25a: preview_ui validates simCommand, stop mutual exclusion, simSpeed and
     { simSpeed: 1.5 },
     { simDurationMs: 500 },
     { simTimeoutMs: 1000 },
+    { tickMs: 16 },
     { tickMs: 0 },
     { tickMs: 34 },
   ]) {

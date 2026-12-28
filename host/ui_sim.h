@@ -26,6 +26,7 @@ void ui_sim_reset(void);
 int  ui_sim_step_to(uint32_t target_ms);
 int  ui_sim_get_info(uint32_t * cur_ms, uint32_t * duration_ms, uint32_t * tick_ms,
                      uint32_t * event_count, uint32_t * dropped);
+void ui_sim_set_tick_ms(uint32_t tick_ms);
 
 /* Headless-only helpers (used by shot_main.c; not exported by ui.dll). */
 const char * ui_sim_last_error(void);
@@ -34,7 +35,6 @@ int          ui_sim_has_duration(void);
 uint32_t     ui_sim_duration_ms(void);
 int          ui_sim_has_tick(void);
 int          ui_sim_tick_ms(void);
-void         ui_sim_set_tick_ms(int tick_ms);
 void         ui_sim_apply_due(uint32_t cur_t);
 void         ui_sim_tick_hook(uint32_t vt);
 void         ui_sim_advance_to(uint32_t target_t);

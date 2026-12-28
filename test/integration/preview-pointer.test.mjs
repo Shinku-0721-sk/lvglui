@@ -42,6 +42,7 @@ const EXPECTED_EXPORTS = [
   'ui_sim_reset',
   'ui_sim_step_to',
   'ui_sim_get_info',
+  'ui_sim_set_tick_ms',
 ];
 
 const TEST_UI_C = `#include "lvgl.h"
@@ -252,6 +253,7 @@ typedef void (*fn_sim_clear)(void);
 typedef void (*fn_sim_reset)(void);
 typedef int (*fn_sim_step_to)(uint32_t);
 typedef int (*fn_sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+typedef void (*fn_sim_set_tick_ms)(uint32_t);
 
 static uint16_t sample_px(fn_pixels pixels, int x, int y)
 {
@@ -323,7 +325,7 @@ int wmain(int argc, wchar_t **argv)
         "ui_key_event", "ui_encoder_event", "ui_mem_info",
         "ui_mock_load_file", "ui_mock_clear",
         "ui_sim_load_file", "ui_sim_clear", "ui_sim_reset",
-        "ui_sim_step_to", "ui_sim_get_info"
+        "ui_sim_step_to", "ui_sim_get_info", "ui_sim_set_tick_ms"
     };
     for(size_t i = 0; i < sizeof(k_exports) / sizeof(k_exports[0]); i++) {
         if(!GetProcAddress(dll, k_exports[i])) {
@@ -345,6 +347,7 @@ int wmain(int argc, wchar_t **argv)
     fn_sim_reset sim_reset = (fn_sim_reset)GetProcAddress(dll, "ui_sim_reset");
     fn_sim_step_to sim_step_to = (fn_sim_step_to)GetProcAddress(dll, "ui_sim_step_to");
     fn_sim_get_info sim_get_info = (fn_sim_get_info)GetProcAddress(dll, "ui_sim_get_info");
+    fn_sim_set_tick_ms sim_set_tick_ms = (fn_sim_set_tick_ms)GetProcAddress(dll, "ui_sim_set_tick_ms");
 
     /* Before attach, ui_pointer_event must fail cleanly with negative value. */
     if(pointer(0, 0, 0) >= 0) return fail("ui_pointer_event succeeded before attach", 4);
@@ -479,6 +482,15 @@ int wmain(int argc, wchar_t **argv)
             fprintf(stderr, "FAIL: unexpected ui_sim_get_info cur=%u dur=%u tms=%u evs=%u\\n", cur, dur, tms, evs);
             return 42;
         }
+        /* M25c P0-1: stepping forward while detached must fail immediately instead of looping. */
+        if(sim_step_to(50u) != -1) return fail("ui_sim_step_to(50) while detached did not return -1", 48);
+        /* M25c P1-2: ui_sim_set_tick_ms overrides tickMs cleanly. */
+        sim_set_tick_ms(10u);
+        if(sim_get_info(&cur, &dur, &tms, &evs, &drop) != 0 || tms != 10u) {
+            fprintf(stderr, "FAIL: expected tms==10 after ui_sim_set_tick_ms(10), got %u\\n", tms);
+            return 49;
+        }
+        sim_set_tick_ms(16u);
         if(attach(240, 320) != 0) return fail("sim attach failed", 43);
         if(sim_step_to(50u) != 1) return fail("expected ui_sim_step_to(50)==1", 44);
         if(sim_step_to(100u) != 0) return fail("expected ui_sim_step_to(100)==0", 45);
@@ -488,11 +500,13 @@ int wmain(int argc, wchar_t **argv)
         }
         sim_reset();
         detach();
+        /* M25c P0-1: after detach, stepping forward must fail immediately instead of looping. */
+        if(sim_step_to(50u) != -1) return fail("ui_sim_step_to(50) after detach did not return -1", 50);
         sim_clear();
         if(sim_get_info(&cur, &dur, &tms, &evs, &drop) == 0) return fail("ui_sim_get_info succeeded after clear", 47);
     }
     FreeLibrary(dll);
-    printf("OK exports=22 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d scr2Wheel=%d scr2Scroll=%d\\n",
+    printf("OK exports=23 clicks=%d switch=%d longs=%d slider75=%d slider100=%d scrollRel=%d scrollAfter=%d postReloadClicks=%d scr2Wheel=%d scr2Scroll=%d\\n",
            clicks1, sw1, longs1, slider75, slider100, scroll_rel, scroll_after, clicks_post_reload, scr2_wheel, scr2_scroll);
     return 0;
 }
@@ -681,7 +695,7 @@ test('ui.dll exports ui_pointer_event and handles click, longpress, drag, scroll
   const lastLine = String(run.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
   assert.match(
     lastLine,
-    /^OK exports=22 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1 scr2Wheel=[1-9]\d* scr2Scroll=\d+$/,
+    /^OK exports=23 clicks=1 switch=1 longs=1 slider75=\d+ slider100=100 scrollRel=[1-9]\d* scrollAfter=\d+ postReloadClicks=1 scr2Wheel=[1-9]\d* scr2Scroll=\d+$/,
     `unexpected probe output: ${JSON.stringify(run.stdout)}`,
   );
 

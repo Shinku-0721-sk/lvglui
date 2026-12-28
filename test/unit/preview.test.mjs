@@ -40,7 +40,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
   }
 });
 
-test('host ABI declares and exports 22 symbols including pointer, keypad, encoder, mock and sim', () => {
+test('host ABI declares and exports 23 symbols including pointer, keypad, encoder, mock and sim', () => {
   const toolDir = path.resolve(import.meta.dirname, '../..');
   const def = fs.readFileSync(path.join(toolDir, 'host/ui.def'), 'utf8');
   const exports = def
@@ -48,7 +48,7 @@ test('host ABI declares and exports 22 symbols including pointer, keypad, encode
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('LIBRARY') && !line.startsWith('EXPORTS') && !line.startsWith(';'));
 
-  assert.equal(exports.length, 22);
+  assert.equal(exports.length, 23);
   assert.deepEqual(exports, [
     'ui_attach',
     'ui_tick',
@@ -72,6 +72,7 @@ test('host ABI declares and exports 22 symbols including pointer, keypad, encode
     'ui_sim_reset',
     'ui_sim_step_to',
     'ui_sim_get_info',
+    'ui_sim_set_tick_ms',
   ]);
 
   const header = fs.readFileSync(path.join(toolDir, 'host/ui_host.h'), 'utf8');
@@ -85,6 +86,7 @@ test('host ABI declares and exports 22 symbols including pointer, keypad, encode
   assert.match(header, /UI_EXPORT\s+void\s+ui_sim_reset\s*\(\s*void\s*\)\s*;/);
   assert.match(header, /UI_EXPORT\s+int\s+ui_sim_step_to\s*\(\s*uint32_t\s+target_ms\s*\)\s*;/);
   assert.match(header, /UI_EXPORT\s+int\s+ui_sim_get_info\s*\(/);
+  assert.match(header, /UI_EXPORT\s+void\s+ui_sim_set_tick_ms\s*\(\s*uint32_t\s+tick_ms\s*\)\s*;/);
 
   const preview = fs.readFileSync(path.join(toolDir, 'host/preview_main.c'), 'utf8');
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_pointer_event"\s*\)/);
@@ -97,6 +99,7 @@ test('host ABI declares and exports 22 symbols including pointer, keypad, encode
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_reset"\s*\)/);
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_step_to"\s*\)/);
   assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_get_info"\s*\)/);
+  assert.match(preview, /GetProcAddress\(\s*lib\s*,\s*"ui_sim_set_tick_ms"\s*\)/);
   assert.doesNotMatch(preview, /if\s*\(\s*hit\s*==\s*HTCLIENT\s*\)\s*hit\s*=\s*HTCAPTION/);
 });
 

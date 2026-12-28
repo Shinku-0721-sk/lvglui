@@ -220,7 +220,7 @@ test('MCP render_ui and preview_ui validate mock and mockFile options', async ()
   }
 });
 
-test('LAUNCHER_SOURCES and host/ui.def include ui_mock and ui_sim (22 exports)', () => {
+test('LAUNCHER_SOURCES and host/ui.def include ui_mock and ui_sim (23 exports)', () => {
   const toolDir = path.resolve(import.meta.dirname, '../..');
   assert.ok(LAUNCHER_SOURCES.includes('host/ui_mock.h'));
   assert.ok(LAUNCHER_SOURCES.includes('host/ui_mock.c'));
@@ -232,7 +232,7 @@ test('LAUNCHER_SOURCES and host/ui.def include ui_mock and ui_sim (22 exports)',
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('LIBRARY') && !line.startsWith('EXPORTS') && !line.startsWith(';'));
-  assert.equal(exports.length, 22);
+  assert.equal(exports.length, 23);
   assert.ok(exports.includes('ui_mock_load_file'));
   assert.ok(exports.includes('ui_mock_clear'));
   assert.ok(exports.includes('ui_sim_load_file'));
@@ -240,4 +240,5 @@ test('LAUNCHER_SOURCES and host/ui.def include ui_mock and ui_sim (22 exports)',
   assert.ok(exports.includes('ui_sim_reset'));
   assert.ok(exports.includes('ui_sim_step_to'));
   assert.ok(exports.includes('ui_sim_get_info'));
+  assert.ok(exports.includes('ui_sim_set_tick_ms'));
 });

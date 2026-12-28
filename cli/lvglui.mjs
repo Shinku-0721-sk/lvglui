@@ -246,11 +246,11 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --sim <cmd>       render/preview 启动独立传感器模拟进程（无 shell，协议 lvglui-sim-v1；render 不能与 --all-pages 同用）
   --sim-duration <ms> 模拟虚拟时钟总时长（1..600000，默认 5000；需配合 --sim）
   --sim-timeout <ms>  模拟进程墙钟超时（100..120000，默认 10000；需配合 --sim）
-  --tick-ms <1..33>   render/preview 虚拟时钟帧步长（默认 33ms）
+  --tick-ms <1..33>   render/preview 虚拟时钟帧步长（默认 33ms；preview 需配合 --sim）
   --sim-speed <x>     preview 实时仿真倍速（0.25..10，默认 1.0；需配合 --sim）
   --sim-loop          preview 仿真到达末尾后自动从 t=0 循环播放（需配合 --sim）
                       preview 仿真播控热键: Ctrl+P 暂停/继续、Ctrl+R 重播、Ctrl+. 单步、
-                      Ctrl+[ / Ctrl+] 减速/加速（0.5x/1x/2x/5x）、Ctrl+L 开关循环
+                      Ctrl+[ / Ctrl+] 减速/加速（0.25x/0.5x/1x/2x/5x/10x）、Ctrl+L 开关循环
   --all-pages       渲染所有页，另出一张 shot-sheet.png 总览
   --dry-run         new/setup 只报告计划动作，不发起网络请求也不落盘
   --yes             setup 在非交互终端下显式确认下载安装
@@ -856,6 +856,7 @@ export function validationProblem(command, flags, positionals) {
   }
   if (flags.tickMs !== undefined) {
     if (command !== 'render' && command !== 'preview') return '--tick-ms 只用于 render 或 preview';
+    if (command === 'preview' && flags.sim === undefined) return '--tick-ms 在 preview 下必须配合 --sim 使用';
     if (!Number.isSafeInteger(flags.tickMs)
       || flags.tickMs < MIN_TICK_MS
       || flags.tickMs > MAX_TICK_MS) {

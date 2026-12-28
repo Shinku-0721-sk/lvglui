@@ -603,7 +603,7 @@ const TOOLS = [
           type: 'integer',
           minimum: MIN_TICK_MS,
           maximum: MAX_TICK_MS,
-          description: `可选：虚拟时钟帧步长（${MIN_TICK_MS}..${MAX_TICK_MS} ms，默认 33）`,
+          description: `可选：虚拟时钟帧步长（${MIN_TICK_MS}..${MAX_TICK_MS} ms，默认 33；需配合 simCommand）`,
         },
         simSpeed: {
           type: 'number',
@@ -1353,6 +1353,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       }
     }
     if (args.tickMs !== undefined) {
+      if (args.simCommand === undefined) {
+        return errorResult('tickMs 必须配合 simCommand 使用');
+      }
       if (!Number.isSafeInteger(args.tickMs)
         || args.tickMs < MIN_TICK_MS
         || args.tickMs > MAX_TICK_MS) {
