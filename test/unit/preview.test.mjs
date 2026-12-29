@@ -494,3 +494,70 @@ test('M25a: previewProjectAsync runs real sim_sensor.mjs, writes temp trace in o
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-11: previewProject preserves previous simTraceFile when old preview.pid is alive or EPERM', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-preview-alive-'));
+  const buildDir = path.join(dir, 'build');
+  const uiDir = path.join(dir, 'ui');
+  fs.mkdirSync(buildDir, { recursive: true });
+  fs.mkdirSync(uiDir, { recursive: true });
+  fs.writeFileSync(path.join(buildDir, 'preview.exe'), 'stub-exe');
+  fs.writeFileSync(path.join(buildDir, 'ui.dll'), 'stub-dll');
+  const ctx = projectCtx({ toolDir: dir, root: dir, buildDir, uiDir });
+  const pidFile = previewPidPath(ctx);
+  const fakeSpawn = () => ({ pid: 999998, on() {}, unref() {} });
+
+  const makeManagedTrace = (hex) => {
+    const file = path.join(os.tmpdir(), `lvglui-preview-sim-${process.pid}-${hex}.json`);
+    fs.writeFileSync(file, '{}', 'utf8');
+    return file;
+  };
+
+  const created = [];
+  const origKill = process.kill;
+  try {
+    // 1. Alive PID (current process): oldTrace must survive.
+    const aliveTrace = makeManagedTrace('aa0000000001');
+    created.push(aliveTrace);
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: process.pid, simTraceFile: aliveTrace }), 'utf8');
+    const r1 = previewProject(ctx, { platform: 'win32', spawn: fakeSpawn });
+    assert.equal(r1.ok, true, JSON.stringify(r1.error));
+    assert.equal(fs.existsSync(aliveTrace), true, 'alive preview trace must not be deleted');
+
+    // 2. EPERM (process alive, no signal permission): oldTrace must survive.
+    const epermTrace = makeManagedTrace('aa0000000002');
+    created.push(epermTrace);
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: 424242, simTraceFile: epermTrace }), 'utf8');
+    process.kill = (pid, sig) => {
+      if (sig === 0 && pid === 424242) {
+        const err = new Error('EPERM');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return origKill.call(process, pid, sig);
+    };
+    const r2 = previewProject(ctx, { platform: 'win32', spawn: fakeSpawn });
+    assert.equal(r2.ok, true, JSON.stringify(r2.error));
+    assert.equal(fs.existsSync(epermTrace), true, 'EPERM preview trace must not be deleted');
+
+    // 3. ESRCH (process exited): oldTrace must be cleaned up.
+    const deadTrace = makeManagedTrace('aa0000000003');
+    created.push(deadTrace);
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: 424243, simTraceFile: deadTrace }), 'utf8');
+    process.kill = (pid, sig) => {
+      if (sig === 0 && pid === 424243) {
+        const err = new Error('ESRCH');
+        err.code = 'ESRCH';
+        throw err;
+      }
+      return origKill.call(process, pid, sig);
+    };
+    const r3 = previewProject(ctx, { platform: 'win32', spawn: fakeSpawn });
+    assert.equal(r3.ok, true, JSON.stringify(r3.error));
+    assert.equal(fs.existsSync(deadTrace), false, 'exited preview trace must be cleaned up');
+  } finally {
+    process.kill = origKill;
+    for (const file of created) fs.rmSync(file, { force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

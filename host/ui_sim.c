@@ -76,9 +76,10 @@ static uint32_t sim_effective_duration(const sim_trace_t * tr)
 
 static int sim_op_append(sim_trace_t * tr, const sim_op_t * src, const char * str_val)
 {
+    if(tr->op_count >= SIM_MAX_OPS) return -1;
     if(tr->op_count == tr->op_cap) {
-        size_t next_cap = tr->op_cap == 0 ? 64u : tr->op_cap * 2u;
-        if(next_cap < tr->op_cap) return -1;
+        size_t next_cap = tr->op_cap == 0 ? 64u : (tr->op_cap > SIM_MAX_OPS / 2u ? SIM_MAX_OPS : tr->op_cap * 2u);
+        if(next_cap < tr->op_cap || next_cap > SIZE_MAX / sizeof(sim_op_t)) return -1;
         sim_op_t * grown = (sim_op_t *)realloc(tr->ops, next_cap * sizeof(sim_op_t));
         if(!grown) return -1;
         tr->ops = grown;
@@ -503,7 +504,12 @@ static int sim_load_trace(const char * utf8_path, sim_trace_t * out, char * err,
                                     }
 
                                     if(sim_op_append(out, &op, sp) != 0) {
-                                        snprintf(err, err_cap, "out of memory storing sim set op");
+                                        if(out->op_count >= SIM_MAX_OPS) {
+                                            snprintf(err, err_cap, "sim trace op count exceeds %u", SIM_MAX_OPS);
+                                        }
+                                        else {
+                                            snprintf(err, err_cap, "out of memory storing sim set op");
+                                        }
                                         goto fail;
                                     }
                                     out->set_ops++;
@@ -649,7 +655,12 @@ static int sim_load_trace(const char * utf8_path, sim_trace_t * out, char * err,
                                     else { op.val_type = UI_MOCK_VAL_DOUBLE; op.d_val = val_d; }
 
                                     if(sim_op_append(out, &op, sp) != 0) {
-                                        snprintf(err, err_cap, "out of memory storing sim push op");
+                                        if(out->op_count >= SIM_MAX_OPS) {
+                                            snprintf(err, err_cap, "sim trace op count exceeds %u", SIM_MAX_OPS);
+                                        }
+                                        else {
+                                            snprintf(err, err_cap, "out of memory storing sim push op");
+                                        }
                                         goto fail;
                                     }
                                     out->push_ops++;
@@ -734,6 +745,11 @@ static int sim_load_trace(const char * utf8_path, sim_trace_t * out, char * err,
     if(*p != '\0') { snprintf(err, err_cap, "sim trace trailing characters"); goto fail; }
     if(!has_protocol || !has_events) {
         snprintf(err, err_cap, "sim trace requires 'protocol' and 'events'");
+        goto fail;
+    }
+    if(out->has_duration && have_prev_t && prev_t > out->duration_ms) {
+        snprintf(err, err_cap, "sim trace event 't' (%u) exceeds durationMs (%u)",
+                 prev_t, out->duration_ms);
         goto fail;
     }
 

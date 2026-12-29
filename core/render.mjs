@@ -507,6 +507,8 @@ export function simCoverageInfo(stdout) {
   }
   if (!isPlainObject(parsed)) return null;
   const strings = (value) => (Array.isArray(value) ? value.filter((v) => typeof v === 'string') : []);
+  const truncated = parsed.truncated === true;
+  const truncatedSets = strings(parsed.truncatedSets);
   return {
     accessedKeys: strings(parsed.accessedKeys),
     missingKeys: strings(parsed.missingKeys),
@@ -514,15 +516,23 @@ export function simCoverageInfo(stdout) {
     accessedTopics: strings(parsed.accessedTopics),
     missingTopics: strings(parsed.missingTopics),
     unusedTopics: strings(parsed.unusedTopics),
+    ...(truncated ? { truncated: true } : {}),
+    ...(truncated && truncatedSets.length > 0 ? { truncatedSets } : {}),
   };
 }
 
-// Human-readable `[sim-missing]` / `[sim-unused]` diagnostics for a coverage
-// report. Kept separate from tree diagnostics so existing `warnings` arrays
-// (and their tests) keep their exact shape.
+// Human-readable `[sim-missing]` / `[sim-unused]` / `[sim-truncated]` diagnostics
+// for a coverage report. Kept separate from tree diagnostics so existing
+// `warnings` arrays (and their tests) keep their exact shape.
 export function simCoverageWarnings(coverage) {
   if (!coverage) return [];
   const warnings = [];
+  if (coverage.truncated === true) {
+    const detail = Array.isArray(coverage.truncatedSets) && coverage.truncatedSets.length > 0
+      ? ` (truncated sets: ${coverage.truncatedSets.join(', ')})`
+      : '';
+    warnings.push(`[sim-truncated] coverage table reached capacity${detail}; results may be incomplete`);
+  }
   if (coverage.missingKeys.length > 0 || coverage.missingTopics.length > 0) {
     const parts = [];
     if (coverage.missingKeys.length > 0) parts.push(`missing keys: ${coverage.missingKeys.join(', ')}`);
@@ -536,6 +546,36 @@ export function simCoverageWarnings(coverage) {
     warnings.push(`[sim-unused] ${parts.join('; ')}`);
   }
   return warnings;
+}
+
+// Evaluate --strict-sim against a parsed coverage report. When a definition
+// table hit UI_MOCK_COV_CAP (`truncated: true`), do not fail strictly on
+// potentially-evicted entries from that table; untruncated tables are still
+// enforced strictly. Generic `truncated: true` without `truncatedSets` treats
+// both definition tables as potentially incomplete.
+export function evaluateStrictSim(simCoverage) {
+  if (simCoverage === null) {
+    return {
+      ok: false,
+      noCoverage: true,
+      missingKeys: [],
+      missingTopics: [],
+    };
+  }
+  const hasTruncatedSets = Array.isArray(simCoverage.truncatedSets)
+    && simCoverage.truncatedSets.length > 0;
+  const keysDefTruncated = simCoverage.truncated === true
+    && (!hasTruncatedSets || simCoverage.truncatedSets.includes('definedKeys'));
+  const topicsDefTruncated = simCoverage.truncated === true
+    && (!hasTruncatedSets || simCoverage.truncatedSets.includes('definedTopics'));
+  const missingKeys = keysDefTruncated ? [] : simCoverage.missingKeys;
+  const missingTopics = topicsDefTruncated ? [] : simCoverage.missingTopics;
+  return {
+    ok: missingKeys.length === 0 && missingTopics.length === 0,
+    noCoverage: false,
+    missingKeys,
+    missingTopics,
+  };
 }
 
 // Ask shot.exe for the page list (one name per line, render order). The names
@@ -1711,10 +1751,8 @@ export function renderProject(ctx, options = {}) {
     }
   }
 
-  const strictMissing = strictSim && simCoverage !== null
-    && (simCoverage.missingKeys.length > 0 || simCoverage.missingTopics.length > 0);
-  const strictNoCoverage = strictSim && simCoverage === null;
-  const strictSimOk = strictSim ? !(strictMissing || strictNoCoverage) : undefined;
+  const strictEval = strictSim ? evaluateStrictSim(simCoverage) : null;
+  const strictSimOk = strictEval ? strictEval.ok : undefined;
   const finalResult = {
     ...result,
     ok: true,
@@ -1740,15 +1778,15 @@ export function renderProject(ctx, options = {}) {
     toolchain: activeToolchainKind,
     ...(reportedVt !== null ? { virtualTimeMs: reportedVt } : {}),
   };
-  if (strictSim && !strictSimOk) {
+  if (strictEval && !strictEval.ok) {
     const parts = [];
-    if (simCoverage && simCoverage.missingKeys.length > 0) {
-      parts.push(`missing keys: [${simCoverage.missingKeys.join(', ')}]`);
+    if (strictEval.missingKeys.length > 0) {
+      parts.push(`missing keys: [${strictEval.missingKeys.join(', ')}]`);
     }
-    if (simCoverage && simCoverage.missingTopics.length > 0) {
-      parts.push(`missing topics: [${simCoverage.missingTopics.join(', ')}]`);
+    if (strictEval.missingTopics.length > 0) {
+      parts.push(`missing topics: [${strictEval.missingTopics.join(', ')}]`);
     }
-    const message = strictNoCoverage
+    const message = strictEval.noCoverage
       ? 'strict-sim failed: shot.exe did not report sim coverage (rebuild shot.exe)'
       : `strict-sim failed: ${parts.join('; ')}`;
     return {
@@ -1758,8 +1796,9 @@ export function renderProject(ctx, options = {}) {
         stage: 'strict-sim',
         message,
         ...(simCoverage
-          ? { missingKeys: simCoverage.missingKeys, missingTopics: simCoverage.missingTopics }
+          ? { missingKeys: strictEval.missingKeys, missingTopics: strictEval.missingTopics }
           : {}),
+        ...(simCoverage?.truncated ? { truncated: true } : {}),
         ...(simWarnings.length > 0 ? { warnings: simWarnings } : {}),
       },
     };

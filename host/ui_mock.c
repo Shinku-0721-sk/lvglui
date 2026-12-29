@@ -52,6 +52,7 @@ static uint32_t s_q_dropped = 0;
 typedef struct {
     char items[UI_MOCK_COV_CAP][UI_MOCK_COV_STR_MAX + 1];
     int count;
+    int truncated;
 } cov_set_t;
 
 static cov_set_t s_accessed_keys;
@@ -83,7 +84,10 @@ static int cov_set_contains(const cov_set_t * set, const char * value)
 static void cov_set_append(cov_set_t * set, const char * value)
 {
     if(!set || !value) return;
-    if(set->count >= UI_MOCK_COV_CAP) return; /* silently drop on overflow */
+    if(set->count >= UI_MOCK_COV_CAP) {
+        set->truncated = 1;
+        return;
+    }
     size_t len = strlen(value);
     if(len > UI_MOCK_COV_STR_MAX) len = UI_MOCK_COV_STR_MAX;
     memcpy(set->items[set->count], value, len);
@@ -194,6 +198,36 @@ void ui_mock_dump_coverage_json(FILE * out)
     cov_write_json_array(out, &missing_topics);
     fputs(",\"unusedTopics\":", out);
     cov_write_json_array(out, &unused_topics);
+    {
+        int any_truncated = s_accessed_keys.truncated || s_defined_keys.truncated
+            || s_sim_defined_keys.truncated || s_sim_defined_topics.truncated
+            || s_accessed_topics.truncated || s_consumed_topics.truncated
+            || missing_keys.truncated || unused_keys.truncated
+            || missing_topics.truncated || unused_topics.truncated;
+        if(any_truncated) {
+            int first = 1;
+            fputs(",\"truncated\":true,\"truncatedSets\":[", out);
+#define EMIT_TRUNC_SET(cond, name) do { \
+    if(cond) { \
+        if(!first) fputc(',', out); \
+        fputs("\"" name "\"", out); \
+        first = 0; \
+    } \
+} while(0)
+            EMIT_TRUNC_SET(s_accessed_keys.truncated, "accessedKeys");
+            EMIT_TRUNC_SET(s_defined_keys.truncated, "definedKeys");
+            EMIT_TRUNC_SET(s_sim_defined_keys.truncated, "simDefinedKeys");
+            EMIT_TRUNC_SET(s_sim_defined_topics.truncated, "definedTopics");
+            EMIT_TRUNC_SET(s_accessed_topics.truncated, "accessedTopics");
+            EMIT_TRUNC_SET(s_consumed_topics.truncated, "consumedTopics");
+            EMIT_TRUNC_SET(missing_keys.truncated, "missingKeys");
+            EMIT_TRUNC_SET(unused_keys.truncated, "unusedKeys");
+            EMIT_TRUNC_SET(missing_topics.truncated, "missingTopics");
+            EMIT_TRUNC_SET(unused_topics.truncated, "unusedTopics");
+#undef EMIT_TRUNC_SET
+            fputc(']', out);
+        }
+    }
     fputs("}\n", out);
 }
 
@@ -815,6 +849,7 @@ static int push_msg_prepare(uint32_t time_ms, const char * topic, ui_mock_val_ty
     if(!topic || !topic[0]) return -1;
     if(strlen(topic) > UI_MOCK_TOPIC_MAX) return -1;
     if(s_q_count >= UI_MOCK_QUEUE_CAP) {
+        cov_set_add(&s_sim_defined_topics, topic);
         s_q_dropped++;
         return -1;
     }

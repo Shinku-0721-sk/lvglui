@@ -29,7 +29,7 @@ extern "C" {
 #define UI_MOCK_QUEUE_CAP   1024
 #define UI_MOCK_TOPIC_MAX   63
 #define UI_MOCK_MSG_STR_MAX 255
-#define UI_MOCK_COV_CAP     128
+#define UI_MOCK_COV_CAP     256
 
 typedef enum {
     UI_MOCK_VAL_INT = 1,

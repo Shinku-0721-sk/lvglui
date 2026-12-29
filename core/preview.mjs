@@ -58,6 +58,17 @@ function sameDir(a, b) {
   return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM means the process still exists but we lack permission to signal it.
+    return e?.code === 'EPERM';
+  }
+}
+
 function removeManagedSimTraceFile(filePath) {
   if (typeof filePath !== 'string' || filePath === '') return false;
   try {
@@ -544,7 +555,7 @@ export function previewProject(ctx, options = {}) {
   const pidFile = previewPidPath(ctx);
   try {
     const prev = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
-    if (prev?.simTraceFile && prev.simTraceFile !== managedSimTraceFile) {
+    if (prev?.simTraceFile && prev.simTraceFile !== managedSimTraceFile && !isPidAlive(prev.pid)) {
       removeManagedSimTraceFile(prev.simTraceFile);
     }
   } catch {

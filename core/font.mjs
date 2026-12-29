@@ -718,6 +718,7 @@ export function fontAdd(ctx, options = {}) {
   if (dynamic === 'freetype') {
     const base = path.basename(sourceFont);
     if (!/\.(ttf|otf)$/i.test(base)) return fontFailure(`FreeType 需要 .ttf/.otf 字体文件: ${sourceFont}`);
+    if (/[%"\r\n]/.test(base)) return fontFailure(`FreeType 字体文件名不能包含 %、引号或换行: ${base}`);
     const fsPath = text(options.fsPath) || text(ctx.config?.font?.fsPath) || `A:/fonts/${base}`;
     if (fsPath === '' || /[\r\n"]/.test(fsPath)) return fontFailure('font.fsPath 不能为空或包含引号/换行');
     const cmakeIssue = cmakeProblem([toPosix(path.relative(uiDir, applyPath))]);

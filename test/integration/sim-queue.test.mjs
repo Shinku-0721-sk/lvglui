@@ -562,3 +562,157 @@ test('M26a: sim coverage diagnostics, strictSim gate (missing vs unused), baked 
     t.diagnostic('python/python3 not available; skipping demo-sensor Python thin SDK run');
   }
 });
+
+test('M28b host C11 regression: cov truncation (P1-6), dropped topic (P1-7), SIM_MAX_OPS (P1-8), ev.t > durationMs (P1-9)', {
+  timeout: 60 * 1000,
+}, (t) => {
+  const gccCandidates = [
+    'C:\\Users\\Shinku\\AppData\\Local\\lvglui\\toolchains\\w64devkit\\bin\\gcc.exe',
+    'gcc',
+    'cc',
+  ];
+  let cc = null;
+  for (const cand of gccCandidates) {
+    const probe = spawnSync(cand, ['--version'], { encoding: 'utf8', windowsHide: true });
+    if (probe.status === 0) {
+      cc = cand;
+      break;
+    }
+  }
+  if (!cc) {
+    if (process.env.LVGLUI_TEST_REQUIRE === '1') {
+      assert.fail('LVGLUI_TEST_REQUIRE=1 requires a C11 compiler for host regression test');
+    }
+    t.diagnostic('no C11 compiler found; skipping host C11 regression test');
+    return;
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-m28b-c11-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const hostDir = path.join(repoRoot, 'host');
+  const harnessPath = path.join(tmp, 'harness.c');
+  const binPath = path.join(tmp, process.platform === 'win32' ? 'harness.exe' : 'harness');
+
+  const harnessCode = `
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ui_host.h"
+#include "ui_mock.h"
+#include "ui_sim.h"
+
+/* Minimal stubs for ui_host functions referenced by ui_sim.c */
+static uint32_t s_fake_vt = 0u;
+void ui_set_sim_hook(void (*hook)(uint32_t vt)) { (void)hook; }
+uint32_t ui_tick_get(void) { return s_fake_vt; }
+void ui_advance_ms(uint32_t ms) { s_fake_vt += ms; }
+void ui_timers_run(void) {}
+int ui_tick(uint32_t ms) { s_fake_vt += ms; return 0; }
+int ui_is_attached(void) { return 1; }
+
+static void write_file(const char * path, const char * content) {
+    FILE * f = fopen(path, "wb");
+    assert(f != NULL);
+    fputs(content, f);
+    fclose(f);
+}
+
+int main(int argc, char ** argv) {
+    assert(argc == 4);
+    const char * trace_ops = argv[1];
+    const char * trace_over = argv[2];
+    const char * cov_out = argv[3];
+
+    /* P1-7: queue full drop still records topic in s_sim_defined_topics. */
+    ui_mock_clear();
+    for(int i = 0; i < UI_MOCK_QUEUE_CAP; i++) {
+        int rc = ui_mock_push_int((uint32_t)i, "fill_topic", i);
+        assert(rc == 0);
+    }
+    assert(ui_mock_push_int(9999u, "dropped_topic", 42) == -1);
+    assert(ui_mock_msg_dropped() == 1u);
+    ui_mock_msg_t msg;
+    (void)ui_mock_pop_msg_by_topic("dropped_topic", &msg);
+
+    FILE * fcov = fopen(cov_out, "wb");
+    assert(fcov != NULL);
+    ui_mock_dump_coverage_json(fcov);
+    fclose(fcov);
+
+    /* P1-6: overflowing UI_MOCK_COV_CAP sets truncated=true and lists truncatedSets. */
+    ui_mock_clear();
+    for(int i = 0; i < UI_MOCK_COV_CAP + 5; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "k_%03d", i);
+        (void)ui_mock_get_double(key, 0.0);
+    }
+    FILE * fcov2 = fopen(cov_out, "ab");
+    assert(fcov2 != NULL);
+    ui_mock_dump_coverage_json(fcov2);
+    fclose(fcov2);
+
+    /* P1-8: trace exceeding SIM_MAX_OPS is rejected cleanly. */
+    FILE * fops = fopen(trace_ops, "wb");
+    assert(fops != NULL);
+    fputs("{\\"protocol\\":\\"lvglui-sim-v1\\",\\"durationMs\\":100,\\"tickMs\\":16,\\"events\\":[{\\"t\\":0,\\"push\\":[", fops);
+    for(uint32_t i = 0; i < SIM_MAX_OPS + 1u; i++) {
+        if(i > 0u) fputc(',', fops);
+        fputs("{\\"topic\\":\\"a\\",\\"value\\":1}", fops);
+    }
+    fputs("]}]}", fops);
+    fclose(fops);
+    int rc_ops = ui_sim_load_file(trace_ops);
+    assert(rc_ops == -1);
+    assert(strstr(ui_sim_last_error(), "op count exceeds") != NULL);
+
+    /* P1-9: ev.t > durationMs rejected even when durationMs comes AFTER events. */
+    write_file(trace_over, "{\\"protocol\\":\\"lvglui-sim-v1\\",\\"events\\":[{\\"t\\":200,\\"set\\":{\\"a\\":1}}],\\"durationMs\\":100}");
+    int rc_over = ui_sim_load_file(trace_over);
+    assert(rc_over == -1);
+    assert(strstr(ui_sim_last_error(), "exceeds durationMs") != NULL);
+
+    printf("C11_OK\\n");
+    return 0;
+}
+`;
+  fs.writeFileSync(harnessPath, harnessCode, 'utf8');
+
+  const compile = spawnSync(
+    cc,
+    [
+      '-std=c11', '-Wall', '-Wextra', '-Wpedantic',
+      `-I${hostDir}`,
+      harnessPath,
+      path.join(hostDir, 'ui_mock.c'),
+      path.join(hostDir, 'ui_sim.c'),
+      path.join(hostDir, 'path_utf8.c'),
+      '-o', binPath,
+    ],
+    { encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(compile.status, 0, `compile failed:\n${compile.stdout}\n${compile.stderr}`);
+
+  const traceOps = path.join(tmp, 'ops.json');
+  const traceOver = path.join(tmp, 'over.json');
+  const covOut = path.join(tmp, 'cov.txt');
+  const run = spawnSync(binPath, [traceOps, traceOver, covOut], { encoding: 'utf8', windowsHide: true });
+  assert.equal(run.status, 0, `harness failed:\n${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /C11_OK/);
+
+  const covLines = fs.readFileSync(covOut, 'utf8').trim().split(/\r?\n/);
+  assert.equal(covLines.length, 2);
+
+  // P1-7 assertion: dropped_topic is NOT reported in missingTopics.
+  const cov1 = JSON.parse(covLines[0].slice('sim_cov '.length));
+  assert.deepEqual(cov1.missingTopics, []);
+  assert.ok(cov1.accessedTopics.includes('dropped_topic'));
+  assert.equal(cov1.truncated, undefined);
+
+  // P1-6 assertion: overflow sets truncated:true and truncatedSets includes accessedKeys.
+  const cov2 = JSON.parse(covLines[1].slice('sim_cov '.length));
+  assert.equal(cov2.truncated, true);
+  assert.ok(Array.isArray(cov2.truncatedSets) && cov2.truncatedSets.includes('accessedKeys'));
+});

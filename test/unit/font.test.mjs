@@ -638,3 +638,27 @@ test('P0-5: fontOff and fontAdd refuse symlink/junction <uiDir>/fonts pointing o
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('P1-5: fontAdd freetype rejects font filenames containing % before copying or writing config', () => {
+  const { root, uiDir, ctx } = fixture();
+  try {
+    const badFont = path.join(root, 'noto%16.ttf');
+    fs.writeFileSync(badFont, 'fake-ttf', 'utf8');
+    const cfgPath = path.join(root, 'lvglui.json');
+    const cmakePath = path.join(uiDir, 'CMakeLists.txt');
+    const beforeCmake = fs.readFileSync(cmakePath, 'utf8');
+
+    const res = fontAdd(ctx, {
+      fontPath: badFont,
+      dynamic: 'freetype',
+      size: 16,
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.problems.join('\n'), /%/);
+    assert.equal(fs.existsSync(cfgPath), false, 'lvglui.json must not be written');
+    assert.equal(fs.existsSync(path.join(uiDir, 'fonts', 'noto%16.ttf')), false, 'font must not be copied');
+    assert.equal(fs.readFileSync(cmakePath, 'utf8'), beforeCmake);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

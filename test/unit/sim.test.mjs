@@ -12,6 +12,8 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 import {
+  MAX_SIM_FILE_BYTES,
+  MAX_SIM_LINE_BYTES,
   SIM_PROTOCOL,
   SIM_SDK_DIR,
   SIM_SDK_NODE_FILE,
@@ -804,4 +806,215 @@ run_tick(handler, 16)
   assert.ok(pushEvents.some((ev) => ev.push.some((p) => p.topic === 'pulse')));
   assert.equal(fs.existsSync(path.join(SIM_SDK_PYTHON_DIR, '__pycache__')), false,
     'running sim_sensor.py must not write sdk/python/__pycache__');
+});
+
+test('P1-9: validateSimTrace rejects unknown top-level keys and ev.t > durationMs', () => {
+  assert.throws(
+    () => validateSimTrace({
+      protocol: SIM_PROTOCOL,
+      durationMs: 100,
+      tickMs: 16,
+      extraUnknown: 123,
+      events: [],
+    }),
+    /未知顶层字段.*extraUnknown/,
+  );
+  assert.throws(
+    () => validateSimTrace({
+      protocol: SIM_PROTOCOL,
+      durationMs: 100,
+      tickMs: 16,
+      events: [{ t: 101, set: { a: 1 } }],
+    }),
+    /超过 durationMs/,
+  );
+  // Boundary ev.t === durationMs stays valid.
+  const ok = validateSimTrace({
+    protocol: SIM_PROTOCOL,
+    durationMs: 100,
+    tickMs: 16,
+    events: [{ t: 100, set: { a: 1 } }],
+  });
+  assert.equal(ok.events[0].t, 100);
+});
+
+test('P1-12: runSimulator rejects oversized single line (>1 MiB) and oversized accumulated trace (>16 MiB)', async (t) => {
+  const dir = tempDir(t);
+
+  // 1. Single line > MAX_SIM_LINE_BYTES (without needing huge memory).
+  const hugeLine = writeScript(dir, 'huge-line.mjs', `
+    process.stdout.write(' '.repeat(${MAX_SIM_LINE_BYTES + 16}) + '{"done":true}\\n');
+  `);
+  await assert.rejects(
+    runSimulator({ command: [process.execPath, hugeLine], durationMs: 100, timeoutMs: 5000 }),
+    /单行超过上限/,
+  );
+
+  // 2. Multi-event trace exceeding MAX_SIM_FILE_BYTES (16 MiB).
+  const hugeTrace = writeScript(dir, 'huge-trace.mjs', `
+    const obj = {};
+    for (let k = 0; k < 120; k++) {
+      obj['k' + String(k).padStart(3, '0')] = 'x'.repeat(240);
+    }
+    const line = JSON.stringify({ set: obj }) + '\\n';
+    for (let i = 0; i < 650; i++) {
+      if (!process.stdout.write(line)) {
+        await new Promise((r) => process.stdout.once('drain', r));
+      }
+    }
+    process.stdout.write('{"done":true}\\n');
+  `);
+  await assert.rejects(
+    runSimulator({ command: [process.execPath, hugeTrace], durationMs: 1000, timeoutMs: 10000 }),
+    new RegExp(`累积体积超过上限 ${MAX_SIM_FILE_BYTES}`),
+  );
+  assert.equal(MAX_SIM_LINE_BYTES, 1024 * 1024);
+  assert.equal(MAX_SIM_FILE_BYTES, 16 * 1024 * 1024);
+});
+
+test('P1-13: buildSimEnv injects UTF-8 Python defaults (respecting user overrides) and decodes Chinese ensure_ascii=False', async (t) => {
+  const fresh = buildSimEnv({ Path: 'C:\\Windows' });
+  assert.equal(fresh.PYTHONUTF8, '1');
+  assert.equal(fresh.PYTHONIOENCODING, 'utf-8');
+
+  const overridden = buildSimEnv({ pythonutf8: '0', PythonIoEncoding: 'latin-1' });
+  const utf8Keys = Object.keys(overridden).filter((k) => k.toLowerCase() === 'pythonutf8');
+  const ioKeys = Object.keys(overridden).filter((k) => k.toLowerCase() === 'pythonioencoding');
+  assert.equal(utf8Keys.length, 1);
+  assert.equal(overridden[utf8Keys[0]], '0');
+  assert.equal(ioKeys.length, 1);
+  assert.equal(overridden[ioKeys[0]], 'latin-1');
+
+  const python = findPython();
+  if (!python) {
+    if (process.env.LVGLUI_TEST_REQUIRE === '1') {
+      assert.fail('LVGLUI_TEST_REQUIRE=1 requires Python 3 for UTF-8 sim test');
+    }
+    t.diagnostic('python/python3 not available; skipping Python UTF-8 pipe check');
+    return;
+  }
+
+  const dir = tempDir(t);
+  const utf8Py = writeScript(dir, 'utf8_cn.py', `
+import json
+import sys
+from lvglui_sim import done
+
+sys.stdout.write(json.dumps({"set": {"label": "温度"}}, ensure_ascii=False) + "\\n")
+sys.stdout.flush()
+done()
+`);
+  const res = await runSimulator({
+    command: [python, '-u', utf8Py],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(res.simTrace.events[0].set.label, '温度');
+});
+
+test('P1-14/P1-15: Node thin SDK rejects NaN/Infinity/float/bool and short-circuits on write failure', async (t) => {
+  const dir = tempDir(t);
+  const sdkUrl = pathToFileURL(SIM_SDK_NODE_FILE).href;
+  const check = writeScript(dir, 'node-sdk-validation.mjs', `
+    import assert from 'node:assert/strict';
+    import { send, push, emit, wait, runTick } from ${JSON.stringify(sdkUrl)};
+
+    // Non-finite numbers rejected in send, push, emit.
+    assert.throws(() => send({ a: Number.NaN }), RangeError);
+    assert.throws(() => send({ a: Number.POSITIVE_INFINITY }), RangeError);
+    assert.throws(() => push('t', Number.NEGATIVE_INFINITY), RangeError);
+    await assert.rejects(() => emit({ set: { x: Number.NaN } }), RangeError);
+    await assert.rejects(() => emit({ push: [{ topic: 't', value: Number.POSITIVE_INFINITY }] }), RangeError);
+
+    // Non-integer / bool / negative / NaN / Infinity rejected in wait, emit.at, emit.wait, runTick.interval.
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 0.5, -1, true, false, '10']) {
+      await assert.rejects(() => wait(bad), RangeError);
+      await assert.rejects(() => emit({ at: bad }), RangeError);
+      await assert.rejects(() => emit({ wait: bad }), RangeError);
+      await assert.rejects(() => runTick(() => ({}), { interval: bad }), RangeError);
+    }
+
+    // Write failure short-circuits wait() and runTick() immediately without blocking on stdin.
+    const original = process.stdout.write.bind(process.stdout);
+    process.stdout.write = () => { throw new Error('broken-pipe'); };
+    const waitOk = await wait(10);
+    assert.equal(waitOk, false);
+    await runTick(() => { throw new Error('handler must not run after failed hello write'); }, { interval: 16 });
+    original('OK\\n');
+    process.exit(0);
+  `);
+  const run = spawnSync(process.execPath, [check], {
+    encoding: 'utf8',
+    input: '',
+    timeout: 5000,
+    windowsHide: true,
+  });
+  assert.equal(run.status, 0, `stdout=${run.stdout}\nstderr=${run.stderr}`);
+  assert.match(run.stdout, /^OK$/m);
+});
+
+test('P1-14/P1-15: Python thin SDK rejects NaN/Infinity/float/bool and short-circuits on write failure', (t) => {
+  const python = findPython();
+  if (!python) {
+    if (process.env.LVGLUI_TEST_REQUIRE === '1') {
+      assert.fail('LVGLUI_TEST_REQUIRE=1 requires Python 3 for SDK validation test');
+    }
+    t.diagnostic('python/python3 not available; skipping Python SDK validation checks');
+    return;
+  }
+  const dir = tempDir(t);
+  const checkPy = writeScript(dir, 'py_sdk_validation.py', `
+import math
+import sys
+from lvglui_sim import send, push, emit, wait, run_tick
+
+def expect_raises(exc_types, fn, label):
+    try:
+        fn()
+    except exc_types:
+        return
+    raise AssertionError(f"{label} did not raise {exc_types}")
+
+# Non-finite floats must raise ValueError (not emit invalid JSON NaN/Infinity).
+expect_raises(ValueError, lambda: send(a=math.nan), "send(nan)")
+expect_raises(ValueError, lambda: send(a=math.inf), "send(inf)")
+expect_raises(ValueError, lambda: push("p", -math.inf), "push(-inf)")
+expect_raises(ValueError, lambda: emit(set={"a": math.nan}), "emit(nan)")
+
+# wait / emit(at/wait) / run_tick(interval) reject bool, float, NaN, Infinity, negative.
+for bad in (True, False, 0.5, math.nan, math.inf, -1, "10"):
+    expect_raises((TypeError, ValueError), lambda b=bad: wait(b), f"wait({bad!r})")
+    expect_raises((TypeError, ValueError), lambda b=bad: emit(at=b), f"emit(at={bad!r})")
+    expect_raises((TypeError, ValueError), lambda b=bad: emit(wait=b), f"emit(wait={bad!r})")
+    expect_raises((TypeError, ValueError), lambda b=bad: run_tick(lambda *_: {}, interval=b), f"run_tick(interval={bad!r})")
+
+# Write failure short-circuits wait() and run_tick() without blocking on stdin.
+class Boom:
+    def write(self, _):
+        raise BrokenPipeError("broken")
+    def flush(self):
+        pass
+
+real = sys.stdout
+sys.stdout = Boom()
+assert wait(10) is False
+def must_not_run(*_):
+    raise AssertionError("handler should not run after hello write failure")
+run_tick(must_not_run, interval=16)
+sys.stdout = real
+sys.stdout.write("OK\\n")
+sys.stdout.flush()
+sys.exit(0)
+`);
+  const run = spawnSync(python, ['-u', checkPy], {
+    encoding: 'utf8',
+    input: '',
+    env: buildSimEnv(process.env),
+    timeout: 5000,
+    windowsHide: true,
+  });
+  assert.equal(run.status, 0, `stdout=${run.stdout}\nstderr=${run.stderr}`);
+  assert.match(run.stdout, /^OK$/m);
 });

@@ -1718,6 +1718,12 @@ static int reload_mock(void)
     release_inputs();
     p_detach();
     if(g_sim_active && p_sim_reset && p_sim_step_to) {
+        if(p_mock_clear) {
+            p_mock_clear();
+            if(p_mock_load(g_mock_file_utf8) != 0) {
+                fprintf(stderr, "[host] mock reload failed after clearing queue\n");
+            }
+        }
         p_sim_reset();
         (void)p_sim_step_to(0u);
     }

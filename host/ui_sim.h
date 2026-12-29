@@ -15,6 +15,7 @@ extern "C" {
 
 #define SIM_MAX_FILE_BYTES  (16u * 1024u * 1024u)
 #define SIM_MAX_EVENTS      50000u
+#define SIM_MAX_OPS         200000u
 #define SIM_MAX_DURATION_MS 600000u
 #define SIM_MIN_TICK_MS     1
 #define SIM_MAX_TICK_MS     33

@@ -7,7 +7,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { memInfo, renderProject, scrollInfo } from '../../core/render.mjs';
+import {
+  evaluateStrictSim,
+  memInfo,
+  renderProject,
+  scrollInfo,
+  simCoverageInfo,
+  simCoverageWarnings,
+} from '../../core/render.mjs';
 
 const TOOL_DIR = path.resolve(import.meta.dirname, '../..');
 
@@ -173,4 +180,52 @@ test('P1-30: scrollInfo takes the last scroll line so UI printf cannot spoof scr
   assert.deepEqual(parsed, { target: 'list', x: 0, y: 120 });
   assert.deepEqual(scrollInfo('scroll - 12 34\n'), { target: null, x: 12, y: 34 });
   assert.equal(scrollInfo('mem total=1\n'), null);
+});
+
+test('P1-6: simCoverageInfo/Warnings and evaluateStrictSim handle truncated coverage tables', () => {
+  // Non-truncated payload stays backward compatible (no truncated field).
+  const normal = simCoverageInfo(
+    'sim_cov {"accessedKeys":["a"],"missingKeys":[],"unusedKeys":[],"accessedTopics":[],"missingTopics":[],"unusedTopics":[]}\n',
+  );
+  assert.deepEqual(normal, {
+    accessedKeys: ['a'],
+    missingKeys: [],
+    unusedKeys: [],
+    accessedTopics: [],
+    missingTopics: [],
+    unusedTopics: [],
+  });
+  assert.deepEqual(simCoverageWarnings(normal), []);
+
+  // definedKeys truncated: missingKeys must NOT fail strict-sim, but untruncated missingTopics STILL fails.
+  const keysTrunc = simCoverageInfo(
+    'sim_cov {"accessedKeys":["k"],"missingKeys":["k"],"unusedKeys":[],"accessedTopics":["t"],"missingTopics":["t"],"unusedTopics":[],"truncated":true,"truncatedSets":["definedKeys"]}\n',
+  );
+  assert.equal(keysTrunc.truncated, true);
+  assert.deepEqual(keysTrunc.truncatedSets, ['definedKeys']);
+  const keysTruncWarnings = simCoverageWarnings(keysTrunc);
+  assert.ok(keysTruncWarnings.some((w) => w.startsWith('[sim-truncated]') && w.includes('definedKeys')));
+
+  const evalPartial = evaluateStrictSim(keysTrunc);
+  assert.equal(evalPartial.ok, false);
+  assert.deepEqual(evalPartial.missingKeys, []);
+  assert.deepEqual(evalPartial.missingTopics, ['t']);
+
+  // Only definedKeys truncated with no missingTopics: strict-sim passes (no false failure).
+  const keysOnlyTrunc = simCoverageInfo(
+    'sim_cov {"accessedKeys":["k"],"missingKeys":["k"],"unusedKeys":[],"accessedTopics":[],"missingTopics":[],"unusedTopics":[],"truncated":true,"truncatedSets":["definedKeys"]}\n',
+  );
+  assert.equal(evaluateStrictSim(keysOnlyTrunc).ok, true);
+
+  // Generic truncated:true without truncatedSets suppresses false failures from either table.
+  const genericTrunc = simCoverageInfo(
+    'sim_cov {"accessedKeys":["k"],"missingKeys":["k"],"unusedKeys":[],"accessedTopics":["t"],"missingTopics":["t"],"unusedTopics":[],"truncated":true}\n',
+  );
+  assert.equal(genericTrunc.truncated, true);
+  assert.equal(evaluateStrictSim(genericTrunc).ok, true);
+  assert.ok(simCoverageWarnings(genericTrunc).some((w) => w.startsWith('[sim-truncated]')));
+
+  // Missing coverage always fails strict-sim.
+  assert.equal(evaluateStrictSim(null).ok, false);
+  assert.equal(evaluateStrictSim(null).noCoverage, true);
 });

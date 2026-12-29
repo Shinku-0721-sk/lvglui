@@ -13,12 +13,33 @@ import json
 import os
 import sys
 
+def _configure_stdio_utf8():
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+_configure_stdio_utf8()
+
 _state = {"done": False, "crashed": False, "tick": False, "aborted": False}
 
 
+def _require_nonneg_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+    return value
+
+
 def _write(obj):
+    payload = json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n"
     try:
-        sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        sys.stdout.write(payload)
         sys.stdout.flush()
         return True
     except (BrokenPipeError, OSError, ValueError):
@@ -65,9 +86,9 @@ def emit(set=None, push=None, at=None, wait=None):
     if push is not None:
         msg["push"] = push
     if at is not None:
-        msg["at"] = at
+        msg["at"] = _require_nonneg_int(at, "at")
     if wait is not None:
-        msg["wait"] = int(wait)
+        msg["wait"] = _require_nonneg_int(wait, "wait")
     ok = _write(msg)
     if not ok:
         return False
@@ -80,7 +101,9 @@ def emit(set=None, push=None, at=None, wait=None):
 
 
 def wait(ms):
-    _write({"wait": int(ms)})
+    ms = _require_nonneg_int(ms, "wait")
+    if not _write({"wait": ms}):
+        return False
     ack = _read_ack()
     if ack is None:
         return False
@@ -98,8 +121,9 @@ def run_tick(handler, interval=None):
     _state["tick"] = True
     hello = {"hello": "tick"}
     if interval is not None:
-        hello["interval"] = int(interval)
-    _write(hello)
+        hello["interval"] = _require_nonneg_int(interval, "interval")
+    if not _write(hello):
+        return
     while True:
         line = sys.stdin.readline()
         if not line:

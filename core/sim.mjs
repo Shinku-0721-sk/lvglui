@@ -8,7 +8,6 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { MAX_MOCK_ENTRIES, validateMockObject } from './mock.mjs';
@@ -31,6 +30,8 @@ export const MIN_SIM_TIMEOUT_MS = 100;
 export const MAX_SIM_TIMEOUT_MS = 120000;
 export const MAX_SIM_TOPIC_BYTES = 63;
 export const MAX_SIM_STR_BYTES = 255;
+export const MAX_SIM_LINE_BYTES = 1024 * 1024;
+export const MAX_SIM_FILE_BYTES = 16 * 1024 * 1024;
 
 const MAX_STDERR_TAIL = 4096;
 const GRACEFUL_EXIT_MS = 500;
@@ -305,6 +306,11 @@ export function validateSimTrace(trace, { maxEvents = DEFAULT_MAX_SIM_EVENTS } =
   if (!isPlainObject(trace)) {
     throw new Error('simTrace 必须是 JSON 对象');
   }
+  for (const k of Object.keys(trace)) {
+    if (k !== 'protocol' && k !== 'durationMs' && k !== 'tickMs' && k !== 'events') {
+      throw new Error(`simTrace 包含未知顶层字段: ${JSON.stringify(k)}`);
+    }
+  }
   if (trace.protocol !== SIM_PROTOCOL) {
     throw new Error(`simTrace.protocol 必须是 ${JSON.stringify(SIM_PROTOCOL)}，收到 ${JSON.stringify(trace.protocol)}`);
   }
@@ -334,6 +340,9 @@ export function validateSimTrace(trace, { maxEvents = DEFAULT_MAX_SIM_EVENTS } =
     }
     if (!Number.isSafeInteger(ev.t) || ev.t < 0 || ev.t > MAX_SIM_DURATION_MS) {
       throw new Error(`${label}.t 必须是 0..${MAX_SIM_DURATION_MS} 的整数`);
+    }
+    if (ev.t > trace.durationMs) {
+      throw new Error(`${label}.t (${ev.t}) 超过 durationMs (${trace.durationMs})`);
     }
     if (ev.t < prevT) {
       throw new Error(`${label}.t (${ev.t}) 小于上一事件时间 (${prevT})，必须单调非减`);
@@ -447,8 +456,15 @@ export function buildSimEnv(baseEnv = process.env, { platform = process.platform
     if (existingKey && existingKey !== 'PYTHONPATH') delete env[existingKey];
     env.PYTHONPATH = next;
   }
-  if (!Object.keys(env).some((key) => key.toLowerCase() === 'pythondontwritebytecode')) {
+  const hasEnvKey = (name) => Object.keys(env).some((key) => key.toLowerCase() === name.toLowerCase());
+  if (!hasEnvKey('PYTHONDONTWRITEBYTECODE')) {
     env.PYTHONDONTWRITEBYTECODE = '1';
+  }
+  if (!hasEnvKey('PYTHONUTF8')) {
+    env.PYTHONUTF8 = '1';
+  }
+  if (!hasEnvKey('PYTHONIOENCODING')) {
+    env.PYTHONIOENCODING = 'utf-8';
   }
   env.LVGLUI_SDK_DIR = SIM_SDK_DIR;
   env.LVGLUI_SDK_NODE = SIM_SDK_NODE_FILE;
@@ -508,6 +524,12 @@ export async function runSimulator(options = {}) {
     let events = [];
     let setOps = 0;
     let pushOps = 0;
+    let stdoutChunks = [];
+    let stdoutPendingBytes = 0;
+    let traceBytes = Buffer.byteLength(
+      JSON.stringify({ protocol: SIM_PROTOCOL, durationMs, tickMs, events: [] }),
+      'utf8',
+    );
 
     let child;
     try {
@@ -524,8 +546,6 @@ export async function runSimulator(options = {}) {
       return;
     }
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-
     const clearTimers = () => {
       clearTimeout(wallTimer);
       if (gracefulTimer) {
@@ -539,7 +559,9 @@ export async function runSimulator(options = {}) {
       settled = true;
       failedError = new Error(stderrTail ? `${message}\n[sim stderr]\n${stderrTail.trim()}` : message);
       clearTimers();
-      rl.close();
+      stdoutChunks = [];
+      stdoutPendingBytes = 0;
+      try { child.stdout.destroy(); } catch { /* ignore */ }
       killProcessTree(child);
       reject(failedError);
     };
@@ -548,7 +570,8 @@ export async function runSimulator(options = {}) {
       if (settled) return;
       settled = true;
       clearTimers();
-      rl.close();
+      stdoutChunks = [];
+      stdoutPendingBytes = 0;
       const simTrace = {
         protocol: SIM_PROTOCOL,
         durationMs,
@@ -598,14 +621,23 @@ export async function runSimulator(options = {}) {
         throw new Error(`模拟事件数超过上限 ${maxEvents}`);
       }
       const ev = { t };
+      let addSetOps = 0;
+      let addPushOps = 0;
       if (setObj) {
         ev.set = setObj;
-        setOps += Object.keys(setObj).length;
+        addSetOps = Object.keys(setObj).length;
       }
       if (pushArr) {
         ev.push = pushArr;
-        pushOps += pushArr.length;
+        addPushOps = pushArr.length;
       }
+      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8') + (events.length > 0 ? 1 : 0);
+      if (traceBytes + evBytes > MAX_SIM_FILE_BYTES) {
+        throw new Error(`模拟 trace 累积体积超过上限 ${MAX_SIM_FILE_BYTES} 字节`);
+      }
+      traceBytes += evBytes;
+      setOps += addSetOps;
+      pushOps += addPushOps;
       events.push(ev);
     };
 
@@ -644,8 +676,12 @@ export async function runSimulator(options = {}) {
       writeToChild({ t, dt, done, events: [] });
     };
 
-    rl.on('line', (rawLine) => {
+    const handleStdoutLine = (lineBuf) => {
       if (settled) return;
+      const trimmedBuf = (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0D)
+        ? lineBuf.subarray(0, lineBuf.length - 1)
+        : lineBuf;
+      const rawLine = trimmedBuf.toString('utf8');
       lineNo++;
       const trimmed = rawLine.trim();
       if (trimmed === '') return;
@@ -764,6 +800,56 @@ export async function runSimulator(options = {}) {
       } catch (e) {
         failNow(`模拟输出第 ${lineNo} 行协议错误: ${e.message}`);
       }
+    };
+
+    child.stdout.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      let offset = 0;
+      while (offset < buf.length && !settled) {
+        const nl = buf.indexOf(0x0A, offset);
+        if (nl === -1) {
+          const restLen = buf.length - offset;
+          if (stdoutPendingBytes + restLen > MAX_SIM_LINE_BYTES) {
+            stdoutChunks = [];
+            stdoutPendingBytes = 0;
+            failNow(`模拟输出单行超过上限 ${MAX_SIM_LINE_BYTES} 字节`);
+            return;
+          }
+          stdoutChunks.push(buf.subarray(offset));
+          stdoutPendingBytes += restLen;
+          return;
+        }
+        const segLen = nl - offset;
+        if (stdoutPendingBytes + segLen > MAX_SIM_LINE_BYTES) {
+          stdoutChunks = [];
+          stdoutPendingBytes = 0;
+          failNow(`模拟输出单行超过上限 ${MAX_SIM_LINE_BYTES} 字节`);
+          return;
+        }
+        const seg = buf.subarray(offset, nl);
+        let lineBuf;
+        if (stdoutChunks.length === 0) {
+          lineBuf = seg;
+        } else {
+          stdoutChunks.push(seg);
+          lineBuf = Buffer.concat(stdoutChunks, stdoutPendingBytes + segLen);
+          stdoutChunks = [];
+          stdoutPendingBytes = 0;
+        }
+        offset = nl + 1;
+        handleStdoutLine(lineBuf);
+      }
+    });
+
+    child.stdout.on('end', () => {
+      if (settled || stdoutPendingBytes === 0) return;
+      const lineBuf = stdoutChunks.length === 1
+        ? stdoutChunks[0]
+        : Buffer.concat(stdoutChunks, stdoutPendingBytes);
+      stdoutChunks = [];
+      stdoutPendingBytes = 0;
+      handleStdoutLine(lineBuf);
     });
   });
 }

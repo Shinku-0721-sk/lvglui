@@ -93,8 +93,37 @@ async function awaitAck() {
   return ack.done !== true;
 }
 
+function requireNonNegSafeInt(value, name) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${name} must be a non-negative safe integer, got ${String(value)}`);
+  }
+  return value;
+}
+
+function assertFiniteNumbers(value, label = 'value') {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`${label} must be a finite number, got ${String(value)}`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertFiniteNumbers(value[i], `${label}[${i}]`);
+    }
+    return;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const key of Object.keys(value)) {
+      assertFiniteNumbers(value[key], `${label}.${key}`);
+    }
+  }
+}
+
 export function send(values = {}) {
-  writeLine({ set: values !== null && typeof values === 'object' && !Array.isArray(values) ? values : {} });
+  const setObj = values !== null && typeof values === 'object' && !Array.isArray(values) ? values : {};
+  assertFiniteNumbers(setObj, 'set');
+  writeLine({ set: setObj });
 }
 
 export function setValues(values = {}) {
@@ -102,17 +131,26 @@ export function setValues(values = {}) {
 }
 
 export function push(topic, value) {
+  assertFiniteNumbers(value, 'push.value');
   writeLine({ push: { topic, value } });
 }
 
 export async function emit(message = {}) {
   const input = message !== null && typeof message === 'object' ? message : {};
   const msg = {};
-  if (input.set !== undefined && input.set !== null) msg.set = input.set;
-  if (input.push !== undefined && input.push !== null) msg.push = input.push;
-  if (input.at !== undefined && input.at !== null) msg.at = input.at;
+  if (input.set !== undefined && input.set !== null) {
+    assertFiniteNumbers(input.set, 'set');
+    msg.set = input.set;
+  }
+  if (input.push !== undefined && input.push !== null) {
+    assertFiniteNumbers(input.push, 'push');
+    msg.push = input.push;
+  }
+  if (input.at !== undefined && input.at !== null) {
+    msg.at = requireNonNegSafeInt(input.at, 'at');
+  }
   const hasWait = input.wait !== undefined && input.wait !== null;
-  if (hasWait) msg.wait = Math.trunc(Number(input.wait));
+  if (hasWait) msg.wait = requireNonNegSafeInt(input.wait, 'wait');
   const ok = writeLine(msg);
   if (!ok) return false;
   if (!hasWait) return true;
@@ -120,7 +158,8 @@ export async function emit(message = {}) {
 }
 
 export async function wait(ms) {
-  writeLine({ wait: Math.trunc(Number(ms)) });
+  const delay = requireNonNegSafeInt(ms, 'wait');
+  if (!writeLine({ wait: delay })) return false;
   return awaitAck();
 }
 
@@ -135,9 +174,9 @@ export async function runTick(handler, options = {}) {
   const opts = options !== null && typeof options === 'object' ? options : {};
   const hello = { hello: 'tick' };
   if (opts.interval !== undefined && opts.interval !== null) {
-    hello.interval = Math.trunc(Number(opts.interval));
+    hello.interval = requireNonNegSafeInt(opts.interval, 'interval');
   }
-  writeLine(hello);
+  if (!writeLine(hello)) return;
   for (;;) {
     const line = await readLine();
     if (line === null) break;
@@ -156,7 +195,9 @@ export async function runTick(handler, options = {}) {
     const dt = typeof msg.dt === 'number' ? msg.dt : 0;
     const events = Array.isArray(msg.events) ? msg.events : [];
     const result = await handler(t, dt, events);
-    writeLine(result !== null && typeof result === 'object' && !Array.isArray(result) ? result : {});
+    const payload = result !== null && typeof result === 'object' && !Array.isArray(result) ? result : {};
+    assertFiniteNumbers(payload, 'tick result');
+    if (!writeLine(payload)) break;
     if (msg.done === true) break;
   }
 }
