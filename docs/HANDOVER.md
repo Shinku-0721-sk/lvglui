@@ -6,7 +6,7 @@
 
 ## 1. 项目概览与当前状态
 
-- **项目名称 / 版本**：`LVGLUI` v1.5.0（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
+- **项目名称 / 版本**：`LVGLUI` v1.5.1（`package.json` 标记 `private: true`，协议 `AGPL-3.0-or-later`）
 - **运行平台与前提**：Windows 10/11、Linux、macOS；Node.js >= 22（纯 ESM，运行时第三方依赖仅 `lv_font_conv`）、C 编译器（Windows 自动按 `MinGW-w64 GCC → Clang → zig cc → MSVC` 探测，提供 `lvglui setup` 一键下载校验安装绿色 WinLibs MinGW-w64 GCC；Linux/macOS 自动探测宿主 `gcc`/`clang`/`cc`/`zig`）+ CMake + Ninja。原生 Win32 预览窗（`preview.exe` + `ui.dll`）仅限 Windows，Linux/macOS 支持完整无头渲染/手势断言/MCP 与 `lvglui serve` 浏览器热预览。
 - **CI 矩阵**：`.github/workflows/ci.yml` 覆盖三端（`windows-latest` / `ubuntu-latest` / `macos-latest`）单测与 `npm pack --dry-run`，以及三端无头真编译集成测试（POSIX 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例）。
 - **目标对象**：已有的 **ESP-IDF 5.x / 6.x + LVGL 9.x（16-bit RGB565）** 工程
@@ -14,7 +14,8 @@
   - `shot.exe`：无头确定性渲染（固定 33 ms 虚拟帧步进），输出 `shot.png`、`tree.json`、`meta.json`（含 LVGL 堆统计、裁剪告警、可选多页总览与点击/手势序列产物）。
   - `preview.exe` + `ui.dll`：Win32 实时预览窗口，监听源码保存后异步重编并热重载 `ui.dll`（约 1 秒刷新，编译失败保留旧画面）。
   - 对外接口：CLI（`cli/lvglui.mjs`）、通用标准 MCP stdio Server（`cli/lvglui-mcp.mjs`，`bin` 名 `lvglui-mcp`）、通用 AI Skill（`skills/lvglui/SKILL.md`）以及可选的 DeepSeek Harness 薄适配层（`dsh/`）。
-- **当前仓库状态**（已合入至 M26b，版本 v1.5.0）：
+- **当前仓库状态**（已合入至 M28，版本 v1.5.1）：
+  - **M27 盲审热修 + M28 发版（v1.5.1）摘要**：修复 19 项 M27 盲审问题——`setup` 归档列表 `maxBuffer` 提升至 64 MiB 且空列表/异常格式 fail-closed 拒绝解压；`init` 改用独占创建 `writeExclusiveTracked` 仅在确认创建新文件后登记回滚防误删；`lvglcache` 并发驱逐时平滑返回 miss 降级；`build.cmd` 回退透传完整 `env`；`font` FreeType 拦截含 `%`/引号/换行的字体名；`ui_mock` 容量 256 覆盖表截断标记 `truncated`/`truncatedSets` 与满队丢弃主题记账（`render` 输出 `[sim-truncated]` 且 `--strict-sim` 不对截断表误报）；`ui_sim` 操作上限与 `ev.t <= durationMs` 在 C 宿主与 Node 端统一校验；`preview` 热重载清队列并重新加载 mock、清理 sim trace 前做 PID 存活探测；`sim` 拒绝未知顶层字段并增加 1 MiB 单行 / 16 MiB 累积体积分帧上限，Windows Python 注入 `PYTHONUTF8`/`PYTHONIOENCODING`；Python/Node 薄 SDK 拒绝 `NaN`/`Infinity` 并校验写入失败；MCP stdio 捕获 `EPIPE`、EOF 排空并 flush stdout、严格校验字符串参数；三端 CI 显式 `permissions: contents: read` 并统一 `actions/setup-python@v5`（Python 3.12）。v1.5.1 同步升版 `package.json`/`package-lock.json`/`dsh/package.json` 并完成 `npm test`（541/541）、`npm pack --dry-run` 与 Gitee/GitHub 双端推送。
   - **M24–M26 摘要（v1.5.0）**：新增虚拟时钟独立传感器模拟进程（`lvglui-sim-v1`，`core/sim.mjs` + 共享纯 C11 回放器 `host/ui_sim.{h,c}`，支持主动 `for` 循环 `set`/`push`/`wait`/`at` 与被动 `tick` 回调、`shell: false` 防注入、最高 `1 ms` 事件对齐精度、`--tick-ms 1..33`）；`host/ui_mock.{h,c}` 在全部状态键值 `ui_mock_get_*` 之上新增固定容量 1024 的零堆碎片环形消息队列（`ui_mock_pop_msg`/`ui_mock_pop_msg_by_topic`/`ui_mock_msg_count`/`ui_mock_msg_dropped`）与键值增量 upsert/`ui_mock_merge_file`；`--sim` 毫秒事件流自动烘焙进 `lvglui-scene-v1` 剧本，`replay --verify` 与分叉全程脱机零外挂失步，热路径保持 Fast Skip（`buildMs === 0`）；`host/ui.def` 扩至 23 导出，`preview --sim` 与 MCP `preview_ui` 支持实时虚拟时钟推进、标题栏进度显示、热重载联动与 6 组无冲突播控热键（`Ctrl+P`/`Ctrl+R`/`Ctrl+.`/`Ctrl+[`/`]`/`Ctrl+L`）；内置零安装薄 SDK `sdk/python/lvglui_sim.py` 与 `sdk/node/lvglui_sim.mjs`（自动注入 `PYTHONPATH`/`PYTHONDONTWRITEBYTECODE=1`/`LVGLUI_SDK_DIR`/`LVGLUI_SDK_NODE`/`LVGLUI_SDK_NODE_URL`），`host/ui_mock.c` 新增运行时真实变量/主题覆盖追踪并输出 `missingKeys`/`missingTopics`/`unusedKeys`/`unusedTopics`，`--strict-sim`/MCP `strictSim` 对 `missing` 严格报错、对 `unused` 仅警告；`examples/demo-sensor/` 补全 `ui_port` 双组件动态刷新与 `sim_sensor.py`/`sim_sensor.mjs` 示例；文档与展示名统一大写为 `LVGLUI`（npm 包名、CLI 命令与文件名保持小写兼容）；MCP stdio 服务升级严格异步串行与 EOF 排空保护。
   - **M22 安全审计 + M23a–c 清雷（v1.4.1）摘要**：修复 33 项审计问题——`fontAdd` FreeType 同文件重跑保护与 `removeConfiguredFontFile` 软链接逃逸防护；`vcvars` v2 最小纯净环境增量缓存（防凭据落盘、不覆盖调用方 `CFLAGS`/`PATH`、`Path` 大小写不敏感）；`init`/`scene`/`setup` 全路径 `lstatSync`/`realpathSync` 与归档链接拦截；`replayScene --verify` 失败禁止自覆盖黄金基线；POSIX `stopPreview` 增加 `pid > 0` 保护；CLI 布尔 flag `=value` 拒绝与子命令 flag 白名单、MCP 严格布尔/Schema 边界；`tree` 隐藏子树 `[clip]`、背景图 `[overlap]`、祖先裁剪 `[round-clip]` 与 `render` 末尾匹配防 UI `printf` 劫持；`kconfig`/`font`/`display`/`cscan`/`pages`/`doctor` 扫描修复；`png_write`/`ui_entry`/`preview_main` 宿主 C 修复；`buildlock` 令牌校验与原子 `renameSync` 回收陈旧锁；文档与示例同步。
   - **M19a（场景剧本存档与确定性重放）**：新增 `core/scene.mjs`（schema `lvglui-scene-v1`）、`host/shot_main.c` 支持 `--seed <uint32>`、精确 LVGL 虚拟时钟 `virtualTimeMs`（`ui_tick_get()` 仅无头链接，保持 `ui.def` 17/17 导出不变）与时间轴动态 `mock:<path>` / `mock_clear`；CLI 新增 `replay` / `scenes` 与 `render --seed / --save / --save-on-fail / --expect`；MCP 新增第 8 个工具 `replay_scene` 并扩展 `render_ui`；动态 Mock 临时文件隔离在 OS 临时目录，热路径 Fast Skip 保持 `buildMs === 0`。
@@ -167,7 +168,7 @@ CLI (cli/lvglui.mjs) / MCP Server (cli/lvglui-mcp.mjs, bin lvglui-mcp) / optiona
 npm test
 ```
 
-执行 `test/unit/*.test.mjs`（共 42 个测试文件、526 个用例；最新基线 526/526 通过、0 fail 0 skip），覆盖 CLI 参数与子命令 flag 白名单、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁令牌与原子回收、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY` 与 `clickable`）、静态诊断（`low-contrast`/`overlap`/`tiny-target`/`duplicate-name`/`round-clip`）、`replayScene` 基线保护、`setup` 下载校验与归档链接拦截、`mock` 假数据解析、跨平台辅助、通用 MCP 启动参数/白名单与 Schema 校验/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
+执行 `test/unit/*.test.mjs`（共 42 个测试文件、541 个用例；最新基线 541/541 通过、0 fail 0 skip），覆盖 CLI 参数与子命令 flag 白名单、配置校验、发现逻辑、Kconfig 翻译与 `lv_conf.h` 冷启动准备、诊断解析、构建锁令牌与原子回收、可恢复发布、点击/手势规范化、控件树裁剪（含 `scrollX`/`scrollY` 与 `clickable`）、静态诊断（`low-contrast`/`overlap`/`tiny-target`/`duplicate-name`/`round-clip`）、`replayScene` 基线保护、`setup` 下载校验与归档链接拦截、`mock` 假数据解析、跨平台辅助、通用 MCP 启动参数/白名单与 Schema 校验/Skill/打包配置、DSH 薄适配、字体/页面脚手架等。
 
 ### 5.2 集成测试（真实编译与渲染，需 GCC/Clang/Zig/MSVC + CMake + Ninja + LVGL 9.6）
 
@@ -185,7 +186,7 @@ npm run test:integration
 npm run test:fixture:clean
 ```
 
-- **集成基线与后端覆盖**：Windows 双后端（MinGW-w64 GCC + MSVC）共 37 个集成用例全绿（当前基线 37/37），且两后端渲染输出逐像素一致（同一 SHA-256）；Linux/macOS 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例。
+- **集成基线与后端覆盖**：Windows 双后端（MinGW-w64 GCC + MSVC）共 38 个集成用例全绿（当前基线 38/38），且两后端渲染输出逐像素一致（同一 SHA-256）；Linux/macOS 自动跳过 Win32 `ui.dll`/`preview.exe` 专用子用例。
 - 集成测试使用的提交夹具位于 `test/fixtures/basic`、`test/fixtures/gestures`（可滚动容器/滑块/长按按钮/方向手势区/延时定时器）与 `test/fixtures/lifecycle`。
 - `test/integration/helpers/fixture.mjs` 的 `ensureFixture(name = 'basic')` 支持加载指定夹具，并把夹具和伪造的 ESP-IDF 6.1.0 复制到系统临时目录（默认 `basic` 为 `os.tmpdir()/lvglui-fixture-<hash>`，其他夹具带夹具名前缀）执行——这是因为 `core/discover.mjs` 会主动跳过工具仓库目录本身。
 
@@ -201,7 +202,7 @@ npm pack --dry-run
 
 ## 6. 后续开发与 2.0 演进参考
 
-根据 `CHANGELOG.md` 与当前 1.5.0 架构，后续迭代可重点关注以下方向：
+根据 `CHANGELOG.md` 与当前 1.5.1 架构，后续迭代可重点关注以下方向：
 
 - **交互能力增强（2.0 方向）**：
   - （已完成：`ui_port` 运行时假数据注入 `--mock`/`--mock-file` 与预览窗 0ms 热切换；实时 `preview.exe` 鼠标左键点击/长按/拖拽滑块与列表交互；基于控件名 `@name` 的无头点击/手势定位；圆屏 `display.shape: "round"` 表圈遮罩与 `round-clip` 诊断；物理按键/旋钮编码器 `key:`/`enc:` 无头模拟与预览窗快捷交互。）

@@ -4,6 +4,28 @@ All notable changes to LVGLUI are documented here.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-29
+
+M27 盲审热修版本。修复 19 项边界、安全与跨平台健壮性问题，覆盖安装解压预检、脚手架回滚、缓存并发驱逐、构建回退环境、字体名校验、模拟器与 `ui_mock` 上限记账、预览热重载、双端薄 SDK、MCP stdio 排空及三端 CI 权限。
+
+### Fixes
+
+- **`setup` 归档预检与下载缓冲**：`tar -tvf` 归档列表缓冲提升至 64 MiB `maxBuffer`，归档列表为空或格式异常时 fail-closed 拒绝解压，并兼容 GNU/BSD 时间列与 `+`/`@`/`,` 权限后缀。
+- **`init` 独占创建回滚**：新增 `writeExclusiveTracked`，仅在操作系统确认本次调用独占创建新文件（`wx`）后才登记回滚目标，避免并发文件竞争时误删已有工程文件。
+- **`lvglcache` 并发驱逐**：`materializeLvglCacheLib` 在目标目录或源库已被并发驱逐时平滑返回 miss 降级，不再抛出未捕获异常。
+- **`build.cmd` 回退路径**：经 `build.cmd` 回退构建时透传完整 `env`，与直接调用 `cmake`/`ninja` 的路径保持一致。
+- **`font` FreeType 字体名校验**：拦截包含 `%`、引号或换行的字体文件名，防止生成的 C 源码字符串与格式化串被注入。
+- **`ui_mock` 覆盖表与队列记账**：容量 256 的覆盖表达到上限时置 `truncated` 标记并输出 `truncatedSets`，`render` 据此给出 `[sim-truncated]` 告警且 `--strict-sim` 不对被截断表误报缺失；环形队列满队丢弃时同步记录主题维度。
+- **`ui_sim` 与 `sim` 校验统一**：操作数上限与 `ev.t <= durationMs` 在 C 宿主与 Node 端统一校验；`sim` 拒绝未知顶层字段，新增单行 1 MiB 与累积 trace 16 MiB 分帧上限，并为 Windows Python 子进程注入 `PYTHONUTF8`/`PYTHONIOENCODING` 防止中文乱码。
+- **`preview` 热重载与 trace 清理**：`reload_mock` 在仿真重载前清空队列并重新加载 mock 文件；清理上一会话 sim trace 前先做 PID 存活探测，避免误删仍在运行会话的 trace。
+- **双端薄 SDK 严格校验**：Python/Node 薄 SDK 拒绝 `NaN`/`Infinity` 时间与数值并检查写入失败。
+- **MCP stdio 健壮性**：捕获 stdout `EPIPE` 平滑退出，stdin EOF 时排空请求并等待 stdout flush；字符串参数强制类型校验并拒绝必填字符串为空或纯空白。
+- **三端 CI 加固**：工作流显式声明 `permissions: contents: read`，各任务统一通过 `actions/setup-python@v5` 固定 Python 3.12。
+
+### Verified
+
+- Windows 本地验证：541 个单元测试、38/38 个真实双后端（MinGW-w64 GCC + MSVC）集成测试与 `npm pack --dry-run`（洁净 `lvglui-1.5.1.tgz`）全绿。
+
 ## [1.5.0] - 2026-12-28
 
 虚拟时钟独立传感器模拟进程、轻量环形消息队列、剧本自动烘焙、Win32 实时仿真预览窗与零安装薄 SDK 发布。涵盖 M24 + M25 + M26 三个里程碑。
