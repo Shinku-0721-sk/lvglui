@@ -599,3 +599,66 @@ test('P0-6: setup rejects real .tar.gz containing a symlink entry and scanExtrac
   assert.equal(scan.ok, false);
   assert.match(scan.reason, /符号链接/);
 });
+
+test('P0-1: setup passes >= 64 MiB maxBuffer to tar listing and handles 15,000+ entries', async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const arch = buildTarGz([{ name: 'mingw64/bin/gcc.exe', content: 'fake-gcc' }]);
+  const srv = await startArchiveServer(arch.bytes, 'large.tar.gz');
+  t.after(() => srv.close());
+
+  const bigLines = ['drwxr-xr-x 0 0 0 0 Dec 29 12:00 mingw64/'];
+  for (let i = 0; i < 15_000; i += 1) {
+    bigLines.push(`-rw-r--r-- 0 0 0 100 Dec 29 12:00 mingw64/include/header_${String(i).padStart(5, '0')}_padding_name.h`);
+  }
+  const bigListing = bigLines.join('\n');
+  assert.ok(Buffer.byteLength(bigListing, 'utf8') > 1024 * 1024, 'listing must exceed default 1 MiB maxBuffer');
+
+  let listOptions = null;
+  const targetDir = path.join(tmpDir, 'install', 'winlibs');
+  const res = await setupToolchain({
+    platform: 'win32',
+    yes: true,
+    isTTY: false,
+    url: srv.url,
+    sha256: arch.sha256,
+    dir: targetDir,
+    detectToolchain: () => ({ ok: false, problems: ['missing'] }),
+    run: (_cmd, args, opts) => {
+      if (args[0] === '-tzvf' || args[0] === '-tvf') {
+        listOptions = opts;
+        return { status: 0, stdout: bigListing, stderr: '' };
+      }
+      const extractDir = args[args.indexOf('-C') + 1];
+      const gccPath = path.join(extractDir, 'mingw64', 'bin', 'gcc.exe');
+      fs.mkdirSync(path.dirname(gccPath), { recursive: true });
+      fs.writeFileSync(gccPath, 'fake-gcc');
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  assert.equal(res.ok, true, res.message);
+  assert.ok(listOptions && listOptions.maxBuffer >= 64 * 1024 * 1024, `expected maxBuffer >= 64 MiB, got ${listOptions?.maxBuffer}`);
+});
+
+test('P1-1: validateArchiveListing supports @/, suffixes and fails closed on malformed or injected mode lines', () => {
+  const okXattr = validateArchiveListing([
+    'drwxr-xr-x@ 0 0 0 0 Dec 29 12:00 mingw64/',
+    '-rw-r--r--, 0 0 0 100 Dec 29 12:00 mingw64/bin/gcc.exe',
+  ].join('\n'));
+  assert.equal(okXattr.ok, true);
+  assert.deepEqual(okXattr.entries, ['mingw64/', 'mingw64/bin/gcc.exe']);
+
+  for (const bad of [
+    '-rw-r--r--@ 0 0 0 100 Dec 29 12:00 /etc/passwd',
+    'C:/Windows/evil.exe',
+    'crw-r--r--@ 0 0 0 0 Dec 29 12:00 dev/null',
+    'lrwxrwxrwx@ 0 0 0 0 Dec 29 12:00 evil',
+    '-rw-r--r--? 0 0 0 100 Dec 29 12:00 mingw64/safe.txt',
+    'Xrw-r--r-- 0 0 0 100 Dec 29 12:00 mingw64/weird.txt',
+    'drwxr-xr-x 0 0 0 0 Dec 29 12:00 mingw64/\n-rw-r--r--? 0 0 0 100 Dec 29 12:00 /etc/passwd',
+    'mingw64/bin/gcc.exe\n-rw-r--r--@ 0 0 0 100 Dec 29 12:00 /etc/passwd',
+  ]) {
+    assert.equal(validateArchiveListing(bad).ok, false, `expected rejection: ${JSON.stringify(bad)}`);
+  }
+});

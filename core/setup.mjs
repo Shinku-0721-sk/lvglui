@@ -26,6 +26,7 @@ import { defaultToolchainsDir } from './platform.mjs';
 import { clearToolchainCache, findToolchain } from './toolchain.mjs';
 
 export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
+const ARCHIVE_LIST_MAX_BUFFER = 64 * 1024 * 1024;
 
 // Pinned official release verified from GitHub Releases API digest and official
 // `.sha256` sidecar asset:
@@ -190,7 +191,8 @@ export function validateArchiveEntries(stdout) {
   return { ok: true, entries };
 }
 
-const VERBOSE_MODE_RE = /^([\-dlhcbps])([rwxstST\-]{9})[.+]?\s+/;
+const VERBOSE_MODE_RE = /^([\-dlhcbps])([rwxstST\-]{9})[.+@,]?\s+/;
+const MODE_LIKE_PREFIX_RE = /^[A-Za-z\-][rwxstST\-]{9}\S*\s+/;
 const GNU_TIME_PATH_RE = /\s\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/;
 const BSD_TIME_PATH_RE = /\s\S+\s+\d{1,2}\s+(?:\d{2}:\d{2}(?::\d{2})?|\d{4})\s+(.+)$/;
 
@@ -200,13 +202,24 @@ const BSD_TIME_PATH_RE = /\s\S+\s+\d{1,2}\s+(?:\d{2}:\d{2}(?::\d{2})?|\d{4})\s+(
  * symlinks, hardlinks, special device/fifo entries, and path-traversal entries.
  */
 export function validateArchiveListing(stdout) {
-  const lines = String(stdout ?? '').split(/\r?\n/);
+  const nonEmptyLines = String(stdout ?? '')
+    .split(/\r?\n/)
+    .map((raw) => raw.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) {
+    return { ok: false, reason: '归档内容为空或无法列出条目' };
+  }
+
+  const hasModeLines = nonEmptyLines.some(
+    (line) => VERBOSE_MODE_RE.test(line) || MODE_LIKE_PREFIX_RE.test(line),
+  );
   const entries = [];
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line) continue;
-    const modeMatch = VERBOSE_MODE_RE.exec(line);
-    if (modeMatch) {
+  for (const line of nonEmptyLines) {
+    if (hasModeLines) {
+      const modeMatch = VERBOSE_MODE_RE.exec(line);
+      if (!modeMatch) {
+        return { ok: false, reason: `无法解析归档列表行（拒绝未知格式）: ${line}` };
+      }
       const kind = modeMatch[1];
       if (kind === 'l') {
         return { ok: false, reason: `不安全的符号链接条目: ${line}` };
@@ -237,9 +250,6 @@ export function validateArchiveListing(stdout) {
     const pathCheck = validateSingleArchivePath(line);
     if (!pathCheck.ok) return pathCheck;
     entries.push(line);
-  }
-  if (entries.length === 0) {
-    return { ok: false, reason: '归档内容为空或无法列出条目' };
   }
   return { ok: true, entries };
 }
@@ -613,6 +623,7 @@ export async function setupToolchain(options = {}) {
     const listArgs = isTgz ? ['-tzvf', archiveFile] : ['-tvf', archiveFile];
     const listRes = run(tarCmd, listArgs, {
       encoding: 'utf8',
+      maxBuffer: ARCHIVE_LIST_MAX_BUFFER,
       windowsHide: true,
     });
     if (listRes?.error || listRes?.status !== 0) {

@@ -502,3 +502,44 @@ test('initProject rolls back files and newly created dirs when a mid-write step 
     cleanup(base);
   }
 });
+
+test('P1-2: initProject preserves existing lvglui.json when write fails with EPERM or EACCES', () => {
+  for (const code of ['EPERM', 'EACCES']) {
+    const { base, root } = makeRoot();
+    const origLstatSync = fs.lstatSync;
+    const origOpenSync = fs.openSync;
+    const configPath = path.join(root, 'lvglui.json');
+    const sentinel = '{"keep":true,"case":"' + code + '"}\n';
+    try {
+      fs.writeFileSync(configPath, sentinel, 'utf8');
+      let hidOnce = false;
+      fs.lstatSync = (target, ...rest) => {
+        if (!hidOnce && path.resolve(String(target)) === path.resolve(configPath)) {
+          hidOnce = true;
+          const err = new Error(`ENOENT: ${target}`);
+          err.code = 'ENOENT';
+          throw err;
+        }
+        return origLstatSync.call(fs, target, ...rest);
+      };
+      fs.openSync = (target, flags, ...rest) => {
+        if (path.resolve(String(target)) === path.resolve(configPath) && flags === 'wx') {
+          const err = new Error(`${code}: permission denied, open '${target}'`);
+          err.code = code;
+          throw err;
+        }
+        return origOpenSync.call(fs, target, flags, ...rest);
+      };
+
+      const result = initProject(fixtureCtx(root));
+      assert.equal(result.ok, false);
+      assert.ok(result.problems.some((p) => p.includes(code)), result.problems.join('; '));
+      assert.equal(fs.existsSync(configPath), true, `lvglui.json must survive ${code}`);
+      assert.equal(fs.readFileSync(configPath, 'utf8'), sentinel);
+    } finally {
+      fs.lstatSync = origLstatSync;
+      fs.openSync = origOpenSync;
+      cleanup(base);
+    }
+  }
+});

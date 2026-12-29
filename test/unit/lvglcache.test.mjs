@@ -756,3 +756,64 @@ test('LVGL cache key separates architectures (x64 vs arm64) and build.mjs passes
   const buildSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../../core/build.mjs'), 'utf8');
   assert.match(buildSrc, /arch:\s*isMsvc\s*\?\s*'x64'\s*:\s*process\.arch/);
 });
+
+test('P1-3: materializeLvglCacheLib returns ok:false on ENOENT and buildHost degrades to miss without throwing', (t) => {
+  const fx = makeFixture(t, 'proj-evict');
+  const missingSrc = path.join(fx.base, 'evicted', 'lvgl.lib');
+  const direct = materializeLvglCacheLib(missingSrc, fx.buildDir);
+  assert.equal(direct.ok, false);
+  assert.equal(direct.path, null);
+  assert.equal(direct.method, 'stat');
+  assert.match(direct.reason, /ENOENT/);
+
+  // Seed the cache through buildHost (so ensureLvConf produces the exact key
+  // that buildHost computes), then simulate concurrent eviction on a second
+  // cold project right as lookupLvglCache finishes refreshing manifest.json.
+  const mockSeed = makeMockRun(fx, { libBytes: 'cached-bytes' });
+  const seedBuild = buildHost(fx.ctx, { run: mockSeed.run, env: fx.env, platform: 'win32' });
+  assert.equal(seedBuild.ok, true, seedBuild.stderr);
+  assert.equal(seedBuild.lvglCache.status, 'miss');
+  const key = seedBuild.lvglCache.key;
+  const entryDir = path.join(lvglCacheDirectory(fx.env), key);
+  const manifestPath = path.join(entryDir, 'manifest.json');
+  assert.equal(fs.existsSync(manifestPath), true);
+
+  const root2 = path.join(fx.base, 'proj-evict-2');
+  const buildDir2 = path.join(root2, '.lvglui', 'build');
+  fs.mkdirSync(path.join(root2, 'components', 'app_ui', 'src'), { recursive: true });
+  fs.mkdirSync(buildDir2, { recursive: true });
+  fs.writeFileSync(path.join(root2, 'components', 'app_ui', 'src', 'ui.c'), 'void ui_start(void) {}\n');
+  fs.writeFileSync(path.join(root2, 'sdkconfig'), 'CONFIG_LV_USE_FLEX=y\n');
+  fs.writeFileSync(path.join(buildDir2, 'lv_conf.h'), fs.readFileSync(fx.ctx.lvConfPath, 'utf8'));
+  const ctx2 = {
+    ...fx.ctx,
+    root: root2,
+    uiDir: path.join(root2, 'components', 'app_ui'),
+    sources: [path.join(root2, 'components', 'app_ui', 'src', 'ui.c')],
+    sdkconfig: path.join(root2, 'sdkconfig'),
+    stateDir: path.join(root2, '.lvglui'),
+    buildDir: buildDir2,
+    outDir: path.join(root2, '.lvglui', 'out'),
+    lvConfPath: path.join(buildDir2, 'lv_conf.h'),
+  };
+
+  const origRenameSync = fs.renameSync;
+  let evictedOnce = false;
+  fs.renameSync = (from, to) => {
+    const out = origRenameSync.call(fs, from, to);
+    if (!evictedOnce && path.resolve(String(to)) === path.resolve(manifestPath)) {
+      evictedOnce = true;
+      fs.rmSync(entryDir, { recursive: true, force: true });
+    }
+    return out;
+  };
+  try {
+    const mock2 = makeMockRun(fx);
+    const build2 = buildHost(ctx2, { run: mock2.run, env: fx.env, platform: 'win32' });
+    assert.equal(evictedOnce, true, 'test hook must evict cache entry after lookup hit');
+    assert.equal(build2.ok, true, build2.stderr);
+    assert.equal(build2.lvglCache.status, 'miss');
+  } finally {
+    fs.renameSync = origRenameSync;
+  }
+});

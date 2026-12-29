@@ -642,6 +642,45 @@ test('buildHost falls back to build.cmd when capture fails, keeping probe noise 
   assert.deepEqual(buildErrors(build), []);
 });
 
+test('P1-4: build.cmd fallback forwards caller options.env on both capture failure and stale-env retry', (t) => {
+  const customEnv = {
+    CUSTOM_CALLER_FLAG: 'enabled',
+    CFLAGS: '-DCUSTOM_FLAG=1',
+  };
+
+  // Case 1: vcvars capture fails -> direct fallback to build.cmd.
+  const proj1 = makeHotProject(t);
+  const mock1 = makeDirectRun(proj1, { captureFails: true });
+  const build1 = buildHost(proj1.ctx, {
+    run: mock1.run,
+    env: { ...proj1.env, ...customEnv },
+    platform: 'win32',
+  });
+  assert.equal(build1.ok, true, build1.stderr);
+  assert.equal(mock1.scriptCalls().length, 1);
+  assert.equal(mock1.scriptCalls()[0].options.env.CUSTOM_CALLER_FLAG, 'enabled');
+  assert.equal(mock1.scriptCalls()[0].options.env.CFLAGS, '-DCUSTOM_FLAG=1');
+
+  // Case 2: stale-env error during ninja -> fallback retry via build.cmd.
+  const proj2 = makeHotProject(t);
+  const mock2 = makeDirectRun(proj2, {
+    directFail: () => ({
+      status: 1,
+      stdout: '',
+      stderr: "'cl.exe' is not recognized as an internal or external command\r\n",
+    }),
+  });
+  const build2 = buildHost(proj2.ctx, {
+    run: mock2.run,
+    env: { ...proj2.env, ...customEnv },
+    platform: 'win32',
+  });
+  assert.equal(build2.ok, true, build2.stderr);
+  assert.equal(mock2.scriptCalls().length, 1);
+  assert.equal(mock2.scriptCalls()[0].options.env.CUSTOM_CALLER_FLAG, 'enabled');
+  assert.equal(mock2.scriptCalls()[0].options.env.CFLAGS, '-DCUSTOM_FLAG=1');
+});
+
 test('buildHost invalidates a stale snapshot, retries through build.cmd and refreshes the cache', (t) => {
   const proj = makeHotProject(t);
   const refreshedClDir = writeFakeCl(path.join(proj.base, 'msvc-refreshed'));

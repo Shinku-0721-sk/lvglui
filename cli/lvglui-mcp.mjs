@@ -739,11 +739,24 @@ export async function callTool(name, args = {}, serverOptions = {}) {
   if (unknownKeys.length > 0) {
     return errorResult(`${name} 包含未知参数: ${unknownKeys.join(', ')}`);
   }
-  // Boolean parameters must be real booleans: `{ stop: "true" }` used to slip
-  // through `=== true` and fall through to opening a new preview window.
+  // Boolean and string parameters must match their declared runtime types:
+  // `{ stop: "true" }` or `{ page: 0 }` used to slip past truthiness/`typeof`
+  // checks and fall through silently. `project` keeps its dedicated error
+  // message inside `projectArg` below.
+  const NON_EMPTY_STRING_ARGS = new Set([
+    'outDir', 'page', 'scroll', 'mockFile', 'saveScene', 'saveOnFail', 'scene', 'saveAs',
+  ]);
   for (const [key, schema] of Object.entries(props)) {
     if (schema?.type === 'boolean' && args[key] !== undefined && typeof args[key] !== 'boolean') {
       return errorResult(`${key} 必须是 boolean（true 或 false），收到 ${JSON.stringify(args[key])}`);
+    }
+    if (key !== 'project' && schema?.type === 'string' && args[key] !== undefined) {
+      if (typeof args[key] !== 'string') {
+        return errorResult(`${key} 必须是 string，收到 ${JSON.stringify(args[key])}`);
+      }
+      if (NON_EMPTY_STRING_ARGS.has(key) && args[key].trim() === '') {
+        return errorResult(`${key} 不能为空或纯空白字符串`);
+      }
     }
   }
   for (const dim of ['width', 'height']) {
@@ -1511,8 +1524,12 @@ export function startServer(serverOptions = {}) {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   // Strictly serialize JSON-RPC requests so concurrent async tool calls
   // (e.g. render_ui with simCommand) never race on .lvglui/out or reply out of
-  // order. On stdin EOF, drain all queued requests before exiting.
+  // order. On stdin EOF, drain all queued requests and flush stdout before exiting.
   let chain = Promise.resolve();
+
+  process.stdout.on('error', (err) => {
+    if (err && err.code === 'EPIPE') process.exit(0);
+  });
 
   rl.on('line', (line) => {
     const s = line.trim();
@@ -1551,7 +1568,15 @@ export function startServer(serverOptions = {}) {
   });
 
   rl.on('close', () => {
-    chain.finally(() => process.exit(0));
+    chain.finally(() => {
+      process.exitCode = 0;
+      if (process.stdout.writableEnded || process.stdout.destroyed) {
+        process.exit(0);
+      }
+      process.stdout.end(() => {
+        process.exit(0);
+      });
+    });
   });
   return rl;
 }

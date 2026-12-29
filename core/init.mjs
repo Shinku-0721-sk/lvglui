@@ -262,6 +262,22 @@ function checkTarget({ problems, rootAbs, abs, rel, files, label }) {
   }
 }
 
+// Create a brand-new file exclusively and call `onCreated` only after the OS
+// confirms this call owns the newly created inode. Closing the fd before
+// unwinding lets Windows rollback unlink a partially written file cleanly.
+function writeExclusiveTracked(dest, data, onCreated) {
+  let fd = null;
+  try {
+    fd = fs.openSync(dest, 'wx');
+    onCreated();
+    fs.writeFileSync(fd, data);
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
 export function initProject(ctx, { width, height, shape, force = false } = {}) {
   void force;
 
@@ -272,6 +288,7 @@ export function initProject(ctx, { width, height, shape, force = false } = {}) {
   let rootAbs = null;
   let configFile = null;
   let inFlightDest = null;
+  let inFlightCreated = false;
   let configWritten = false;
 
   const fail = () => ({
@@ -400,13 +417,17 @@ export function initProject(ctx, { width, height, shape, force = false } = {}) {
             throw new Error(`failed to substitute ${LVGL_COMPONENT_TOKEN} in ${source}`);
           }
           inFlightDest = dest;
-          fs.writeFileSync(dest, text, { flag: 'wx' });
+          inFlightCreated = false;
+          writeExclusiveTracked(dest, text, () => { inFlightCreated = true; });
         } else {
+          const data = fs.readFileSync(source);
           inFlightDest = dest;
-          fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
+          inFlightCreated = false;
+          writeExclusiveTracked(dest, data, () => { inFlightCreated = true; });
         }
         created.push(toPosix(path.relative(rootAbs, dest)));
         inFlightDest = null;
+        inFlightCreated = false;
       }
     }
 
@@ -420,9 +441,11 @@ export function initProject(ctx, { width, height, shape, force = false } = {}) {
       lvglDir,
     });
     inFlightDest = configFile;
-    fs.writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx' });
+    inFlightCreated = false;
+    writeExclusiveTracked(configFile, `${JSON.stringify(config, null, 2)}\n`, () => { inFlightCreated = true; });
     configWritten = true;
     inFlightDest = null;
+    inFlightCreated = false;
 
     return {
       ok: true,
@@ -441,8 +464,8 @@ export function initProject(ctx, { width, height, shape, force = false } = {}) {
 
     // Roll back best-effort in reverse order. Only paths created by this call
     // are removed; pre-existing project files and directories stay untouched.
-    // 1. Partially written destination (never delete a raced/existing file).
-    if (inFlightDest !== null && e.code !== 'EEXIST') {
+    // 1. Partially written destination (only delete if this call created it).
+    if (inFlightDest !== null && inFlightCreated) {
       try {
         fs.unlinkSync(inFlightDest);
       } catch (cleanupError) {

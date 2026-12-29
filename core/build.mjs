@@ -887,7 +887,7 @@ export function buildHost(ctx, options = {}) {
   const runBuildAttempt = (attemptPrepared, attemptValues, attemptForceConfigure) => {
     const scriptCommandDisplay = `cmd.exe /c "${attemptPrepared.script}"`;
     const runScript = () => {
-      const result = runChild('cmd.exe', ['/c', path.join(buildDirForCmake, 'build.cmd')], runOptionsBase);
+      const result = runChild('cmd.exe', ['/c', path.join(buildDirForCmake, 'build.cmd')], { ...runOptionsBase, env });
       result.display = scriptCommandDisplay;
       return result;
     };

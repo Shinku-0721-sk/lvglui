@@ -703,3 +703,81 @@ test('M26a: render_ui and replay_scene expose boolean strictSim and validate it'
   assert.equal(listConflict.isError, true);
   assert.match(listConflict.content[0].text, /list: true/);
 });
+
+test('P1-16: MCP stdio server exits cleanly on broken stdout pipe and flushes large responses before exit', async () => {
+  const base = tempDir('lvglui-mcp-pipe-');
+  try {
+    // (a) Early stdout destruction must not crash with an unhandled EPIPE stack.
+    const epipeRes = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [SERVER], {
+        cwd: base,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stderr }));
+      child.stdout.destroy();
+      for (let i = 1; i <= 5; i += 1) {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/list', params: {} })}\n`);
+      }
+      child.stdin.end();
+    });
+    assert.equal(epipeRes.code, 0, epipeRes.stderr);
+    assert.doesNotMatch(epipeRes.stderr, /EPIPE|Error:/);
+
+    // (b) Burst of large responses followed immediately by stdin EOF must arrive intact.
+    const count = 20;
+    const flushRes = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [SERVER], {
+        cwd: base,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+      for (let i = 1; i <= count; i += 1) {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/list', params: {} })}\n`);
+      }
+      child.stdin.end();
+    });
+    assert.equal(flushRes.code, 0, flushRes.stderr);
+    assert.equal(flushRes.stderr, '');
+    assert.ok(Buffer.byteLength(flushRes.stdout, 'utf8') > 128 * 1024, 'expected > 128 KiB total output');
+    const lines = flushRes.stdout.trim().split('\n');
+    assert.equal(lines.length, count);
+    const parsed = lines.map((line) => JSON.parse(line));
+    assert.deepEqual(parsed.map((m) => m.id), Array.from({ length: count }, (_, idx) => idx + 1));
+    assert.ok(parsed.every((m) => Array.isArray(m.result?.tools) && m.result.tools.length === TOOL_NAMES.length));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('P1-17: callTool rejects non-string and empty/whitespace string parameters at entry', async () => {
+  const project = tempDir('lvglui-mcp-str-');
+  try {
+    const cases = [
+      ['render_ui', { project, page: 0 }, /page.*string/],
+      ['render_ui', { project, scroll: 123 }, /scroll.*string/],
+      ['render_ui', { project, outDir: '' }, /outDir.*空/],
+      ['render_ui', { project, outDir: '   ' }, /outDir.*空/],
+      ['render_ui', { project, page: '   ' }, /page.*空/],
+      ['render_ui', { project, scroll: '' }, /scroll.*空/],
+      ['preview_ui', { project, page: 123 }, /page.*string/],
+      ['preview_ui', { project, page: '' }, /page.*空/],
+    ];
+    for (const [toolName, args, pattern] of cases) {
+      const r = await callTool(toolName, args);
+      assert.equal(r.isError, true, `${toolName} ${JSON.stringify(args)} must be rejected`);
+      assert.match(toolBody(r).message, pattern);
+    }
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});

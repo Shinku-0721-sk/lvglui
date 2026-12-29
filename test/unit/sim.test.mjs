@@ -630,6 +630,9 @@ function findPython() {
 test('M26a: Python thin SDK works from injected PYTHONPATH, run_tick, and suppresses done on crash', async (t) => {
   const python = findPython();
   if (!python) {
+    if (process.env.LVGLUI_TEST_REQUIRE === '1') {
+      assert.fail('LVGLUI_TEST_REQUIRE=1 requires Python 3 (python/python3) to run Python thin SDK tests');
+    }
     t.diagnostic('python/python3 not available; skipping Python thin SDK execution checks');
     return;
   }

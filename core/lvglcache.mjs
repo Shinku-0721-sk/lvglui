@@ -488,8 +488,13 @@ export function materializeLvglCacheLib(sourceLibPath, buildDir, options = {}) {
   const ext = rawExt === '.a' || rawExt === '.lib' ? rawExt : '.lib';
   const dest = path.join(targetDir, `.lvgl-prebuilt${ext}`);
 
-  fs.mkdirSync(targetDir, { recursive: true });
-  const srcStat = fs.statSync(src);
+  let srcStat;
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    srcStat = fs.statSync(src);
+  } catch (e) {
+    return { ok: false, path: null, method: 'stat', reason: e.message };
+  }
 
   try {
     const dstStat = fs.statSync(dest);

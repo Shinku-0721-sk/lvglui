@@ -556,6 +556,9 @@ test('M26a: sim coverage diagnostics, strictSim gate (missing vs unused), baked 
     assert.deepEqual(nodeRes.meta.sim.coverage.unusedKeys, []);
     assert.deepEqual(nodeRes.meta.sim.coverage.unusedTopics, []);
   } else {
+    if (process.env.LVGLUI_TEST_REQUIRE === '1') {
+      assert.fail('LVGLUI_TEST_REQUIRE=1 requires Python 3 (python/python3) to run demo-sensor Python thin SDK integration test');
+    }
     t.diagnostic('python/python3 not available; skipping demo-sensor Python thin SDK run');
   }
 });
