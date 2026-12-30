@@ -655,8 +655,8 @@ from lvglui_sim import send, push, emit, wait, done, seed, duration_ms, tick_ms
 assert os.environ.get("LVGLUI_SDK_DIR"), "LVGLUI_SDK_DIR missing"
 send(temp=21.5, seq=1)
 push("pulse", 80)
-wait(50)
-emit(set={"ok": True, "seed": seed(), "dur": duration_ms(), "tick": tick_ms()}, wait=25)
+if wait(50):
+    emit(set={"ok": True, "seed": seed(), "dur": duration_ms(), "tick": tick_ms()}, wait=25)
 done()
 `);
   const res = await runSimulator({
@@ -947,8 +947,8 @@ test('P1-14/P1-15: Node thin SDK rejects NaN/Infinity/float/bool and short-circu
     // Write failure short-circuits wait() and runTick() immediately without blocking on stdin.
     const original = process.stdout.write.bind(process.stdout);
     process.stdout.write = () => { throw new Error('broken-pipe'); };
-    const waitEvents = await wait(10);
-    assert.deepEqual(waitEvents, []);
+    const waitOk = await wait(10);
+    assert.equal(waitOk, false);
     await runTick(() => { throw new Error('handler must not run after failed hello write'); }, { interval: 16 });
     original('OK\\n');
     process.exit(0);
@@ -1007,7 +1007,7 @@ class Boom:
 
 real = sys.stdout
 sys.stdout = Boom()
-assert wait(10) == []
+assert wait(10) is False
 def must_not_run(*_):
     raise AssertionError("handler should not run after hello write failure")
 run_tick(must_not_run, interval=16)
@@ -1065,6 +1065,20 @@ test('M29a: runLiveBidirectionalSim active, passive tick, legacy one-way, and fa
         return; // deliberately never reply to test timeout cleanup
       }
       const msg = JSON.parse(line);
+      if (msg.cmd === 'init') {
+        const hasSet = msg.set && Object.keys(msg.set).length > 0;
+        const hasPush = Array.isArray(msg.push) && msg.push.length > 0;
+        if (hasSet || hasPush) evs++;
+        if (hasSet) sets += Object.keys(msg.set).length;
+        if (hasPush) pushes += msg.push.length;
+        const initEvs = mode === 'init-emit' ? [{ t: 0, topic: 'boot_emit', value: 1 }] : [];
+        if (initEvs.length > 0) {
+          emittedTotal += initEvs.length;
+          emittedTopics.add('boot_emit');
+        }
+        res({ ok: true, t: 0, events: initEvs });
+        return;
+      }
       if (msg.cmd === 'finish') {
         res({ done: true, t: curT, events: [], emittedTotal, emittedDropped: 0 });
         process.stdout.write('seed 1\\n');
@@ -1092,6 +1106,14 @@ test('M29a: runLiveBidirectionalSim active, passive tick, legacy one-way, and fa
         out.push({ t: 50, topic: 'cool_on', value: true });
         emittedTotal++;
         emittedTopics.add('cool_on');
+      } else if (mode === 'huge-emit' && !fired && curT >= 50) {
+        fired = true;
+        const val = '\\u0001'.repeat(255);
+        for (let i = 0; i < 1024; i++) {
+          out.push({ t: 50, topic: 't' + i, value: val });
+          emittedTotal++;
+          emittedTopics.add('t' + i);
+        }
       }
       // Noise line from UI printf must be ignored by protocol parser.
       process.stdout.write('[ui] printf noise at t=' + curT + '\\n');
@@ -1099,16 +1121,22 @@ test('M29a: runLiveBidirectionalSim active, passive tick, legacy one-way, and fa
     });
   `);
 
-  // 1. Active mode round-trip via Node thin SDK wait() & lastEvents().
+  // 1. Active mode round-trip via Node thin SDK wait() bool & lastEvents()/pollEvents().
   const activeSim = writeScript(dir, 'live-active.mjs', `
     import assert from 'node:assert/strict';
-    import { send, wait, lastEvents, emit, done } from ${JSON.stringify(sdkUrl)};
+    import { send, wait, lastEvents, pollEvents, emit, done } from ${JSON.stringify(sdkUrl)};
     let cool = false;
     send({ temp: 30, cool });
-    const ev1 = await wait(50);
+    const cont1 = await wait(50);
+    assert.equal(cont1, true);
+    const ev1 = lastEvents();
     assert.deepEqual(ev1, [{ t: 50, topic: 'cool_on', value: true }]);
-    assert.deepEqual(lastEvents(), ev1);
-    cool = ev1[0].value === true;
+    // Deep-copy isolation check.
+    ev1[0].value = 'MUTATED';
+    assert.equal(lastEvents()[0].value, true);
+    assert.deepEqual(pollEvents(), [{ t: 50, topic: 'cool_on', value: true }]);
+    assert.deepEqual(pollEvents(), []);
+    cool = lastEvents()[0].value === true;
     const emitOk = await emit({ set: { temp: cool ? 18 : 32, cool }, wait: 50 });
     assert.equal(typeof emitOk, 'boolean');
     assert.deepEqual(lastEvents(), []);
@@ -1136,11 +1164,13 @@ test('M29a: runLiveBidirectionalSim active, passive tick, legacy one-way, and fa
   assert.equal(simInfo(activeRes.shotResult.stdout).events, 2);
   assert.deepEqual(simCoverageInfo(activeRes.shotResult.stdout).emittedTopics, ['cool_on']);
 
-  // 2. Passive tick mode round-trip (2-arg (t, events) and 1-arg (t) compat).
+  // 2. Passive tick mode round-trip (3-arg (t, dt, events) unified contract).
   const tickSim = writeScript(dir, 'live-tick.mjs', `
+    import assert from 'node:assert/strict';
     import { runTick } from ${JSON.stringify(sdkUrl)};
     let cool = false;
-    await runTick((t, events) => {
+    await runTick((t, dt, events) => {
+      assert.equal(typeof dt, 'number');
       for (const ev of events) {
         if (ev.topic === 'cool_on') cool = Boolean(ev.value);
       }
@@ -1235,15 +1265,20 @@ test('M29a: runLiveBidirectionalSim active, passive tick, legacy one-way, and fa
     else process.env.FAKE_SHOT_MODE = origMode;
   }
 
-  // 5. Python SDK wait() / last_events() / run_tick 1-, 2-, 3-arg and *args compat.
+  // 5. Python SDK wait() bool / last_events() / poll_events() / run_tick 1-, 2-, 3-arg and *args compat.
   const python = findPython();
   if (python) {
     const pyActive = writeScript(dir, 'live_active.py', `
-from lvglui_sim import send, wait, last_events, emit, done
+from lvglui_sim import send, wait, last_events, poll_events, emit, done
 send(temp=30.0)
-evs = wait(50)
+cont = wait(50)
+assert cont is True, cont
+evs = last_events()
 assert evs == [{"t": 50, "topic": "cool_on", "value": True}], evs
-assert last_events() == evs
+evs[0]["value"] = "MUTATED"
+assert last_events()[0]["value"] is True
+assert poll_events() == [{"t": 50, "topic": "cool_on", "value": True}]
+assert poll_events() == []
 assert emit(set={"temp": 17.5}, wait=50) in (True, False)
 assert last_events() == []
 done()
@@ -1276,11 +1311,12 @@ run_tick(lambda t: {"set": {"t": t}}, interval=50)
     assert.equal(pyTick1Res.stats.mode, 'tick');
 
     const pyTick2 = writeScript(dir, 'live_tick2.py', `
-from lvglui_sim import run_tick
+from lvglui_sim import run_tick, last_events
 seen = []
-def step(t, events):
-    seen.extend(events)
-    return {"set": {"cool": len(seen) > 0, "t": t}}
+def step(t, dt):
+    assert isinstance(dt, int), dt
+    seen.extend(last_events())
+    return {"set": {"cool": len(seen) > 0, "t": t, "dt": dt}}
 run_tick(step, interval=50)
 `);
     const pyTick2Res = await runLiveBidirectionalSim({
@@ -1292,13 +1328,35 @@ run_tick(step, interval=50)
       timeoutMs: 5000,
       cwd: dir,
     });
-    assert.ok(pyTick2Res.simTrace.events.some((ev) => ev.set.cool === true));
+    assert.ok(pyTick2Res.simTrace.events.some((ev) => ev.set.cool === true && ev.set.dt === 50));
+
+    const pyTick3 = writeScript(dir, 'live_tick3.py', `
+from lvglui_sim import run_tick
+seen = []
+def step(t, dt, events):
+    assert isinstance(dt, int), dt
+    seen.extend(events)
+    if events:
+        events[0]["value"] = "MUTATED"
+    return {"set": {"cool": len(seen) > 0, "t": t, "dt": dt}}
+run_tick(step, interval=50)
+`);
+    const pyTick3Res = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [python, '-u', pyTick3],
+      durationMs: 150,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.ok(pyTick3Res.simTrace.events.some((ev) => ev.set.cool === true && ev.set.dt === 50));
 
     const pyTickVar = writeScript(dir, 'live_tick_var.py', `
 from lvglui_sim import run_tick
 def step(*args):
-    t, events = args[0], args[1]
-    return {"set": {"argc": len(args), "evn": len(events), "t": t}}
+    t, dt, events = args[0], args[1], args[2]
+    return {"set": {"argc": len(args), "dt": dt, "evn": len(events), "t": t}}
 run_tick(step, interval=50)
 `);
     const pyTickVarRes = await runLiveBidirectionalSim({
@@ -1310,10 +1368,28 @@ run_tick(step, interval=50)
       timeoutMs: 5000,
       cwd: dir,
     });
-    assert.ok(pyTickVarRes.simTrace.events.some((ev) => ev.set.argc === 2 && ev.set.evn === 1));
+    assert.ok(pyTickVarRes.simTrace.events.some((ev) => ev.set.argc === 3 && ev.set.dt === 50 && ev.set.evn === 1));
+
+    const pyTick2Var = writeScript(dir, 'live_tick_2var.py', `
+from lvglui_sim import run_tick
+def step(t, dt, *args):
+    events = args[0]
+    return {"set": {"dt": dt, "evn": len(events), "t": t}}
+run_tick(step, interval=50)
+`);
+    const pyTick2VarRes = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [python, '-u', pyTick2Var],
+      durationMs: 150,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.ok(pyTick2VarRes.simTrace.events.some((ev) => ev.set.dt === 50 && ev.set.evn === 1));
   }
 
-  // 6. simEmitInfo parser helper.
+  // 6. simEmitInfo parser helper & P1-3 trailing authoritative empty line beats spoofed UI printf.
   const parsedEmit = simEmitInfo(
     'noise\nsim_emit {"events":[{"t":200,"topic":"ac_on","value":true}],"emittedTotal":3,"emittedDropped":2}\n',
   );
@@ -1322,4 +1398,158 @@ run_tick(step, interval=50)
     emittedTotal: 3,
     emittedDropped: 2,
   });
+  const unspoofedEmit = simEmitInfo(
+    'sim_emit {"events":[{"t":7,"topic":"spoofed","value":true}],"emittedTotal":1,"emittedDropped":0}\n'
+    + 'sim_emit {"events":[],"emittedTotal":0,"emittedDropped":0}\n',
+  );
+  assert.deepEqual(unspoofedEmit, {
+    events: [],
+    emittedTotal: 0,
+    emittedDropped: 0,
+  });
+
+  // 7. M29c P1-1: Node runTick (t), (t, dt), (t, dt, events = []), (...args) & while wait() bool compat.
+  const nodeTickDefault = writeScript(dir, 'live-tick-default.mjs', `
+    import assert from 'node:assert/strict';
+    import { runTick } from ${JSON.stringify(sdkUrl)};
+    let sawEvent = false;
+    await runTick((t, dt, events = []) => {
+      assert.equal(typeof dt, 'number');
+      if (events.length > 0) {
+        events[0].value = 'MUTATED';
+        sawEvent = true;
+      }
+      return { set: { t, dt, sawEvent } };
+    }, { interval: 50 });
+  `);
+  const nodeTickDefaultRes = await runLiveBidirectionalSim({
+    shotPath: process.execPath,
+    shotArgs: [fakeShot],
+    command: [process.execPath, nodeTickDefault],
+    durationMs: 150,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.ok(nodeTickDefaultRes.simTrace.events.some((ev) => ev.set.sawEvent === true && ev.set.dt === 50));
+
+  const nodeTickSpread = writeScript(dir, 'live-tick-spread.mjs', `
+    import assert from 'node:assert/strict';
+    import { runTick } from ${JSON.stringify(sdkUrl)};
+    await runTick((...args) => {
+      const [t, dt, events] = args;
+      assert.equal(args.length, 3);
+      assert.equal(typeof dt, 'number');
+      return { set: { t, dt, evn: events.length } };
+    }, { interval: 50 });
+  `);
+  const nodeTickSpreadRes = await runLiveBidirectionalSim({
+    shotPath: process.execPath,
+    shotArgs: [fakeShot],
+    command: [process.execPath, nodeTickSpread],
+    durationMs: 150,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.ok(nodeTickSpreadRes.simTrace.events.some((ev) => ev.set.dt === 50 && ev.set.evn === 1));
+
+  // 8. M29c P1-1: Legacy Node do { ... } while (await wait(50)) stops cleanly at durationMs.
+  const nodeWhileWait = writeScript(dir, 'live-while-wait.mjs', `
+    import { send, wait } from ${JSON.stringify(sdkUrl)};
+    let count = 0;
+    do {
+      send({ count });
+      count++;
+    } while (await wait(50));
+  `);
+  const nodeWhileWaitRes = await runLiveBidirectionalSim({
+    shotPath: process.execPath,
+    shotArgs: [fakeShot],
+    command: [process.execPath, nodeWhileWait],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.deepEqual(nodeWhileWaitRes.simTrace.events.map((ev) => ev.t), [0, 50]);
+
+  // 9. M29c P1-4: shotReader accepts >1 MiB (<4 MiB) single line with 1024 escaped string events.
+  const origModeHuge = process.env.FAKE_SHOT_MODE;
+  try {
+    process.env.FAKE_SHOT_MODE = 'huge-emit';
+    const hugeSim = writeScript(dir, 'live-huge.mjs', `
+      import assert from 'node:assert/strict';
+      import { wait, lastEvents, done } from ${JSON.stringify(sdkUrl)};
+      assert.equal(await wait(50), true);
+      assert.equal(lastEvents().length, 1024);
+      done();
+    `);
+    const hugeRes = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [process.execPath, hugeSim],
+      durationMs: 100,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.equal(hugeRes.emittedCount, 1024);
+    assert.equal(hugeRes.emittedEvents.length, 1024);
+  } finally {
+    if (origModeHuge === undefined) delete process.env.FAKE_SHOT_MODE;
+    else process.env.FAKE_SHOT_MODE = origModeHuge;
+  }
+
+  // 10. M29c P1-5: active mode merging >128 distinct keys into pendingSet fails cleanly.
+  const overflowSet = writeScript(dir, 'live-overflow-set.mjs', `
+    import { send, wait, done } from ${JSON.stringify(sdkUrl)};
+    const batch1 = {};
+    for (let i = 0; i < 80; i++) batch1['k' + i] = i;
+    send(batch1);
+    const batch2 = {};
+    for (let i = 80; i < 130; i++) batch2['k' + i] = i;
+    send(batch2);
+    await wait(50);
+    done();
+  `);
+  await assert.rejects(
+    runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [process.execPath, overflowSet],
+      durationMs: 100,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    }),
+    /128/,
+  );
+
+  // 11. M29c P0-1: init-time emitted events from ui_attach() are forwarded on first wait().
+  const origModeInit = process.env.FAKE_SHOT_MODE;
+  try {
+    process.env.FAKE_SHOT_MODE = 'init-emit';
+    const initEmitSim = writeScript(dir, 'live-init-emit.mjs', `
+      import assert from 'node:assert/strict';
+      import { wait, lastEvents, done } from ${JSON.stringify(sdkUrl)};
+      assert.equal(await wait(50), true);
+      assert.deepEqual(lastEvents(), [{ t: 0, topic: 'boot_emit', value: 1 }]);
+      done();
+    `);
+    const initEmitRes = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [process.execPath, initEmitSim],
+      durationMs: 100,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.deepEqual(initEmitRes.emittedTopics, ['boot_emit']);
+    assert.equal(initEmitRes.emittedCount, 1);
+  } finally {
+    if (origModeInit === undefined) delete process.env.FAKE_SHOT_MODE;
+    else process.env.FAKE_SHOT_MODE = origModeInit;
+  }
 });

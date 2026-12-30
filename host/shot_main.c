@@ -626,11 +626,9 @@ static void live_write_emitted_array(FILE *out, size_t *total_out)
 
 static void dump_sim_emit_json(FILE *out)
 {
-    size_t count = ui_mock_emit_count();
     size_t dropped = ui_mock_emit_dropped();
-    if(count == 0u && dropped == 0u) return;
     size_t total = 0u;
-    fputs("sim_emit {\"events\":", out);
+    fputs("\nsim_emit {\"events\":", out);
     live_write_emitted_array(out, &total);
     fprintf(out, ",\"emittedTotal\":%zu,\"emittedDropped\":%zu}\n", total, dropped);
 }
@@ -840,7 +838,8 @@ static int live_parse_json_value(const char **pp, ui_mock_val_type_t *type_out,
     return -1;
 }
 
-static int live_parse_and_apply_set(const char **pp, size_t *set_ops_out, int *had_op_out)
+static int live_parse_and_apply_set(const char **pp, size_t *set_ops_out, int *had_op_out,
+                                    char *err_out, size_t err_cap)
 {
     const char *p = *pp;
     live_skip_ws(&p);
@@ -871,7 +870,14 @@ static int live_parse_and_apply_set(const char **pp, size_t *set_ops_out, int *h
             case UI_MOCK_VAL_BOOL:   rc = ui_mock_set_bool(key, bv); break;
             case UI_MOCK_VAL_STR:    rc = ui_mock_set_str(key, sv); break;
         }
-        if(rc != 0) return -1;
+        if(rc != 0) {
+            if(err_out && err_cap > 0u) {
+                snprintf(err_out, err_cap,
+                         "sim-live: mock KV table full (max %d entries) or invalid value for key \"%s\"",
+                         UI_MOCK_MAX_ENTRIES, key);
+            }
+            return -2;
+        }
         if(set_ops_out) (*set_ops_out)++;
         if(had_op_out) *had_op_out = 1;
         live_skip_ws(&p);
@@ -994,17 +1000,25 @@ static int live_parse_and_apply_push(const char **pp, uint32_t cur_t, size_t *pu
     }
 }
 
+enum {
+    LIVE_CMD_STEP = 0,
+    LIVE_CMD_INIT = 1,
+    LIVE_CMD_FINISH = 2
+};
+
 static int live_parse_cmd_line(const char *line, uint32_t cur_t,
-                               int *is_finish_out, uint32_t *target_t_out,
-                               size_t *events_out, size_t *set_ops_out, size_t *push_ops_out)
+                               int *cmd_kind_out, uint32_t *target_t_out,
+                               size_t *events_out, size_t *set_ops_out, size_t *push_ops_out,
+                               char *err_out, size_t err_cap)
 {
     const char *p = line;
     int has_cmd = 0;
-    int is_finish = 0;
+    int cmd_kind = LIVE_CMD_STEP;
     int has_t = 0;
     uint32_t target_t = cur_t;
     int had_op = 0;
 
+    if(err_out && err_cap > 0u) err_out[0] = '\0';
     live_skip_ws(&p);
     if(*p != '{') return -1;
     p++;
@@ -1022,8 +1036,9 @@ static int live_parse_cmd_line(const char *line, uint32_t cur_t,
         if(strcmp(field, "cmd") == 0) {
             char cmd[32];
             if(live_parse_string(&p, cmd, sizeof(cmd) - 1u) != 0) return -1;
-            if(strcmp(cmd, "step") == 0) is_finish = 0;
-            else if(strcmp(cmd, "finish") == 0) is_finish = 1;
+            if(strcmp(cmd, "step") == 0) cmd_kind = LIVE_CMD_STEP;
+            else if(strcmp(cmd, "init") == 0) cmd_kind = LIVE_CMD_INIT;
+            else if(strcmp(cmd, "finish") == 0) cmd_kind = LIVE_CMD_FINISH;
             else return -1;
             has_cmd = 1;
         }
@@ -1038,7 +1053,8 @@ static int live_parse_cmd_line(const char *line, uint32_t cur_t,
             has_t = 1;
         }
         else if(strcmp(field, "set") == 0) {
-            if(live_parse_and_apply_set(&p, set_ops_out, &had_op) != 0) return -1;
+            int src = live_parse_and_apply_set(&p, set_ops_out, &had_op, err_out, err_cap);
+            if(src != 0) return src;
         }
         else if(strcmp(field, "push") == 0) {
             if(live_parse_and_apply_push(&p, cur_t, push_ops_out, &had_op) != 0) return -1;
@@ -1062,9 +1078,9 @@ static int live_parse_cmd_line(const char *line, uint32_t cur_t,
     }
     live_skip_ws(&p);
     if(*p != '\0' || !has_cmd) return -1;
-    if(!is_finish && !has_t) target_t = cur_t;
+    if(cmd_kind == LIVE_CMD_STEP && !has_t) target_t = cur_t;
     if(had_op && events_out) (*events_out)++;
-    *is_finish_out = is_finish;
+    *cmd_kind_out = cmd_kind;
     *target_t_out = target_t;
     return 0;
 }
@@ -1117,18 +1133,78 @@ static int live_read_line(FILE *in, char **buf_out, size_t *cap_out, int *eof_ou
     return 1;
 }
 
+typedef enum {
+    LP_IDLE = 0,
+    LP_HOLD_LONGPRESS,
+    LP_SWIPE_MOVE,
+    LP_SWIPE_FINAL_WAIT,
+    LP_SWIPE_SETTLE,
+    LP_KEY_HOLD,
+    LP_ENC_TURN_WAIT,
+    LP_ENC_PRESS_HOLD,
+    LP_WAIT_AFTER
+} live_phase_t;
+
 typedef struct {
     const step_t *steps;
     int step_count;
     const char *step_out;
     uint32_t init_target;
+    uint32_t tick_step;
+    uint32_t next_tick_t;
+    int cur_t_settled;
+    int refreshed_at_cur;
     int baseline_captured;
     int next_step_idx;
-    int step_active;
-    int pending_wait_rem;
+    live_phase_t phase;
+    uint32_t phase_rem;
+    int post_wait_ms;
+    int longpress_cadence;
+    int longpress_hold_ms;
+    int swipe_elapsed;
+    int swipe_full;
+    int swipe_rem_ms;
+    int swipe_step_idx;
+    int swipe_is_drag;
+    int enc_dir;
+    int enc_remaining;
     ui_gesture_coords_t coords;
     char err_msg[256];
 } live_sched_t;
+
+static void live_bump_next_tick(live_sched_t *s)
+{
+    uint32_t step = s->tick_step > 0u ? s->tick_step : (uint32_t)FRAME_MS;
+    s->next_tick_t = (s->next_tick_t > UINT32_MAX - step) ? UINT32_MAX : (s->next_tick_t + step);
+}
+
+static void live_settle_now(live_sched_t *s)
+{
+    uint32_t cur_t = ui_tick_get();
+    if(cur_t == s->next_tick_t) {
+        ui_tick(0u);
+        live_bump_next_tick(s);
+        s->refreshed_at_cur = 1;
+    }
+    else {
+        ui_timers_run();
+        s->refreshed_at_cur = 0;
+    }
+    s->cur_t_settled = 1;
+}
+
+static int live_capture_current_step(live_sched_t *s)
+{
+    int idx = s->next_step_idx;
+    if(capture_tap(s->step_out, idx + 1, &s->steps[idx], &s->coords) != 0) {
+        snprintf(s->err_msg, sizeof(s->err_msg), "cannot write step %d framebuffer", idx + 1);
+        return -1;
+    }
+    s->phase = LP_IDLE;
+    s->phase_rem = 0u;
+    s->next_step_idx++;
+    return 0;
+}
 
 static int live_start_current_step(live_sched_t *s)
 {
@@ -1146,148 +1222,244 @@ static int live_start_current_step(live_sched_t *s)
             return -1;
         }
     }
-    int ok = 0;
-    int wait_rem = 0;
+    s->coords = coords;
+    s->post_wait_ms = step->wait_ms;
+
     switch(step->type) {
         case STEP_TAP:
-            ok = ui_tap(coords.x1, coords.y1) == 0;
-            wait_rem = step->wait_ms;
-            break;
+            if(ui_tap(coords.x1, coords.y1) != 0) goto inject_fail;
+            s->refreshed_at_cur = 1;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)step->wait_ms;
+            return 0;
         case STEP_LONGPRESS:
-            ok = ui_longpress(coords.x1, coords.y1, step->hold_ms) == 0;
-            wait_rem = step->wait_ms;
-            break;
+            if(coords.x1 < 0 || coords.x1 >= LVGLUI_WIDTH || coords.y1 < 0 || coords.y1 >= LVGLUI_HEIGHT || step->hold_ms <= 0) {
+                goto inject_fail;
+            }
+            if(ui_pointer_event(coords.x1, coords.y1, 1) != 0) goto inject_fail;
+            s->longpress_cadence = s->tick_step > 0u ? (int)s->tick_step : FRAME_MS;
+            s->longpress_hold_ms = step->hold_ms;
+            s->phase = LP_HOLD_LONGPRESS;
+            s->phase_rem = (uint32_t)step->hold_ms;
+            return 0;
         case STEP_SWIPE:
-            ok = ui_swipe(coords.x1, coords.y1, coords.x2, coords.y2, step->duration_ms, 0) == 0;
-            wait_rem = step->wait_ms;
-            break;
-        case STEP_DRAG:
-            if(step->is_drag_pct && coords.x1 == coords.x2 && coords.y1 == coords.y2) {
-                ui_wait(step->duration_ms + DRAG_SETTLE_MS);
-                ok = 1;
+        case STEP_DRAG: {
+            int is_drag = (step->type == STEP_DRAG);
+            if(is_drag && step->is_drag_pct && coords.x1 == coords.x2 && coords.y1 == coords.y2) {
+                s->swipe_is_drag = 1;
+                s->phase = LP_SWIPE_SETTLE;
+                s->phase_rem = (uint32_t)(step->duration_ms + DRAG_SETTLE_MS);
+                return 0;
             }
-            else {
-                ok = ui_swipe(coords.x1, coords.y1, coords.x2, coords.y2,
-                              step->duration_ms, DRAG_SETTLE_MS) == 0;
+            if(coords.x1 < 0 || coords.x1 >= LVGLUI_WIDTH || coords.y1 < 0 || coords.y1 >= LVGLUI_HEIGHT
+               || coords.x2 < 0 || coords.x2 >= LVGLUI_WIDTH || coords.y2 < 0 || coords.y2 >= LVGLUI_HEIGHT
+               || (coords.x1 == coords.x2 && coords.y1 == coords.y2) || step->duration_ms <= 0) {
+                goto inject_fail;
             }
-            wait_rem = step->wait_ms;
-            break;
+            if(ui_pointer_event(coords.x1, coords.y1, 1) != 0) goto inject_fail;
+            {
+                int frame = s->tick_step > 0u ? (int)s->tick_step : FRAME_MS;
+                int full = step->duration_ms / frame;
+                int rem = step->duration_ms % frame;
+                s->swipe_is_drag = is_drag;
+                s->swipe_full = full;
+                s->swipe_rem_ms = rem;
+                s->swipe_step_idx = 0;
+                s->swipe_elapsed = 0;
+                if(full >= 1) {
+                    s->swipe_step_idx = 1;
+                    s->swipe_elapsed = frame;
+                    int nx = coords.x1 + (int)(((long long)(coords.x2 - coords.x1) * s->swipe_elapsed) / step->duration_ms);
+                    int ny = coords.y1 + (int)(((long long)(coords.y2 - coords.y1) * s->swipe_elapsed) / step->duration_ms);
+                    if(ui_pointer_event(nx, ny, 1) != 0) goto inject_fail;
+                    s->phase = LP_SWIPE_MOVE;
+                    s->phase_rem = (uint32_t)frame;
+                }
+                else {
+                    if(ui_pointer_event(coords.x2, coords.y2, 1) != 0) goto inject_fail;
+                    s->phase = LP_SWIPE_FINAL_WAIT;
+                    s->phase_rem = (uint32_t)step->duration_ms;
+                }
+            }
+            return 0;
+        }
         case STEP_WAIT:
-            ok = 1;
-            wait_rem = step->wait_ms;
-            break;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)step->wait_ms;
+            return 0;
         case STEP_KEY:
-            ok = ui_key(step->key_code, 0) == 0;
-            wait_rem = step->wait_ms;
-            break;
+            if(ui_key_event(step->key_code, 1) != 0) goto inject_fail;
+            s->phase = LP_KEY_HOLD;
+            s->phase_rem = (uint32_t)FRAME_MS;
+            return 0;
         case STEP_ENC_TURN:
-            ok = ui_encoder_turn(step->enc_steps, 0) == 0;
-            wait_rem = step->wait_ms;
-            break;
+            if(step->enc_steps == 0) goto inject_fail;
+            s->enc_dir = step->enc_steps > 0 ? 1 : -1;
+            s->enc_remaining = (step->enc_steps > 0 ? step->enc_steps : -step->enc_steps) - 1;
+            if(ui_encoder_event(s->enc_dir, 0) < 0) goto inject_fail;
+            s->phase = LP_ENC_TURN_WAIT;
+            s->phase_rem = (uint32_t)ENC_TURN_TICK_MS;
+            return 0;
         case STEP_ENC_PRESS:
-            ok = ui_encoder_press(step->hold_ms, 0) == 0;
-            wait_rem = step->wait_ms;
-            break;
+            if(step->hold_ms <= 0) goto inject_fail;
+            if(ui_encoder_event(0, 1) < 0) goto inject_fail;
+            s->phase = LP_ENC_PRESS_HOLD;
+            s->phase_rem = (uint32_t)step->hold_ms;
+            return 0;
         case STEP_MOCK:
             if(ui_mock_load_file(step->mock_path) != 0) {
                 snprintf(s->err_msg, sizeof(s->err_msg), "step %d (mock): cannot load mock file: %s",
                          idx + 1, step->mock_path);
                 return -1;
             }
-            ok = 1;
-            wait_rem = MOCK_SETTLE_MS;
-            break;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)MOCK_SETTLE_MS;
+            return 0;
         case STEP_MOCK_MERGE:
             if(ui_mock_merge_file(step->mock_path) != 0) {
                 snprintf(s->err_msg, sizeof(s->err_msg), "step %d (mock_merge): cannot merge mock file: %s",
                          idx + 1, step->mock_path);
                 return -1;
             }
-            ok = 1;
-            wait_rem = MOCK_SETTLE_MS;
-            break;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)MOCK_SETTLE_MS;
+            return 0;
         case STEP_MOCK_CLEAR:
             ui_mock_clear_keep_coverage();
-            ok = 1;
-            wait_rem = MOCK_SETTLE_MS;
-            break;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)MOCK_SETTLE_MS;
+            return 0;
     }
-    if(!ok) {
-        if(step->named) {
-            snprintf(s->err_msg, sizeof(s->err_msg), "cannot inject step %d (%s @%s)",
-                     idx + 1, step_type_name(step->type), step->target);
-        }
-        else {
-            snprintf(s->err_msg, sizeof(s->err_msg), "cannot inject step %d", idx + 1);
-        }
-        return -1;
+
+inject_fail:
+    if(step->named) {
+        snprintf(s->err_msg, sizeof(s->err_msg), "cannot inject step %d (%s @%s)",
+                 idx + 1, step_type_name(step->type), step->target);
     }
-    s->coords = coords;
-    s->pending_wait_rem = wait_rem;
-    s->step_active = 1;
+    else {
+        snprintf(s->err_msg, sizeof(s->err_msg), "cannot inject step %d", idx + 1);
+    }
+    return -1;
+}
+
+static int live_complete_phase(live_sched_t *s)
+{
+    const step_t *step = &s->steps[s->next_step_idx];
+    switch(s->phase) {
+        case LP_IDLE:
+            return 0;
+        case LP_HOLD_LONGPRESS:
+            if(s->longpress_cadence > 0 && (s->longpress_hold_ms % s->longpress_cadence) != 0) {
+                ui_pointer_sample();
+            }
+            (void)ui_pointer_event(s->coords.x1, s->coords.y1, 0);
+            ui_tick(0u);
+            s->refreshed_at_cur = 1;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)s->post_wait_ms;
+            return 1;
+        case LP_SWIPE_MOVE: {
+            int frame = s->tick_step > 0u ? (int)s->tick_step : FRAME_MS;
+            if(s->swipe_step_idx < s->swipe_full) {
+                s->swipe_step_idx++;
+                s->swipe_elapsed += frame;
+                int nx = s->coords.x1 + (int)(((long long)(s->coords.x2 - s->coords.x1) * s->swipe_elapsed) / step->duration_ms);
+                int ny = s->coords.y1 + (int)(((long long)(s->coords.y2 - s->coords.y1) * s->swipe_elapsed) / step->duration_ms);
+                (void)ui_pointer_event(nx, ny, 1);
+                s->phase_rem = (uint32_t)frame;
+                return 0;
+            }
+            if(s->swipe_rem_ms > 0) {
+                int rem = s->swipe_rem_ms;
+                s->swipe_rem_ms = 0;
+                (void)ui_pointer_event(s->coords.x2, s->coords.y2, 1);
+                s->phase = LP_SWIPE_FINAL_WAIT;
+                s->phase_rem = (uint32_t)rem;
+                return 0;
+            }
+            if(s->swipe_is_drag && DRAG_SETTLE_MS > 0) {
+                s->phase = LP_SWIPE_SETTLE;
+                s->phase_rem = (uint32_t)DRAG_SETTLE_MS;
+                return 0;
+            }
+            (void)ui_pointer_event(s->coords.x2, s->coords.y2, 0);
+            ui_tick(0u);
+            s->refreshed_at_cur = 1;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)s->post_wait_ms;
+            return 1;
+        }
+        case LP_SWIPE_FINAL_WAIT:
+            ui_pointer_sample();
+            if(s->swipe_is_drag && DRAG_SETTLE_MS > 0) {
+                s->phase = LP_SWIPE_SETTLE;
+                s->phase_rem = (uint32_t)DRAG_SETTLE_MS;
+                return 0;
+            }
+            (void)ui_pointer_event(s->coords.x2, s->coords.y2, 0);
+            ui_tick(0u);
+            s->refreshed_at_cur = 1;
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)s->post_wait_ms;
+            return 1;
+        case LP_SWIPE_SETTLE:
+            if(!(step->type == STEP_DRAG && step->is_drag_pct && s->coords.x1 == s->coords.x2 && s->coords.y1 == s->coords.y2)) {
+                (void)ui_pointer_event(s->coords.x2, s->coords.y2, 0);
+                ui_tick(0u);
+                s->refreshed_at_cur = 1;
+            }
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)s->post_wait_ms;
+            return 1;
+        case LP_KEY_HOLD:
+            (void)ui_key_event(step->key_code, 0);
+            if(s->post_wait_ms == 0) {
+                ui_tick(0u);
+                s->refreshed_at_cur = 1;
+            }
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)s->post_wait_ms;
+            return 1;
+        case LP_ENC_TURN_WAIT:
+            if(s->enc_remaining > 0) {
+                s->enc_remaining--;
+                if(ui_encoder_event(s->enc_dir, 0) < 0) {
+                    snprintf(s->err_msg, sizeof(s->err_msg), "cannot inject step %d (enc)", s->next_step_idx + 1);
+                    return -1;
+                }
+                s->phase_rem = (uint32_t)ENC_TURN_TICK_MS;
+                return 0;
+            }
+            if(s->post_wait_ms == 0) {
+                ui_tick(0u);
+                s->refreshed_at_cur = 1;
+            }
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)s->post_wait_ms;
+            return 1;
+        case LP_ENC_PRESS_HOLD:
+            (void)ui_encoder_event(0, 0);
+            if(s->post_wait_ms == 0) {
+                ui_tick(0u);
+                s->refreshed_at_cur = 1;
+            }
+            s->phase = LP_WAIT_AFTER;
+            s->phase_rem = (uint32_t)s->post_wait_ms;
+            return 1;
+        case LP_WAIT_AFTER:
+            if(live_capture_current_step(s) != 0) return -1;
+            return 1;
+    }
     return 0;
 }
 
-static int live_capture_current_step(live_sched_t *s)
+static int live_process_milestones(live_sched_t *s)
 {
-    int idx = s->next_step_idx;
-    if(capture_tap(s->step_out, idx + 1, &s->steps[idx], &s->coords) != 0) {
-        snprintf(s->err_msg, sizeof(s->err_msg), "cannot write step %d framebuffer", idx + 1);
-        return -1;
-    }
-    s->step_active = 0;
-    s->pending_wait_rem = 0;
-    s->next_step_idx++;
-    return 0;
-}
-
-static int live_advance_to(live_sched_t *s, uint32_t target_ms)
-{
-    for(;;) {
-        uint32_t cur_t = ui_tick_get();
-        if(s->step_count > 0 && !s->baseline_captured && cur_t >= s->init_target) {
-            if(capture_tap(s->step_out, 0, NULL, NULL) != 0) {
-                snprintf(s->err_msg, sizeof(s->err_msg), "cannot write initial baseline framebuffer");
-                return -1;
-            }
-            s->baseline_captured = 1;
-        }
-        if(s->step_count > 0 && s->baseline_captured && s->next_step_idx < s->step_count) {
-            if(!s->step_active) {
-                if(live_start_current_step(s) != 0) return -1;
-            }
-            if(s->pending_wait_rem == 0) {
-                if(live_capture_current_step(s) != 0) return -1;
-                continue;
-            }
-            cur_t = ui_tick_get();
-            if(cur_t >= target_ms) return 0;
-            uint32_t avail = target_ms - cur_t;
-            uint32_t chunk = (avail < (uint32_t)s->pending_wait_rem)
-                ? avail
-                : (uint32_t)s->pending_wait_rem;
-            ui_sim_advance_to(cur_t + chunk);
-            s->pending_wait_rem -= (int)chunk;
-            if(s->pending_wait_rem == 0) {
-                if(live_capture_current_step(s) != 0) return -1;
-            }
-            continue;
-        }
-        if(cur_t >= target_ms) return 0;
-        uint32_t next_stop = target_ms;
-        if(s->step_count > 0 && !s->baseline_captured && s->init_target > cur_t && s->init_target < next_stop) {
-            next_stop = s->init_target;
-        }
-        ui_sim_advance_to(next_stop);
-    }
-}
-
-static int live_finish_steps(live_sched_t *s)
-{
-    if(s->step_count <= 0) return 0;
-    if(!s->baseline_captured) {
-        if(ui_tick_get() < s->init_target) {
-            ui_sim_advance_to(s->init_target);
+    uint32_t cur_t = ui_tick_get();
+    if(s->step_count > 0 && !s->baseline_captured && cur_t >= s->init_target) {
+        if(!s->refreshed_at_cur) {
+            ui_tick(0u);
+            s->refreshed_at_cur = 1;
         }
         if(capture_tap(s->step_out, 0, NULL, NULL) != 0) {
             snprintf(s->err_msg, sizeof(s->err_msg), "cannot write initial baseline framebuffer");
@@ -1295,19 +1467,122 @@ static int live_finish_steps(live_sched_t *s)
         }
         s->baseline_captured = 1;
     }
-    while(s->next_step_idx < s->step_count) {
-        if(!s->step_active) {
+    while(s->step_count > 0 && s->baseline_captured && s->next_step_idx < s->step_count) {
+        if(s->phase == LP_IDLE) {
             if(live_start_current_step(s) != 0) return -1;
         }
-        if(s->pending_wait_rem > 0) {
-            uint32_t cur_t = ui_tick_get();
-            uint32_t dst = ((uint32_t)s->pending_wait_rem > UINT32_MAX - cur_t)
-                ? UINT32_MAX
-                : (cur_t + (uint32_t)s->pending_wait_rem);
-            ui_sim_advance_to(dst);
-            s->pending_wait_rem = 0;
+        if(s->phase_rem > 0u) return 0;
+        int cr = live_complete_phase(s);
+        if(cr < 0) return -1;
+    }
+    return 0;
+}
+
+/* Advance from cur_t strictly up to target_ms, honoring P0-1 boundary semantics:
+ * - First settle cur_t (if paused at cur_t by the previous step) and process
+ *   any gesture milestone/capture due at cur_t AFTER cur_t's set/push arrived.
+ * - Advance toward target_ms, settling every strictly interior tick/milestone.
+ * - Upon reaching target_ms, STOP with cur_t_settled=0 BEFORE running
+ *   lv_timer_handler()/ui_tick(0)/capture/step-start at target_ms! */
+static int live_advance_to(live_sched_t *s, uint32_t target_ms)
+{
+    uint32_t cur_t = ui_tick_get();
+    if(target_ms <= cur_t) return 0;
+
+    if(!s->cur_t_settled) {
+        live_settle_now(s);
+    }
+    if(live_process_milestones(s) != 0) return -1;
+
+    for(;;) {
+        cur_t = ui_tick_get();
+        if(cur_t >= target_ms) return 0;
+
+        uint32_t next_stop = target_ms;
+        if(s->next_tick_t > cur_t && s->next_tick_t < next_stop) next_stop = s->next_tick_t;
+        if(s->step_count > 0 && !s->baseline_captured && s->init_target > cur_t && s->init_target < next_stop) {
+            next_stop = s->init_target;
         }
-        if(live_capture_current_step(s) != 0) return -1;
+        if(s->phase != LP_IDLE && s->phase_rem > 0u) {
+            uint32_t g_stop = (s->phase_rem > UINT32_MAX - cur_t) ? UINT32_MAX : (cur_t + s->phase_rem);
+            if(g_stop < next_stop) next_stop = g_stop;
+        }
+
+        uint32_t delta = next_stop - cur_t;
+        if(delta > 0u) {
+            ui_advance_ms(delta);
+            if(s->phase != LP_IDLE) {
+                s->phase_rem = (delta >= s->phase_rem) ? 0u : (s->phase_rem - delta);
+            }
+            s->cur_t_settled = 0;
+            s->refreshed_at_cur = 0;
+        }
+
+        cur_t = ui_tick_get();
+        if(cur_t >= target_ms) {
+            /* Pause at target_ms BEFORE settling timers/capture/next step so
+             * the next step's t == target_ms set/push applies first (P0-1). */
+            return 0;
+        }
+        live_settle_now(s);
+        if(live_process_milestones(s) != 0) return -1;
+    }
+}
+
+static int live_finish_all(live_sched_t *s, int has_sim_duration, uint32_t sim_duration_ms,
+                           int step_count, uint32_t warmup_ms)
+{
+    if(!s->cur_t_settled) {
+        live_settle_now(s);
+    }
+    else if(ui_tick_get() == 0u) {
+        ui_timers_run();
+        ui_tick(0u);
+        s->refreshed_at_cur = 1;
+    }
+    if(live_process_milestones(s) != 0) return -1;
+
+    while(s->step_count > 0 && (!s->baseline_captured || s->next_step_idx < s->step_count)) {
+        uint32_t cur_t = ui_tick_get();
+        uint32_t next_stop = UINT32_MAX;
+        if(!s->baseline_captured && s->init_target > cur_t) next_stop = s->init_target;
+        if(s->phase != LP_IDLE && s->phase_rem > 0u) {
+            uint32_t g_stop = (s->phase_rem > UINT32_MAX - cur_t) ? UINT32_MAX : (cur_t + s->phase_rem);
+            if(g_stop < next_stop) next_stop = g_stop;
+        }
+        if(s->next_tick_t > cur_t && s->next_tick_t < next_stop) next_stop = s->next_tick_t;
+        if(next_stop == UINT32_MAX || next_stop <= cur_t) {
+            if(live_process_milestones(s) != 0) return -1;
+            continue;
+        }
+        uint32_t delta = next_stop - cur_t;
+        ui_advance_ms(delta);
+        if(s->phase != LP_IDLE) {
+            s->phase_rem = (delta >= s->phase_rem) ? 0u : (s->phase_rem - delta);
+        }
+        s->cur_t_settled = 0;
+        s->refreshed_at_cur = 0;
+        live_settle_now(s);
+        if(live_process_milestones(s) != 0) return -1;
+    }
+
+    uint32_t final_target = 0u;
+    if(has_sim_duration && ui_tick_get() < sim_duration_ms) final_target = sim_duration_ms;
+    else if(step_count == 0 && !has_sim_duration && ui_tick_get() < warmup_ms) final_target = warmup_ms;
+
+    while(ui_tick_get() < final_target) {
+        uint32_t cur_t = ui_tick_get();
+        uint32_t next_stop = final_target;
+        if(s->next_tick_t > cur_t && s->next_tick_t < next_stop) next_stop = s->next_tick_t;
+        ui_advance_ms(next_stop - cur_t);
+        s->cur_t_settled = 0;
+        s->refreshed_at_cur = 0;
+        live_settle_now(s);
+    }
+
+    if(!s->refreshed_at_cur) {
+        ui_tick(0u);
+        s->refreshed_at_cur = 1;
     }
     return 0;
 }
@@ -1525,29 +1800,32 @@ int main(int argc, char ** argv)
     ui_sim_set_tick_ms((uint32_t)tick_ms);
 
     /* Apply t==0 simulation events before ui_attach() so initial UI setup sees
-     * t=0 set overrides and initial queued messages. */
+     * t=0 set overrides and initial queued messages. In --sim-live mode,
+     * ui_attach() is deferred until Node sends {"cmd":"init",...} (P0-1). */
     if(ui_sim_is_loaded()) ui_sim_apply_due(0u);
 
     srand(seed);
 
-    if(ui_attach(LVGLUI_WIDTH, LVGLUI_HEIGHT) != 0) {
-        fprintf(stderr, "ui_attach failed\n");
-        ui_sim_clear();
-        ui_mock_clear();
-        return 1;
-    }
-    if(ui_sim_is_loaded()) ui_set_sim_hook(ui_sim_tick_hook);
-    if(g_sim_live || ui_sim_is_loaded() || has_sim_duration || has_tick_flag || has_sim_init_ms) {
-        ui_set_tick_ms(ui_sim_tick_ms());
-        ui_set_advance_fn(ui_sim_advance_by);
-    }
-    if(scroll_spec && ui_scroll(scroll_spec) != 0) {
-        fprintf(stderr, "scroll failed: %s\n", scroll_spec);
-        ui_set_advance_fn(NULL);
-        ui_sim_clear();
-        ui_detach();
-        ui_mock_clear();
-        return 2;
+    if(!g_sim_live) {
+        if(ui_attach(LVGLUI_WIDTH, LVGLUI_HEIGHT) != 0) {
+            fprintf(stderr, "ui_attach failed\n");
+            ui_sim_clear();
+            ui_mock_clear();
+            return 1;
+        }
+        if(ui_sim_is_loaded()) ui_set_sim_hook(ui_sim_tick_hook);
+        if(ui_sim_is_loaded() || has_sim_duration || has_tick_flag || has_sim_init_ms) {
+            ui_set_tick_ms(ui_sim_tick_ms());
+            ui_set_advance_fn(ui_sim_advance_by);
+        }
+        if(scroll_spec && ui_scroll(scroll_spec) != 0) {
+            fprintf(stderr, "scroll failed: %s\n", scroll_spec);
+            ui_set_advance_fn(NULL);
+            ui_sim_clear();
+            ui_detach();
+            ui_mock_clear();
+            return 2;
+        }
     }
 
     size_t live_events = 0u;
@@ -1569,8 +1847,15 @@ int main(int argc, char ** argv)
         sched.step_count = step_count;
         sched.step_out = step_out;
         sched.init_target = init_target;
+        sched.tick_step = (uint32_t)(ui_sim_tick_ms() > 0 ? ui_sim_tick_ms() : FRAME_MS);
+        sched.next_tick_t = sched.tick_step;
+        sched.cur_t_settled = 1;
+        sched.refreshed_at_cur = 1;
+        int live_attached = 0;
 
-        fputs(LIVE_RES_PREFIX "{\"ready\":true,\"t\":0}\n", stdout);
+        /* Leading newline ensures UI printf without trailing '\n' cannot glue
+         * onto LVGLUI_LIVE_RES and deadlock the bridge (P0-3). */
+        fputs("\n" LIVE_RES_PREFIX "{\"ready\":true,\"t\":0}\n", stdout);
         fflush(stdout);
 
         char *line_buf = NULL;
@@ -1586,7 +1871,7 @@ int main(int argc, char ** argv)
                         : "sim-live: failed to read command line from stdin");
                 free(line_buf);
                 ui_set_advance_fn(NULL);
-                ui_detach();
+                if(live_attached) ui_detach();
                 ui_mock_clear();
                 return 1;
             }
@@ -1594,43 +1879,68 @@ int main(int argc, char ** argv)
                 fprintf(stderr, "sim-live: unexpected EOF before finish command\n");
                 free(line_buf);
                 ui_set_advance_fn(NULL);
-                ui_detach();
+                if(live_attached) ui_detach();
                 ui_mock_clear();
                 return 1;
             }
             if(line_buf[0] == '\0') continue;
 
-            int is_finish = 0;
+            int cmd_kind = LIVE_CMD_STEP;
             uint32_t target_t = ui_tick_get();
-            if(live_parse_cmd_line(line_buf, ui_tick_get(), &is_finish, &target_t,
-                                   &live_events, &live_set_ops, &live_push_ops) != 0) {
-                fprintf(stderr, "sim-live: malformed JSON command on stdin\n");
+            char parse_err[256];
+            parse_err[0] = '\0';
+            int prc = live_parse_cmd_line(line_buf, ui_tick_get(), &cmd_kind, &target_t,
+                                          &live_events, &live_set_ops, &live_push_ops,
+                                          parse_err, sizeof(parse_err));
+            if(prc != 0) {
+                fprintf(stderr, "%s\n", parse_err[0] ? parse_err : "sim-live: malformed JSON command on stdin");
                 free(line_buf);
                 ui_set_advance_fn(NULL);
-                ui_detach();
+                if(live_attached) ui_detach();
                 ui_mock_clear();
                 return 1;
             }
-            if(is_finish) {
-                if(live_finish_steps(&sched) != 0) {
+            if(cmd_kind == LIVE_CMD_INIT || (!live_attached && (cmd_kind == LIVE_CMD_STEP || cmd_kind == LIVE_CMD_FINISH))) {
+                if(!live_attached) {
+                    if(ui_attach(LVGLUI_WIDTH, LVGLUI_HEIGHT) != 0) {
+                        fprintf(stderr, "ui_attach failed\n");
+                        free(line_buf);
+                        ui_mock_clear();
+                        return 1;
+                    }
+                    live_attached = 1;
+                    ui_set_tick_ms(ui_sim_tick_ms());
+                    ui_set_advance_fn(ui_sim_advance_by);
+                    if(scroll_spec && ui_scroll(scroll_spec) != 0) {
+                        fprintf(stderr, "scroll failed: %s\n", scroll_spec);
+                        free(line_buf);
+                        ui_set_advance_fn(NULL);
+                        ui_detach();
+                        ui_mock_clear();
+                        return 2;
+                    }
+                    sched.cur_t_settled = (init_target == 0u) ? 0 : 1;
+                    sched.refreshed_at_cur = 1;
+                }
+                if(cmd_kind == LIVE_CMD_INIT) {
+                    fprintf(stdout, "\n" LIVE_RES_PREFIX "{\"ok\":true,\"t\":%u,\"events\":",
+                            (unsigned)ui_tick_get());
+                    live_write_emitted_array(stdout, &live_emitted_total);
+                    fputs("}\n", stdout);
+                    fflush(stdout);
+                    continue;
+                }
+            }
+            if(cmd_kind == LIVE_CMD_FINISH) {
+                if(live_finish_all(&sched, has_sim_duration, sim_duration_ms, step_count, warmup_ms) != 0) {
                     fprintf(stderr, "%s\n", sched.err_msg[0] ? sched.err_msg : "sim-live: gesture failed");
                     free(line_buf);
                     ui_set_advance_fn(NULL);
-                    ui_detach();
+                    if(live_attached) ui_detach();
                     ui_mock_clear();
                     return 1;
                 }
-                if(has_sim_duration && ui_tick_get() < sim_duration_ms) {
-                    ui_sim_advance_to(sim_duration_ms);
-                }
-                else if(step_count == 0 && !has_sim_duration && ui_tick_get() < warmup_ms) {
-                    ui_sim_advance_to(warmup_ms);
-                }
-                else if(ui_tick_get() == 0u) {
-                    ui_timers_run();
-                    ui_tick(0u);
-                }
-                fprintf(stdout, LIVE_RES_PREFIX "{\"done\":true,\"t\":%u,\"events\":",
+                fprintf(stdout, "\n" LIVE_RES_PREFIX "{\"done\":true,\"t\":%u,\"events\":",
                         (unsigned)ui_tick_get());
                 live_write_emitted_array(stdout, &live_emitted_total);
                 fprintf(stdout, ",\"emittedTotal\":%zu,\"emittedDropped\":%zu}\n",
@@ -1644,12 +1954,12 @@ int main(int argc, char ** argv)
                     fprintf(stderr, "%s\n", sched.err_msg[0] ? sched.err_msg : "sim-live: step failed");
                     free(line_buf);
                     ui_set_advance_fn(NULL);
-                    ui_detach();
+                    if(live_attached) ui_detach();
                     ui_mock_clear();
                     return 1;
                 }
             }
-            fprintf(stdout, LIVE_RES_PREFIX "{\"ok\":true,\"t\":%u,\"events\":",
+            fprintf(stdout, "\n" LIVE_RES_PREFIX "{\"ok\":true,\"t\":%u,\"events\":",
                     (unsigned)ui_tick_get());
             live_write_emitted_array(stdout, &live_emitted_total);
             fputs("}\n", stdout);
@@ -1658,7 +1968,7 @@ int main(int argc, char ** argv)
         free(line_buf);
         if(!got_finish) {
             ui_set_advance_fn(NULL);
-            ui_detach();
+            if(live_attached) ui_detach();
             ui_mock_clear();
             return 1;
         }
@@ -1809,25 +2119,28 @@ int main(int argc, char ** argv)
     }
 
     /* One machine-readable line for the renderer's meta.json; harmless when
-       the UI uses an allocator without a monitor (nothing is printed). */
+       the UI uses an allocator without a monitor (nothing is printed).
+       Leading '\n' isolates every line from UI printf without trailing '\n'. */
     {
         char membuf[192];
-        if(ui_mem_info(membuf, (int)sizeof(membuf)) == 0) printf("%s\n", membuf);
+        if(ui_mem_info(membuf, (int)sizeof(membuf)) == 0) printf("\n%s\n", membuf);
     }
-    printf("seed %u\n", (unsigned)seed);
-    printf("vt %u\n", (unsigned)ui_tick_get());
+    printf("\nseed %u\n", (unsigned)seed);
+    printf("\nvt %u\n", (unsigned)ui_tick_get());
     if(g_sim_live) {
-        printf("sim events=%zu set=%zu push=%zu dropped=%u remaining=%d\n",
+        printf("\nsim events=%zu set=%zu push=%zu dropped=%u remaining=%d\n",
                live_events, live_set_ops, live_push_ops,
                (unsigned)ui_mock_msg_dropped(), ui_mock_msg_count());
+        fputc('\n', stdout);
         ui_mock_dump_coverage_json(stdout);
     }
     else if(ui_sim_is_loaded()) {
         size_t ev_count = 0, set_ops = 0, push_ops = 0;
         ui_sim_get_stats(&ev_count, &set_ops, &push_ops);
-        printf("sim events=%zu set=%zu push=%zu dropped=%u remaining=%d\n",
+        printf("\nsim events=%zu set=%zu push=%zu dropped=%u remaining=%d\n",
                ev_count, set_ops, push_ops,
                (unsigned)ui_mock_msg_dropped(), ui_mock_msg_count());
+        fputc('\n', stdout);
         ui_mock_dump_coverage_json(stdout);
         dump_sim_emit_json(stdout);
     }
@@ -1854,7 +2167,7 @@ int main(int argc, char ** argv)
             ui_mock_clear();
             return 1;
         }
-        printf("%d %d %u %s\n", w, h, ver, raw);
+        printf("\n%d %d %u %s\n", w, h, ver, raw);
         ui_detach();
         ui_mock_clear();
         return 0;

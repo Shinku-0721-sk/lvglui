@@ -9,6 +9,7 @@ Pure Python standard library; no third-party dependencies.
 """
 
 import atexit
+import copy
 import inspect
 import json
 import os
@@ -26,7 +27,14 @@ def _configure_stdio_utf8():
 
 _configure_stdio_utf8()
 
-_state = {"done": False, "crashed": False, "tick": False, "aborted": False, "last_events": []}
+_state = {
+    "done": False,
+    "crashed": False,
+    "tick": False,
+    "aborted": False,
+    "last_events": [],
+    "unread_events": [],
+}
 
 
 def _require_nonneg_int(value, name):
@@ -52,11 +60,25 @@ def _extract_events(obj):
     raw = obj.get("events") if isinstance(obj, dict) else None
     if not isinstance(raw, list):
         return []
-    return list(raw)
+    return copy.deepcopy(raw)
+
+
+def _record_events(raw_events):
+    cloned = copy.deepcopy(raw_events) if isinstance(raw_events, list) else []
+    _state["last_events"] = cloned
+    if cloned:
+        _state["unread_events"].extend(copy.deepcopy(cloned))
+    return cloned
 
 
 def last_events():
-    return list(_state["last_events"])
+    return copy.deepcopy(_state["last_events"])
+
+
+def poll_events():
+    out = copy.deepcopy(_state["unread_events"])
+    _state["unread_events"] = []
+    return out
 
 
 def _read_ack():
@@ -75,7 +97,7 @@ def _read_ack():
         _state["aborted"] = True
         _state["last_events"] = []
         return None
-    _state["last_events"] = _extract_events(ack)
+    _record_events(ack.get("events"))
     return ack
 
 
@@ -120,11 +142,11 @@ def wait(ms):
     ms = _require_nonneg_int(ms, "wait")
     if not _write({"wait": ms}):
         _state["last_events"] = []
-        return []
+        return False
     ack = _read_ack()
     if ack is None:
-        return []
-    return list(_state["last_events"])
+        return False
+    return not bool(ack.get("done"))
 
 
 def done():
@@ -135,10 +157,11 @@ def done():
 
 
 def _call_tick_handler(handler, t, dt, events):
+    ev_copy = copy.deepcopy(events)
     try:
         sig = inspect.signature(handler)
     except (TypeError, ValueError):
-        return handler(t, events)
+        return handler(t, dt, ev_copy)
     positional = []
     has_varargs = False
     for param in sig.parameters.values():
@@ -147,10 +170,10 @@ def _call_tick_handler(handler, t, dt, events):
         elif param.kind == inspect.Parameter.VAR_POSITIONAL:
             has_varargs = True
     n = len(positional)
-    if n >= 3:
-        return handler(t, dt, events)
-    if n == 2 or has_varargs:
-        return handler(t, events)
+    if has_varargs or n >= 3:
+        return handler(t, dt, ev_copy)
+    if n == 2:
+        return handler(t, dt)
     if n == 1:
         return handler(t)
     return handler()
@@ -175,8 +198,7 @@ def run_tick(handler, interval=None):
         if not isinstance(msg, dict):
             _state["aborted"] = True
             break
-        events = _extract_events(msg)
-        _state["last_events"] = list(events)
+        events = _record_events(_extract_events(msg))
         result = _call_tick_handler(handler, msg.get("t", 0), msg.get("dt", 0), events)
         if not _write(result if isinstance(result, dict) else {}):
             break

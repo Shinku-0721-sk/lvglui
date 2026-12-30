@@ -33,6 +33,7 @@ export const MAX_SIM_TIMEOUT_MS = 120000;
 export const MAX_SIM_TOPIC_BYTES = 63;
 export const MAX_SIM_STR_BYTES = 255;
 export const MAX_SIM_LINE_BYTES = 1024 * 1024;
+export const MAX_SHOT_LIVE_LINE_BYTES = 4 * 1024 * 1024;
 export const MAX_SIM_FILE_BYTES = 16 * 1024 * 1024;
 
 const MAX_STDERR_TAIL = 4096;
@@ -1025,6 +1026,8 @@ export async function runLiveBidirectionalSim(options = {}) {
     let pendingSet = null;
     let pendingPush = [];
     let pendingTickEvents = [];
+    let pendingInitEvents = [];
+    let shotInited = false;
     const events = [];
     let setOps = 0;
     let pushOps = 0;
@@ -1049,7 +1052,29 @@ export async function runLiveBidirectionalSim(options = {}) {
       }
     };
 
-    const failNow = (message) => {
+    const buildPartialSimMeta = () => ({
+      command: Array.isArray(options.command) ? options.command : String(options.command),
+      mode,
+      bridgeMode: 'live',
+      eventCount: events.length,
+      setOps,
+      pushOps,
+      emittedCount,
+      emittedDropped: emittedShotDropped + emittedLocalDropped,
+      emittedTopics: [...emittedTopicsSet].sort(),
+    });
+
+    const buildFinalSimTrace = () => {
+      const maxEvT = events.reduce((m, ev) => (ev.t > m ? ev.t : m), 0);
+      return {
+        protocol: SIM_PROTOCOL,
+        durationMs: Math.max(durationMs, maxEvT),
+        tickMs,
+        events,
+      };
+    };
+
+    const failNow = (message, { isShotFailure = false } = {}) => {
       if (settled) return;
       settled = true;
       clearTimers();
@@ -1059,6 +1084,12 @@ export async function runLiveBidirectionalSim(options = {}) {
       if (simStderrTail.trim()) parts.push(`[sim stderr]\n${simStderrTail.trim()}`);
       if (shotStderrTail.trim()) parts.push(`[shot stderr]\n${shotStderrTail.trim()}`);
       const err = new Error(parts.join('\n'));
+      err.isShotFailure = Boolean(isShotFailure || (shotClosed && shotExitCode !== null && shotExitCode !== 0));
+      err.shotExitCode = shotExitCode;
+      err.shotStdout = shotStdoutLines.join('\n');
+      err.shotStderr = shotStderrTail;
+      err.partialSimTrace = buildFinalSimTrace();
+      err.partialSimMeta = buildPartialSimMeta();
       if (shotResWaiter) {
         const w = shotResWaiter;
         shotResWaiter = null;
@@ -1148,6 +1179,30 @@ export async function runLiveBidirectionalSim(options = {}) {
       return new Promise((res, rej) => {
         shotCloseWaiter = { resolve: res, reject: rej };
       });
+    };
+
+    const ensureShotInit = async (setObj, pushArr) => {
+      if (shotInited) return [];
+      if (settled) throw new Error('live session already closed');
+      const hasSet = setObj && Object.keys(setObj).length > 0;
+      const hasPush = Array.isArray(pushArr) && pushArr.length > 0;
+      if (hasSet || hasPush) {
+        recordInboundEvent(0, hasSet ? setObj : null, hasPush ? pushArr : null);
+      }
+      const cmd = { cmd: 'init' };
+      if (hasSet) cmd.set = setObj;
+      if (hasPush) cmd.push = pushArr;
+      const waitPromise = waitShotResponse();
+      if (!writeJsonLine(shotChild.stdin, cmd)) {
+        throw new Error('向 shot.exe 发送 init 指令失败（管道已关闭）');
+      }
+      const res = await waitPromise;
+      if (!isPlainObject(res) || res.ok !== true || !Number.isSafeInteger(res.t) || res.t < 0) {
+        throw new Error(`shot.exe 返回无效 init 响应: ${JSON.stringify(res)}`);
+      }
+      shotInited = true;
+      curT = res.t;
+      return recordEmittedBatch(res.events);
     };
 
     const shotStep = async (targetT, setObj, pushArr) => {
@@ -1275,6 +1330,21 @@ export async function runLiveBidirectionalSim(options = {}) {
           throw new Error('done 必须是 boolean');
         }
         const hasOps = Boolean((setObj && Object.keys(setObj).length > 0) || (pushArr && pushArr.length > 0));
+        if (!shotInited) {
+          const initEvs = await ensureShotInit(setObj, pushArr);
+          if (msg.done === true) {
+            childDoneSent = true;
+            beginSimGracefulEnd();
+          } else if (curT >= durationMs || (lastTickSent !== null && lastTickSent + tickInterval > durationMs)) {
+            beginSimGracefulEnd();
+          } else {
+            const nextTarget = Math.min(durationMs, curT + tickInterval);
+            const stepRes = await shotStep(nextTarget, null, null);
+            pendingTickEvents = [...initEvs, ...stepRes.events];
+            sendNextTick();
+          }
+          return;
+        }
         if (msg.done === true) {
           if (hasOps) await shotStep(curT, setObj, pushArr);
           childDoneSent = true;
@@ -1311,12 +1381,22 @@ export async function runLiveBidirectionalSim(options = {}) {
           const p = pendingPush.length > 0 ? pendingPush : null;
           pendingSet = null;
           pendingPush = [];
-          await shotStep(msg.at, s, p);
+          if (!shotInited) {
+            const initEvs = await ensureShotInit(s, p);
+            pendingInitEvents.push(...initEvs);
+            await shotStep(msg.at, null, null);
+          } else {
+            await shotStep(msg.at, s, p);
+          }
         }
       }
       if (msg.set !== undefined) {
         const setObj = validateSimSetObject(msg.set, `第 ${lineNo} 行 set`);
-        pendingSet = pendingSet ? { ...pendingSet, ...setObj } : { ...setObj };
+        const merged = pendingSet ? { ...pendingSet, ...setObj } : { ...setObj };
+        if (Object.keys(merged).length > MAX_MOCK_ENTRIES) {
+          throw new Error(`第 ${lineNo} 行 set 累计键数超过上限 ${MAX_MOCK_ENTRIES}`);
+        }
+        pendingSet = merged;
       }
       if (msg.push !== undefined) {
         const pushArr = normalizePushField(msg.push, `第 ${lineNo} 行 push`);
@@ -1336,15 +1416,28 @@ export async function runLiveBidirectionalSim(options = {}) {
         const p = pendingPush.length > 0 ? pendingPush : null;
         pendingSet = null;
         pendingPush = [];
-        const stepRes = await shotStep(nextT, s, p);
-        const dt = stepRes.t - prevT;
-        const done = msg.done === true || stepRes.t >= durationMs;
+        let allEvs;
+        let finalStepT;
+        if (!shotInited) {
+          const initEvs = await ensureShotInit(s, p);
+          const stepRes = await shotStep(nextT, null, null);
+          allEvs = [...pendingInitEvents, ...initEvs, ...stepRes.events];
+          pendingInitEvents = [];
+          finalStepT = stepRes.t;
+        } else {
+          const stepRes = await shotStep(nextT, s, p);
+          allEvs = [...pendingInitEvents, ...stepRes.events];
+          pendingInitEvents = [];
+          finalStepT = stepRes.t;
+        }
+        const dt = finalStepT - prevT;
+        const done = msg.done === true || finalStepT >= durationMs;
         writeJsonLine(simChild.stdin, {
           ok: true,
-          t: stepRes.t,
+          t: finalStepT,
           dt,
           done,
-          events: stepRes.events,
+          events: allEvs,
         });
         if (msg.done === true) {
           childDoneSent = true;
@@ -1368,7 +1461,7 @@ export async function runLiveBidirectionalSim(options = {}) {
         () => processSimLine(rawLine),
         () => undefined,
       ).catch((e) => {
-        failNow(`模拟输出第 ${lineNo} 行协议错误: ${e.message}`);
+        failNow(`模拟输出第 ${lineNo} 行协议错误: ${e.message}`, { isShotFailure: Boolean(e?.isShotFailure) });
       });
     };
 
@@ -1376,11 +1469,13 @@ export async function runLiveBidirectionalSim(options = {}) {
       try {
         await lineChain;
         if (settled) return;
-        if (pendingSet || pendingPush.length > 0) {
-          const s = pendingSet;
-          const p = pendingPush.length > 0 ? pendingPush : null;
-          pendingSet = null;
-          pendingPush = [];
+        const s = pendingSet;
+        const p = pendingPush.length > 0 ? pendingPush : null;
+        pendingSet = null;
+        pendingPush = [];
+        if (!shotInited) {
+          await ensureShotInit(s, p);
+        } else if (s || p) {
           await shotStep(curT, s, p);
         }
         if (settled) return;
@@ -1388,7 +1483,7 @@ export async function runLiveBidirectionalSim(options = {}) {
         if (settled) return;
         if (shotExitCode !== 0) {
           const why = shotExitCode !== null ? `exit ${shotExitCode}` : `signal ${shotExitSignal}`;
-          failNow(`shot.exe 异常退出 (${why})`);
+          failNow(`shot.exe 异常退出 (${why})`, { isShotFailure: true });
           return;
         }
         settled = true;
@@ -1397,6 +1492,7 @@ export async function runLiveBidirectionalSim(options = {}) {
         simReader?.stop();
         const emittedTopics = [...emittedTopicsSet].sort();
         const emittedDropped = emittedShotDropped + emittedLocalDropped;
+        const finalSimTrace = buildFinalSimTrace();
         resolve({
           shotResult: {
             elapsed: Date.now() - startedAt,
@@ -1405,12 +1501,7 @@ export async function runLiveBidirectionalSim(options = {}) {
             stdout: shotStdoutLines.join('\n'),
             stderr: shotStderrTail,
           },
-          simTrace: {
-            protocol: SIM_PROTOCOL,
-            durationMs,
-            tickMs,
-            events,
-          },
+          simTrace: finalSimTrace,
           emittedEvents,
           emittedCount,
           emittedDropped,
@@ -1418,7 +1509,7 @@ export async function runLiveBidirectionalSim(options = {}) {
           stats: {
             mode,
             bridgeMode: 'live',
-            durationMs,
+            durationMs: finalSimTrace.durationMs,
             tickMs,
             eventCount: events.length,
             setOps,
@@ -1431,7 +1522,7 @@ export async function runLiveBidirectionalSim(options = {}) {
           },
         });
       } catch (e) {
-        failNow(e.message);
+        failNow(e.message, { isShotFailure: Boolean(e?.isShotFailure) });
       }
     };
 
@@ -1519,12 +1610,14 @@ export async function runLiveBidirectionalSim(options = {}) {
       if (shotResWaiter) {
         const w = shotResWaiter;
         shotResWaiter = null;
-        w.reject(new Error(`shot.exe 提前退出 (code=${code}, signal=${signal})`));
+        const exitErr = new Error(`shot.exe 提前退出 (code=${code}, signal=${signal})`);
+        exitErr.isShotFailure = true;
+        w.reject(exitErr);
         return;
       }
       if (!finishing) {
         const why = code !== null ? `exit ${code}` : `signal ${signal}`;
-        failNow(`shot.exe 非预期退出 (${why})`);
+        failNow(`shot.exe 非预期退出 (${why})`, { isShotFailure: true });
       }
     });
 
@@ -1552,7 +1645,7 @@ export async function runLiveBidirectionalSim(options = {}) {
     };
 
     shotReader = attachLineReader(shotChild.stdout, {
-      maxLineBytes: MAX_SIM_LINE_BYTES,
+      maxLineBytes: MAX_SHOT_LIVE_LINE_BYTES,
       onLine: handleShotLine,
       onError: (msg) => failNow(`shot.exe ${msg}`),
     });
@@ -1569,7 +1662,7 @@ export async function runLiveBidirectionalSim(options = {}) {
         startSimProcess();
       })
       .catch((err) => {
-        if (!settled) failNow(`shot.exe live 握手失败: ${err.message}`);
+        if (!settled) failNow(`shot.exe live 握手失败: ${err.message}`, { isShotFailure: Boolean(err?.isShotFailure) });
       });
   });
 }

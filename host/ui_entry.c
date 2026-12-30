@@ -1292,6 +1292,11 @@ int ui_is_attached(void)
     return s_attached ? 1 : 0;
 }
 
+void ui_pointer_sample(void)
+{
+    if(s_attached && s_pointer) lv_indev_read(s_pointer);
+}
+
 const void * ui_pixels(int * w, int * h, uint32_t * version)
 {
     if(!s_attached) return NULL;

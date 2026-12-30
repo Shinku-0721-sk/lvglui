@@ -182,7 +182,7 @@ test('M29a: bidirectional closed-loop render (Python + Node + M19 offline replay
   // Node active closed-loop physics simulator.
   const simNode = path.join(tmp, 'physics.mjs');
   fs.writeFileSync(simNode, `
-const { send, wait, durationMs } = await import(process.env.LVGLUI_SDK_NODE_URL);
+const { send, wait, lastEvents, durationMs } = await import(process.env.LVGLUI_SDK_NODE_URL);
 let temp = 20.0;
 let cool = false;
 let t = 0;
@@ -190,11 +190,12 @@ const step = 100;
 while (t < durationMs()) {
   temp = cool ? temp - 3.0 : temp + 2.0;
   send({ temp: Number(temp.toFixed(1)), status: cool ? 'COOLING' : 'HEATING' });
-  const events = await wait(step);
-  for (const ev of events) {
+  const cont = await wait(step);
+  for (const ev of lastEvents()) {
     if (ev.topic === 'cool_on') cool = Boolean(ev.value);
   }
   t += step;
+  if (!cont) break;
 }
 `, 'utf8');
 
@@ -204,7 +205,7 @@ while (t < durationMs()) {
 const { runTick } = await import(process.env.LVGLUI_SDK_NODE_URL);
 let temp = 20.0;
 let cool = false;
-await runTick((t, events) => {
+await runTick((t, dt, events) => {
   for (const ev of events) {
     if (ev.topic === 'cool_on') cool = Boolean(ev.value);
   }
@@ -303,7 +304,7 @@ await runTick((t, events) => {
   if (python) {
     const simPy = path.join(tmp, 'physics.py');
     fs.writeFileSync(simPy, `
-from lvglui_sim import send, wait, duration_ms
+from lvglui_sim import send, wait, last_events, duration_ms
 temp = 20.0
 cool = False
 t = 0
@@ -311,10 +312,13 @@ step = 100
 while t < duration_ms():
     temp = temp - 3.0 if cool else temp + 2.0
     send(temp=round(temp, 1), status="COOLING" if cool else "HEATING")
-    for ev in wait(step):
+    cont = wait(step)
+    for ev in last_events():
         if ev.get("topic") == "cool_on":
             cool = bool(ev.get("value"))
     t += step
+    if not cont:
+        break
 `, 'utf8');
     const pyOut = path.join(tmp, 'out-py');
     const pyRun = runCli([
@@ -339,4 +343,190 @@ while t < duration_ms():
   } else if (process.env.LVGLUI_TEST_REQUIRE === '1') {
     assert.fail('LVGLUI_TEST_REQUIRE=1 requires Python 3 for bidirectional sim integration test');
   }
+});
+
+test('M29c regressions: P0-1/P0-2/P0-3/P1-2/P2-1 live vs offline determinism and failure handling', async (t) => {
+  const fixture = ensureFixture('mock-data');
+  if (fixture.skip) {
+    t.skip(fixture.skip);
+    return;
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-m29c-int-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const proj = createBidirProject(tmp, fixture);
+
+  // P0-1a: passive runTick(interval=100, durationMs=500) + --save + offline replay --verify.
+  const tick500 = path.join(tmp, 'tick500.mjs');
+  fs.writeFileSync(tick500, `
+const { runTick } = await import(process.env.LVGLUI_SDK_NODE_URL);
+await runTick((t) => ({
+  set: { temp: Number((20 + t / 100).toFixed(1)), status: 'T' + t },
+}), { interval: 100 });
+`, 'utf8');
+  const p01aOut = path.join(tmp, 'p01a-live');
+  const p01aLive = runCli([
+    'render', '--project', proj, '--out', p01aOut,
+    '--sim', `"${process.execPath}" "${tick500}"`,
+    '--sim-duration', '500', '--tick-ms', '16',
+    '--save', 'tick500-golden', '--json',
+  ], repoRoot);
+  assert.equal(p01aLive.status, 0, `p01a live failed:\n${p01aLive.stdout}\n${p01aLive.stderr}`);
+  const p01aTree = JSON.parse(fs.readFileSync(path.join(p01aOut, 'tree.json'), 'utf8'));
+  assert.equal(findNode(p01aTree.root, 'lbl_status').text, 'T500');
+  const p01aReplayOut = path.join(tmp, 'p01a-replay');
+  const p01aReplay = runCli([
+    'replay', 'tick500-golden', '--project', proj, '--out', p01aReplayOut, '--verify', '--json',
+  ], repoRoot);
+  assert.equal(p01aReplay.status, 0, `p01a replay failed:\n${p01aReplay.stdout}\n${p01aReplay.stderr}`);
+  const p01aReplayJson = JSON.parse(p01aReplay.stdout);
+  assert.equal(p01aReplayJson.verifyOk, true);
+  assert.equal(p01aReplayJson.replay.pixelMatch, true);
+  assert.equal(p01aReplayJson.replay.virtualTimeMatch, true);
+
+  // P0-2: longpress 500ms + wait(100) + tap + --save does not skip lockstep, crash --save, or break replay.
+  const lpSim = path.join(tmp, 'lp-sim.mjs');
+  fs.writeFileSync(lpSim, `
+const { send, wait, durationMs } = await import(process.env.LVGLUI_SDK_NODE_URL);
+let t = 0;
+while (t <= durationMs()) {
+  send({ temp: Number((20 + t / 100).toFixed(1)), status: 'S' + t });
+  const cont = await wait(100);
+  if (!cont) break;
+  t += 100;
+}
+`, 'utf8');
+  const p02Out = path.join(tmp, 'p02-live');
+  const p02Live = runCli([
+    'render', '--project', proj, '--out', p02Out,
+    '--sim', `"${process.execPath}" "${lpSim}"`,
+    '--sim-duration', '500', '--tick-ms', '16',
+    '--gesture', 'longpress:@btn_cool,500ms,0ms',
+    '--gesture', 'tap:@btn_cool,0ms',
+    '--save', 'overshoot-golden', '--json',
+  ], repoRoot);
+  assert.equal(p02Live.status, 0, `p02 live failed:\n${p02Live.stdout}\n${p02Live.stderr}`);
+  const p02Json = JSON.parse(p02Live.stdout);
+  assert.equal(p02Json.ok, true);
+  assert.ok(p02Json.savedAs || p02Json.savedScene, 'expected --save to succeed');
+  const p02ReplayOut = path.join(tmp, 'p02-replay');
+  const p02Replay = runCli([
+    'replay', 'overshoot-golden', '--project', proj, '--out', p02ReplayOut, '--verify', '--json',
+  ], repoRoot);
+  assert.equal(p02Replay.status, 0, `p02 replay failed:\n${p02Replay.stdout}\n${p02Replay.stderr}`);
+  const p02ReplayJson = JSON.parse(p02Replay.stdout);
+  assert.equal(p02ReplayJson.verifyOk, true);
+  assert.equal(p02ReplayJson.replay.pixelMatch, true);
+  assert.equal(p02ReplayJson.replay.virtualTimeMatch, true);
+
+  // P2-1: replay text mode prints [sim-emit] summary line.
+  const p21Text = runCli([
+    'replay', 'overshoot-golden', '--project', proj, '--out', path.join(tmp, 'p21-replay'),
+  ], repoRoot);
+  assert.equal(p21Text.status, 0, `p21 replay text failed:\n${p21Text.stdout}\n${p21Text.stderr}`);
+  assert.match(p21Text.stdout, /\[sim-emit\] \d+ event/);
+
+  // P1-2: --sim + missing tap + --save-on-fail writes failure scene; --scroll reports stage 'scroll'.
+  const p12Tap = runCli([
+    'render', '--project', proj, '--out', path.join(tmp, 'p12-tap'),
+    '--sim', `"${process.execPath}" "${lpSim}"`,
+    '--sim-duration', '500', '--tick-ms', '16',
+    '--gesture', 'tap:@does_not_exist',
+    '--save-on-fail', 'fail-capture', '--json',
+  ], repoRoot);
+  assert.notEqual(p12Tap.status, 0);
+  const p12TapJson = JSON.parse(p12Tap.stdout);
+  assert.equal(p12TapJson.ok, false);
+  assert.ok(p12TapJson.savedScene || p12TapJson.savedAs, `expected savedScene on fail: ${p12Tap.stdout}`);
+
+  const p12Scroll = runCli([
+    'render', '--project', proj, '--out', path.join(tmp, 'p12-scroll'),
+    '--sim', `"${process.execPath}" "${lpSim}"`,
+    '--sim-duration', '500', '--tick-ms', '16',
+    '--scroll', 'nonexistent=100', '--json',
+  ], repoRoot);
+  assert.notEqual(p12Scroll.status, 0);
+  const p12ScrollJson = JSON.parse(p12Scroll.stdout);
+  assert.equal(p12ScrollJson.ok, false);
+  assert.equal(p12ScrollJson.error?.stage, 'scroll');
+
+  // P0-1b / P0-1c / P0-3: ui_start() reads t=0 once, no-newline printf, and t==400 boundary click emit.
+  const edgeProj = createBidirProject(path.join(tmp, 'edge'), fixture);
+  fs.writeFileSync(path.join(edgeProj, 'components', 'app_ui', 'src', 'ui_port_stub.c'), `#include "ui_port.h"
+#ifdef LVGLUI_HOST
+#include "ui_mock.h"
+double ui_port_get_temp(void) { return ui_mock_get_double("temp", 20.0); }
+const char * ui_port_get_status(void) { return ui_mock_get_str("status", "FALLBACK"); }
+void ui_port_set_cool(bool on) {
+    (void)on;
+    (void)ui_mock_emit_str("clicked_with", ui_mock_get_str("status", "FALLBACK"));
+}
+#endif
+`, 'utf8');
+  fs.writeFileSync(path.join(edgeProj, 'components', 'app_ui', 'src', 'ui.c'), `#include <stdio.h>
+#include "ui.h"
+#include "ui_port.h"
+
+static void on_btn_click(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    ui_port_set_cool(true);
+}
+
+lv_obj_t * ui_start(lv_obj_t * parent)
+{
+    /* P0-3: no trailing newline must not glue onto LVGLUI_LIVE_RES prefix. */
+    printf("ui_init_no_newline");
+    lv_obj_t * root = lv_obj_create(parent);
+    lv_obj_set_size(root, 240, 320);
+    lv_obj_t * lbl = lv_label_create(root);
+    lv_obj_set_name(lbl, "lbl_status");
+    lv_label_set_text(lbl, ui_port_get_status());
+    lv_obj_t * btn = lv_button_create(root);
+    lv_obj_set_size(btn, 120, 44);
+    lv_obj_set_pos(btn, 60, 140);
+    lv_obj_set_name(btn, "btn_cool");
+    lv_obj_add_event_cb(btn, on_btn_click, LV_EVENT_CLICKED, NULL);
+    return root;
+}
+`, 'utf8');
+
+  const edgeSim = path.join(tmp, 'edge-sim.mjs');
+  fs.writeFileSync(edgeSim, `
+const { send, wait, durationMs } = await import(process.env.LVGLUI_SDK_NODE_URL);
+let t = 0;
+while (t <= durationMs()) {
+  send({ status: 'T' + t });
+  const cont = await wait(100);
+  if (!cont) break;
+  t += 100;
+}
+`, 'utf8');
+  const edgeOut = path.join(tmp, 'edge-live');
+  const edgeLive = runCli([
+    'render', '--project', edgeProj, '--out', edgeOut,
+    '--sim', `"${process.execPath}" "${edgeSim}"`,
+    '--sim-duration', '500', '--tick-ms', '16', '--frames', '12',
+    '--gesture', 'wait:208ms',
+    '--gesture', 'tap:@btn_cool,0ms',
+    '--save', 'edge-golden', '--json',
+  ], repoRoot);
+  assert.equal(edgeLive.status, 0, `edge live failed:\n${edgeLive.stdout}\n${edgeLive.stderr}`);
+  const edgeJson = JSON.parse(edgeLive.stdout);
+  assert.equal(edgeJson.ok, true);
+  const edgeTree = JSON.parse(fs.readFileSync(path.join(edgeOut, 'tree.json'), 'utf8'));
+  assert.equal(findNode(edgeTree.root, 'lbl_status').text, 'T0');
+  assert.deepEqual(edgeJson.sim.emittedEvents, [{ t: 400, topic: 'clicked_with', value: 'T400' }]);
+
+  const edgeReplayOut = path.join(tmp, 'edge-replay');
+  const edgeReplay = runCli([
+    'replay', 'edge-golden', '--project', edgeProj, '--out', edgeReplayOut, '--verify', '--json',
+  ], repoRoot);
+  assert.equal(edgeReplay.status, 0, `edge replay failed:\n${edgeReplay.stdout}\n${edgeReplay.stderr}`);
+  const edgeReplayJson = JSON.parse(edgeReplay.stdout);
+  assert.equal(edgeReplayJson.verifyOk, true);
+  assert.equal(edgeReplayJson.replay.pixelMatch, true);
+  const edgeReplayMeta = JSON.parse(fs.readFileSync(path.join(edgeReplayOut, 'meta.json'), 'utf8'));
+  assert.deepEqual(edgeReplayMeta.sim.emittedEvents, [{ t: 400, topic: 'clicked_with', value: 'T400' }]);
 });

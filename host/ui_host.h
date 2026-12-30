@@ -142,6 +142,9 @@ int ui_encoder_press(int hold_ms, int wait_ms);
 uint32_t ui_tick_get(void);
 /* Internal engine attachment query (shared across ui_obj; not exported). */
 int ui_is_attached(void);
+/* Headless-only: trigger an immediate lv_indev_read() on the active pointer
+ * device (used by segmented live gestures; not exported by ui.dll). */
+void ui_pointer_sample(void);
 /* Headless-only: advance LVGL's virtual clock by `ms` without forcing a full
  * display repaint, and run due timers. */
 void ui_advance_ms(uint32_t ms);

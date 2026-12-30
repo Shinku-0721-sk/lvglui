@@ -11,7 +11,7 @@ PYTHONPATH for simulator child processes.
 
 import math
 
-from lvglui_sim import duration_ms, push, seed, send, wait
+from lvglui_sim import duration_ms, last_events, push, seed, send, wait
 
 step_ms = 250
 total_ms = duration_ms()
@@ -29,8 +29,10 @@ while t < total_ms:
     lux = 320 + (seq % 5) * 40
     send(temp=temp, lux=lux, status=status)
     push("pulse", 70 + (seq % 12))
-    events = wait(step_ms)
-    for ev in events:
+    cont = wait(step_ms)
+    for ev in last_events():
         if ev.get("topic") == "auto_mode":
             auto_mode = bool(ev.get("value"))
+    if not cont:
+        break
     t += step_ms

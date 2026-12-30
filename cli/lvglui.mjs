@@ -493,8 +493,10 @@ function printSimEmit(sim) {
   const dropped = Number.isSafeInteger(sim.emittedDropped) ? sim.emittedDropped : 0;
   if (total === 0 && dropped === 0) return;
   const list = Array.isArray(sim.emittedEvents) ? sim.emittedEvents : [];
-  const sample = list.slice(0, 8).map((ev) => `${ev.topic}@${ev.t}ms`).join(', ');
-  const more = list.length > 8 ? ` +${list.length - 8} more` : '';
+  const shown = list.slice(0, 8);
+  const sample = shown.map((ev) => `${ev.topic}@${ev.t}ms`).join(', ');
+  const rest = Math.max(total, list.length) - shown.length;
+  const more = rest > 0 ? ` +${rest} more` : '';
   const dropStr = dropped > 0 ? ` (dropped=${dropped})` : '';
   const label = total === 1 ? 'event' : 'events';
   console.log(`[lvglui] [sim-emit] ${total} ${label}${sample ? `: ${sample}${more}` : ''}${dropStr}`);
@@ -1276,6 +1278,7 @@ async function runReplay(flags, positionals) {
     if (res.assertions) {
       console.log(`[lvglui] assertions: ${res.assertions.passed} passed, ${res.assertions.failed} failed`);
     }
+    printSimEmit(res.render.sim ?? res.render.meta?.sim);
     printSimCoverage(res.render.sim ?? res.render.meta?.sim);
     if (res.savedAs) {
       console.log(`[lvglui] saved scene: ${res.savedAs.path} (${res.savedAs.stepCount} steps)`);

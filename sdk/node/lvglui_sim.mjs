@@ -5,6 +5,7 @@
 
 const state = { done: false, crashed: false, tick: false, aborted: false };
 let lastAckEvents = [];
+let unreadAckEvents = [];
 
 let stdinBuffer = '';
 const pendingLines = [];
@@ -74,12 +75,25 @@ function writeLine(obj) {
   }
 }
 
-function extractEvents(obj) {
-  return (obj && Array.isArray(obj.events)) ? obj.events.slice() : [];
+function cloneEvents(arr) {
+  return Array.isArray(arr) ? structuredClone(arr) : [];
+}
+
+function recordEvents(raw) {
+  const cloned = cloneEvents(raw);
+  lastAckEvents = cloned;
+  if (cloned.length > 0) unreadAckEvents.push(...cloneEvents(cloned));
+  return cloned;
 }
 
 export function lastEvents() {
-  return lastAckEvents.slice();
+  return cloneEvents(lastAckEvents);
+}
+
+export function pollEvents() {
+  const out = cloneEvents(unreadAckEvents);
+  unreadAckEvents = [];
+  return out;
 }
 
 async function awaitAck() {
@@ -102,7 +116,7 @@ async function awaitAck() {
     lastAckEvents = [];
     return null;
   }
-  lastAckEvents = extractEvents(ack);
+  recordEvents(ack.events);
   return ack;
 }
 
@@ -176,11 +190,11 @@ export async function wait(ms) {
   const delay = requireNonNegSafeInt(ms, 'wait');
   if (!writeLine({ wait: delay })) {
     lastAckEvents = [];
-    return [];
+    return false;
   }
   const ack = await awaitAck();
-  if (ack === null) return [];
-  return lastAckEvents.slice();
+  if (ack === null) return false;
+  return ack.done !== true;
 }
 
 export function done() {
@@ -213,11 +227,8 @@ export async function runTick(handler, options = {}) {
     }
     const t = typeof msg.t === 'number' ? msg.t : 0;
     const dt = typeof msg.dt === 'number' ? msg.dt : 0;
-    const events = extractEvents(msg);
-    lastAckEvents = events.slice();
-    const result = handler.length >= 3
-      ? await handler(t, dt, events)
-      : await handler(t, events);
+    const events = recordEvents(msg.events);
+    const result = await handler(t, dt, cloneEvents(events));
     const payload = result !== null && typeof result === 'object' && !Array.isArray(result) ? result : {};
     assertFiniteNumbers(payload, 'tick result');
     if (!writeLine(payload)) break;

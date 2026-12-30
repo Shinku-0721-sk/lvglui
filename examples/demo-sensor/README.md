@@ -49,9 +49,9 @@ Both examples drive the `lvglui-sim-v1` bidirectional lockstep protocol (`set`
 incremental KV updates, `push` FIFO ring-buffer messages, `wait` virtual-clock
 advances, and outbound `ui_mock_emit_*` commands sent back from the screen).
 Clicking the **自动** button (`@btn_auto`) calls `ui_port_set_auto_mode(on)` ->
-`ui_mock_emit_bool("auto_mode", on)`; the simulator receives that event from
-`wait(step_ms)` (or `ack.events`) in real time and switches temperature control
-to `AUTO` mode. No installation is needed: when `--sim` launches a simulator
+`ui_mock_emit_bool("auto_mode", on)`; the simulator receives that event via
+`last_events()` / `poll_events()` (or `ack.events`) in real time and switches
+temperature control to `AUTO` mode (`wait(step_ms)` keeps returning `bool`). No installation is needed: when `--sim` launches a simulator
 process, LVGLUI automatically appends `sdk/python` to `PYTHONPATH` (keeping
 any user paths first), exports `LVGLUI_SDK_DIR` / `LVGLUI_SDK_NODE` /
 `LVGLUI_SDK_NODE_URL` (a `file://` URL for Node `import()`), and sets

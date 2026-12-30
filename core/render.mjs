@@ -2078,7 +2078,20 @@ export async function renderProjectAsync(ctx, options = {}) {
     if (plan.scratch) {
       try { fs.rmSync(plan.scratch, { recursive: true, force: true }); } catch { /* ignore */ }
     }
-    return plan.fail('sim', e.message);
+    if (e.partialSimTrace) plan.result.simTrace = e.partialSimTrace;
+    if (e.partialSimMeta) plan.result.simMeta = e.partialSimMeta;
+    let stage = 'sim';
+    if (e.isShotFailure) {
+      const combined = `${e.shotStdout ?? ''}\n${e.shotStderr ?? ''}\n${e.message ?? ''}`;
+      if (e.shotExitCode === 2 && plan.scrollSpec !== null && /scroll failed/i.test(combined)) {
+        stage = 'scroll';
+      } else if (/step \d+|cannot inject|cannot write step|cannot write initial baseline/i.test(e.shotStderr ?? '')) {
+        stage = 'taps';
+      } else {
+        stage = 'shot';
+      }
+    }
+    return plan.fail(stage, e.message);
   }
 
   const simMeta = {
