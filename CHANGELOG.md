@@ -4,6 +4,20 @@ All notable changes to LVGLUI are documented here.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
+双向闭环仿真版本。无头 `render` 与 `preview.exe` 实时预览窗均支持 UI 与物理脚本实时互发指令的闭环仿真，双端薄 SDK 100% 向后兼容升级，并同步 CLI/MCP 与示例。涵盖 M29 + M30 两个里程碑。
+
+### Added
+
+- **无头 `render` 双向闭环仿真（M29）**：`host/ui_mock.{h,c}` 新增 C11 固定容量（1024）出站指令环形队列与 4 个对称 `ui_port` 发指令接口（`ui_mock_emit_int`/`ui_mock_emit_double`/`ui_mock_emit_bool`/`ui_mock_emit_str`）；`shot.exe --sim-live` 纯 C11 实时锁步模式（`init` 延迟 `ui_attach`、`t==T` 边界严格同构、分段手势状态机与前导换行协议隔离）；Node 居中桥接将出站指令自动烘焙至 M19 剧本，支持 100% 脱机 `replay --verify` 与 Fast Skip；`meta.sim` 输出 `mode`/`emittedEvents`/`emittedCount`/`emittedDropped`/`emittedTopics`。
+- **`preview.exe` 实时预览窗双向闭环仿真（M30）**：`host/ui.def` 新增 2 个跨 DLL 字符串边界导出（`ui_sim_apply_live_json` 原子预检 + `ui_mock_emit_drain_json` 安全截断），导出总数达 29；新增独立后台桥接 `core/preview-sim-bridge.mjs`（支持主动 `for`/`at` 背压与被动 `runTick`、世代号 `gen` + 抢占式 `restart` 与三向防僵尸清理）；`preview.exe --sim-live` 通过异步 Win32 读线程把鼠标点击/拖拽实时反馈给物理脚本，支持 `Ctrl+R` 热重启脚本与 `Ctrl+P`/`.`/`[`/`]`/`L` 全套播控防连发。
+- **双端薄 SDK 100% 向后兼容升级与 CLI/MCP/示例同步**：Python/Node 薄 SDK 的 `wait(ms)` 保持返回 `bool`，新增深拷贝 `last_events()`/`poll_events()`（Python）与 `lastEvents()`/`pollEvents()`（Node），`run_tick`/`runTick` 统一零歧义 `(t, dt, events)` 回调；CLI/MCP 补齐 `preview --seed` 透传校验与 `[sim-emit]` 摘要；`examples/demo-sensor/` 接入 `@btn_auto` 真实双向闭环示例。
+
+### Verified
+
+- Windows 本地验证：550 个单元测试、41/41 个真实双后端（MinGW-w64 GCC + MSVC）集成测试与 `npm pack --dry-run`（洁净 `lvglui-1.6.0.tgz`，107 文件）全绿。
+
 ## [1.5.1] - 2026-12-29
 
 M27 盲审热修版本。修复 19 项边界、安全与跨平台健壮性问题，覆盖安装解压预检、脚手架回滚、缓存并发驱逐、构建回退环境、字体名校验、模拟器与 `ui_mock` 上限记账、预览热重载、双端薄 SDK、MCP stdio 排空及三端 CI 权限。
