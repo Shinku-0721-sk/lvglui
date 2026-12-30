@@ -288,6 +288,268 @@ static int sim_parse_bool_lit(const char ** pp, int * out_bool)
     return -1;
 }
 
+static int sim_parse_set_obj(const char ** pp, sim_trace_t * out, char * err, size_t err_cap)
+{
+    const char * p = *pp;
+    if(*p != '{') {
+        snprintf(err, err_cap, "sim 'set' must be object");
+        return -1;
+    }
+    p++;
+    sim_skip_ws(&p);
+    if(*p == '}') {
+        *pp = p + 1;
+        return 0;
+    }
+    for(;;) {
+        sim_op_t op;
+        memset(&op, 0, sizeof(op));
+        op.kind = SIM_OP_SET;
+        if(sim_parse_string(&p, op.key, UI_MOCK_MAX_KEY) != 0 || op.key[0] == '\0') {
+            snprintf(err, err_cap, "sim invalid set key");
+            return -1;
+        }
+        sim_skip_ws(&p);
+        if(*p != ':') {
+            snprintf(err, err_cap, "sim set expected ':'");
+            return -1;
+        }
+        p++;
+        sim_skip_ws(&p);
+
+        char sval[UI_MOCK_MAX_STR + 1];
+        const char * sp = NULL;
+        if(*p == '"') {
+            op.val_type = UI_MOCK_VAL_STR;
+            if(sim_parse_string(&p, sval, UI_MOCK_MAX_STR) != 0) {
+                snprintf(err, err_cap, "sim set string value invalid or > %d bytes", UI_MOCK_MAX_STR);
+                return -1;
+            }
+            sp = sval;
+        }
+        else if(*p == 't' || *p == 'f') {
+            op.val_type = UI_MOCK_VAL_BOOL;
+            if(sim_parse_bool_lit(&p, &op.b_val) != 0) {
+                snprintf(err, err_cap, "sim set invalid boolean");
+                return -1;
+            }
+        }
+        else if(*p == '-' || (*p >= '0' && *p <= '9')) {
+            int is_int = 0;
+            if(sim_parse_number(&p, &is_int, &op.i_val, &op.d_val) != 0) {
+                snprintf(err, err_cap, "sim set invalid number");
+                return -1;
+            }
+            op.val_type = is_int ? UI_MOCK_VAL_INT : UI_MOCK_VAL_DOUBLE;
+        }
+        else {
+            snprintf(err, err_cap, "sim set value must be int/double/bool/string");
+            return -1;
+        }
+
+        if(sim_op_append(out, &op, sp) != 0) {
+            if(out->op_count >= SIM_MAX_OPS) {
+                snprintf(err, err_cap, "sim op count exceeds %u", SIM_MAX_OPS);
+            }
+            else {
+                snprintf(err, err_cap, "out of memory storing sim set op");
+            }
+            return -1;
+        }
+        out->set_ops++;
+        sim_skip_ws(&p);
+        if(*p == ',') {
+            p++;
+            sim_skip_ws(&p);
+            if(*p == '}') {
+                snprintf(err, err_cap, "sim trailing comma in set");
+                return -1;
+            }
+            continue;
+        }
+        if(*p == '}') {
+            *pp = p + 1;
+            return 0;
+        }
+        snprintf(err, err_cap, "sim expected ',' or '}' in set");
+        return -1;
+    }
+}
+
+static int sim_parse_push_arr(const char ** pp, sim_trace_t * out, char * err, size_t err_cap)
+{
+    const char * p = *pp;
+    if(*p != '[') {
+        snprintf(err, err_cap, "sim 'push' must be array");
+        return -1;
+    }
+    p++;
+    sim_skip_ws(&p);
+    if(*p == ']') {
+        *pp = p + 1;
+        return 0;
+    }
+    for(;;) {
+        if(*p != '{') {
+            snprintf(err, err_cap, "sim push item must be object");
+            return -1;
+        }
+        p++;
+        sim_skip_ws(&p);
+        char topic[UI_MOCK_TOPIC_MAX + 1] = {0};
+        char type_str[16] = {0};
+        int has_topic = 0, has_type = 0, has_val = 0;
+        int val_is_str = 0, val_is_bool = 0, val_is_num = 0, val_is_int = 0;
+        int64_t val_i = 0;
+        double val_d = 0.0;
+        int val_b = 0;
+        char val_s[UI_MOCK_MSG_STR_MAX + 1] = {0};
+        if(*p == '}') {
+            snprintf(err, err_cap, "sim empty push item");
+            return -1;
+        }
+        for(;;) {
+            char pk[32];
+            if(sim_parse_string(&p, pk, sizeof(pk) - 1u) != 0) {
+                snprintf(err, err_cap, "sim push invalid key");
+                return -1;
+            }
+            sim_skip_ws(&p);
+            if(*p != ':') {
+                snprintf(err, err_cap, "sim push expected ':'");
+                return -1;
+            }
+            p++;
+            sim_skip_ws(&p);
+            if(strcmp(pk, "topic") == 0) {
+                if(sim_parse_string(&p, topic, UI_MOCK_TOPIC_MAX) != 0 || topic[0] == '\0') {
+                    snprintf(err, err_cap, "sim push topic invalid or > %d bytes", UI_MOCK_TOPIC_MAX);
+                    return -1;
+                }
+                has_topic = 1;
+            }
+            else if(strcmp(pk, "type") == 0) {
+                if(sim_parse_string(&p, type_str, sizeof(type_str) - 1u) != 0) {
+                    snprintf(err, err_cap, "sim push invalid type");
+                    return -1;
+                }
+                has_type = 1;
+            }
+            else if(strcmp(pk, "value") == 0) {
+                if(*p == '"') {
+                    if(sim_parse_string(&p, val_s, UI_MOCK_MSG_STR_MAX) != 0) {
+                        snprintf(err, err_cap, "sim push string value invalid or > %d bytes", UI_MOCK_MSG_STR_MAX);
+                        return -1;
+                    }
+                    val_is_str = 1;
+                }
+                else if(*p == 't' || *p == 'f') {
+                    if(sim_parse_bool_lit(&p, &val_b) != 0) {
+                        snprintf(err, err_cap, "sim push invalid boolean");
+                        return -1;
+                    }
+                    val_is_bool = 1;
+                }
+                else if(*p == '-' || (*p >= '0' && *p <= '9')) {
+                    if(sim_parse_number(&p, &val_is_int, &val_i, &val_d) != 0) {
+                        snprintf(err, err_cap, "sim push invalid number");
+                        return -1;
+                    }
+                    val_is_num = 1;
+                }
+                else {
+                    snprintf(err, err_cap, "sim push value must be int/double/bool/string");
+                    return -1;
+                }
+                has_val = 1;
+            }
+            else {
+                snprintf(err, err_cap, "sim push unknown field '%s'", pk);
+                return -1;
+            }
+            sim_skip_ws(&p);
+            if(*p == ',') {
+                p++;
+                sim_skip_ws(&p);
+                if(*p == '}') {
+                    snprintf(err, err_cap, "sim trailing comma in push item");
+                    return -1;
+                }
+                continue;
+            }
+            if(*p == '}') { p++; break; }
+            snprintf(err, err_cap, "sim expected ',' or '}' in push item");
+            return -1;
+        }
+        if(!has_topic || !has_val) {
+            snprintf(err, err_cap, "sim push item requires topic and value");
+            return -1;
+        }
+        sim_op_t op;
+        memset(&op, 0, sizeof(op));
+        op.kind = SIM_OP_PUSH;
+        memcpy(op.key, topic, strlen(topic) + 1u);
+        const char * sp = NULL;
+        if(has_type) {
+            if(strcmp(type_str, "int") == 0) {
+                if(!val_is_num || !val_is_int) { snprintf(err, err_cap, "sim push int mismatch"); return -1; }
+                op.val_type = UI_MOCK_VAL_INT;
+                op.i_val = val_i;
+            }
+            else if(strcmp(type_str, "double") == 0) {
+                if(!val_is_num) { snprintf(err, err_cap, "sim push double mismatch"); return -1; }
+                op.val_type = UI_MOCK_VAL_DOUBLE;
+                op.d_val = val_d;
+            }
+            else if(strcmp(type_str, "bool") == 0) {
+                if(!val_is_bool) { snprintf(err, err_cap, "sim push bool mismatch"); return -1; }
+                op.val_type = UI_MOCK_VAL_BOOL;
+                op.b_val = val_b;
+            }
+            else if(strcmp(type_str, "str") == 0) {
+                if(!val_is_str) { snprintf(err, err_cap, "sim push str mismatch"); return -1; }
+                op.val_type = UI_MOCK_VAL_STR;
+                sp = val_s;
+            }
+            else {
+                snprintf(err, err_cap, "sim push unknown type '%s'", type_str);
+                return -1;
+            }
+        }
+        else if(val_is_str) { op.val_type = UI_MOCK_VAL_STR; sp = val_s; }
+        else if(val_is_bool) { op.val_type = UI_MOCK_VAL_BOOL; op.b_val = val_b; }
+        else if(val_is_int) { op.val_type = UI_MOCK_VAL_INT; op.i_val = val_i; }
+        else { op.val_type = UI_MOCK_VAL_DOUBLE; op.d_val = val_d; }
+
+        if(sim_op_append(out, &op, sp) != 0) {
+            if(out->op_count >= SIM_MAX_OPS) {
+                snprintf(err, err_cap, "sim op count exceeds %u", SIM_MAX_OPS);
+            }
+            else {
+                snprintf(err, err_cap, "out of memory storing sim push op");
+            }
+            return -1;
+        }
+        out->push_ops++;
+        sim_skip_ws(&p);
+        if(*p == ',') {
+            p++;
+            sim_skip_ws(&p);
+            if(*p == ']') {
+                snprintf(err, err_cap, "sim trailing comma in push");
+                return -1;
+            }
+            continue;
+        }
+        if(*p == ']') {
+            *pp = p + 1;
+            return 0;
+        }
+        snprintf(err, err_cap, "sim expected ',' or ']' in push");
+        return -1;
+    }
+}
+
 static int sim_load_trace(const char * utf8_path, sim_trace_t * out, char * err, size_t err_cap)
 {
     memset(out, 0, sizeof(*out));
@@ -453,229 +715,10 @@ static int sim_load_trace(const char * utf8_path, sim_trace_t * out, char * err,
                             ev_has_t = 1;
                         }
                         else if(strcmp(ek, "set") == 0) {
-                            if(*p != '{') { snprintf(err, err_cap, "sim trace event 'set' must be object"); goto fail; }
-                            p++;
-                            sim_skip_ws(&p);
-                            if(*p == '}') {
-                                p++;
-                            }
-                            else {
-                                for(;;) {
-                                    sim_op_t op;
-                                    memset(&op, 0, sizeof(op));
-                                    op.kind = SIM_OP_SET;
-                                    if(sim_parse_string(&p, op.key, UI_MOCK_MAX_KEY) != 0 || op.key[0] == '\0') {
-                                        snprintf(err, err_cap, "sim trace invalid set key");
-                                        goto fail;
-                                    }
-                                    sim_skip_ws(&p);
-                                    if(*p != ':') { snprintf(err, err_cap, "sim trace set expected ':'"); goto fail; }
-                                    p++;
-                                    sim_skip_ws(&p);
-
-                                    char sval[UI_MOCK_MAX_STR + 1];
-                                    const char * sp = NULL;
-                                    if(*p == '"') {
-                                        op.val_type = UI_MOCK_VAL_STR;
-                                        if(sim_parse_string(&p, sval, UI_MOCK_MAX_STR) != 0) {
-                                            snprintf(err, err_cap, "sim trace set string value invalid or > %d bytes", UI_MOCK_MAX_STR);
-                                            goto fail;
-                                        }
-                                        sp = sval;
-                                    }
-                                    else if(*p == 't' || *p == 'f') {
-                                        op.val_type = UI_MOCK_VAL_BOOL;
-                                        if(sim_parse_bool_lit(&p, &op.b_val) != 0) {
-                                            snprintf(err, err_cap, "sim trace set invalid boolean");
-                                            goto fail;
-                                        }
-                                    }
-                                    else if(*p == '-' || (*p >= '0' && *p <= '9')) {
-                                        int is_int = 0;
-                                        if(sim_parse_number(&p, &is_int, &op.i_val, &op.d_val) != 0) {
-                                            snprintf(err, err_cap, "sim trace set invalid number");
-                                            goto fail;
-                                        }
-                                        op.val_type = is_int ? UI_MOCK_VAL_INT : UI_MOCK_VAL_DOUBLE;
-                                    }
-                                    else {
-                                        snprintf(err, err_cap, "sim trace set value must be int/double/bool/string");
-                                        goto fail;
-                                    }
-
-                                    if(sim_op_append(out, &op, sp) != 0) {
-                                        if(out->op_count >= SIM_MAX_OPS) {
-                                            snprintf(err, err_cap, "sim trace op count exceeds %u", SIM_MAX_OPS);
-                                        }
-                                        else {
-                                            snprintf(err, err_cap, "out of memory storing sim set op");
-                                        }
-                                        goto fail;
-                                    }
-                                    out->set_ops++;
-                                    sim_skip_ws(&p);
-                                    if(*p == ',') {
-                                        p++;
-                                        sim_skip_ws(&p);
-                                        if(*p == '}') { snprintf(err, err_cap, "sim trace trailing comma in set"); goto fail; }
-                                        continue;
-                                    }
-                                    if(*p == '}') { p++; break; }
-                                    snprintf(err, err_cap, "sim trace expected ',' or '}' in set");
-                                    goto fail;
-                                }
-                            }
+                            if(sim_parse_set_obj(&p, out, err, err_cap) != 0) goto fail;
                         }
                         else if(strcmp(ek, "push") == 0) {
-                            if(*p != '[') { snprintf(err, err_cap, "sim trace event 'push' must be array"); goto fail; }
-                            p++;
-                            sim_skip_ws(&p);
-                            if(*p == ']') {
-                                p++;
-                            }
-                            else {
-                                for(;;) {
-                                    if(*p != '{') { snprintf(err, err_cap, "sim trace push item must be object"); goto fail; }
-                                    p++;
-                                    sim_skip_ws(&p);
-                                    char topic[UI_MOCK_TOPIC_MAX + 1] = {0};
-                                    char type_str[16] = {0};
-                                    int has_topic = 0, has_type = 0, has_val = 0;
-                                    int val_is_str = 0, val_is_bool = 0, val_is_num = 0, val_is_int = 0;
-                                    int64_t val_i = 0;
-                                    double val_d = 0.0;
-                                    int val_b = 0;
-                                    char val_s[UI_MOCK_MSG_STR_MAX + 1] = {0};
-                                    if(*p == '}') { snprintf(err, err_cap, "sim trace empty push item"); goto fail; }
-                                    for(;;) {
-                                        char pk[32];
-                                        if(sim_parse_string(&p, pk, sizeof(pk) - 1u) != 0) {
-                                            snprintf(err, err_cap, "sim trace push invalid key");
-                                            goto fail;
-                                        }
-                                        sim_skip_ws(&p);
-                                        if(*p != ':') { snprintf(err, err_cap, "sim trace push expected ':'"); goto fail; }
-                                        p++;
-                                        sim_skip_ws(&p);
-                                        if(strcmp(pk, "topic") == 0) {
-                                            if(sim_parse_string(&p, topic, UI_MOCK_TOPIC_MAX) != 0 || topic[0] == '\0') {
-                                                snprintf(err, err_cap, "sim trace push topic invalid or > %d bytes", UI_MOCK_TOPIC_MAX);
-                                                goto fail;
-                                            }
-                                            has_topic = 1;
-                                        }
-                                        else if(strcmp(pk, "type") == 0) {
-                                            if(sim_parse_string(&p, type_str, sizeof(type_str) - 1u) != 0) {
-                                                snprintf(err, err_cap, "sim trace push invalid type");
-                                                goto fail;
-                                            }
-                                            has_type = 1;
-                                        }
-                                        else if(strcmp(pk, "value") == 0) {
-                                            if(*p == '"') {
-                                                if(sim_parse_string(&p, val_s, UI_MOCK_MSG_STR_MAX) != 0) {
-                                                    snprintf(err, err_cap, "sim trace push string value invalid or > %d bytes", UI_MOCK_MSG_STR_MAX);
-                                                    goto fail;
-                                                }
-                                                val_is_str = 1;
-                                            }
-                                            else if(*p == 't' || *p == 'f') {
-                                                if(sim_parse_bool_lit(&p, &val_b) != 0) {
-                                                    snprintf(err, err_cap, "sim trace push invalid boolean");
-                                                    goto fail;
-                                                }
-                                                val_is_bool = 1;
-                                            }
-                                            else if(*p == '-' || (*p >= '0' && *p <= '9')) {
-                                                if(sim_parse_number(&p, &val_is_int, &val_i, &val_d) != 0) {
-                                                    snprintf(err, err_cap, "sim trace push invalid number");
-                                                    goto fail;
-                                                }
-                                                val_is_num = 1;
-                                            }
-                                            else {
-                                                snprintf(err, err_cap, "sim trace push value must be int/double/bool/string");
-                                                goto fail;
-                                            }
-                                            has_val = 1;
-                                        }
-                                        else {
-                                            snprintf(err, err_cap, "sim trace push unknown field '%s'", pk);
-                                            goto fail;
-                                        }
-                                        sim_skip_ws(&p);
-                                        if(*p == ',') {
-                                            p++;
-                                            sim_skip_ws(&p);
-                                            if(*p == '}') { snprintf(err, err_cap, "sim trace trailing comma in push item"); goto fail; }
-                                            continue;
-                                        }
-                                        if(*p == '}') { p++; break; }
-                                        snprintf(err, err_cap, "sim trace expected ',' or '}' in push item");
-                                        goto fail;
-                                    }
-                                    if(!has_topic || !has_val) {
-                                        snprintf(err, err_cap, "sim trace push item requires topic and value");
-                                        goto fail;
-                                    }
-                                    sim_op_t op;
-                                    memset(&op, 0, sizeof(op));
-                                    op.kind = SIM_OP_PUSH;
-                                    memcpy(op.key, topic, strlen(topic) + 1u);
-                                    const char * sp = NULL;
-                                    if(has_type) {
-                                        if(strcmp(type_str, "int") == 0) {
-                                            if(!val_is_num || !val_is_int) { snprintf(err, err_cap, "sim trace push int mismatch"); goto fail; }
-                                            op.val_type = UI_MOCK_VAL_INT;
-                                            op.i_val = val_i;
-                                        }
-                                        else if(strcmp(type_str, "double") == 0) {
-                                            if(!val_is_num) { snprintf(err, err_cap, "sim trace push double mismatch"); goto fail; }
-                                            op.val_type = UI_MOCK_VAL_DOUBLE;
-                                            op.d_val = val_d;
-                                        }
-                                        else if(strcmp(type_str, "bool") == 0) {
-                                            if(!val_is_bool) { snprintf(err, err_cap, "sim trace push bool mismatch"); goto fail; }
-                                            op.val_type = UI_MOCK_VAL_BOOL;
-                                            op.b_val = val_b;
-                                        }
-                                        else if(strcmp(type_str, "str") == 0) {
-                                            if(!val_is_str) { snprintf(err, err_cap, "sim trace push str mismatch"); goto fail; }
-                                            op.val_type = UI_MOCK_VAL_STR;
-                                            sp = val_s;
-                                        }
-                                        else {
-                                            snprintf(err, err_cap, "sim trace push unknown type '%s'", type_str);
-                                            goto fail;
-                                        }
-                                    }
-                                    else if(val_is_str) { op.val_type = UI_MOCK_VAL_STR; sp = val_s; }
-                                    else if(val_is_bool) { op.val_type = UI_MOCK_VAL_BOOL; op.b_val = val_b; }
-                                    else if(val_is_int) { op.val_type = UI_MOCK_VAL_INT; op.i_val = val_i; }
-                                    else { op.val_type = UI_MOCK_VAL_DOUBLE; op.d_val = val_d; }
-
-                                    if(sim_op_append(out, &op, sp) != 0) {
-                                        if(out->op_count >= SIM_MAX_OPS) {
-                                            snprintf(err, err_cap, "sim trace op count exceeds %u", SIM_MAX_OPS);
-                                        }
-                                        else {
-                                            snprintf(err, err_cap, "out of memory storing sim push op");
-                                        }
-                                        goto fail;
-                                    }
-                                    out->push_ops++;
-                                    sim_skip_ws(&p);
-                                    if(*p == ',') {
-                                        p++;
-                                        sim_skip_ws(&p);
-                                        if(*p == ']') { snprintf(err, err_cap, "sim trace trailing comma in push"); goto fail; }
-                                        continue;
-                                    }
-                                    if(*p == ']') { p++; break; }
-                                    snprintf(err, err_cap, "sim trace expected ',' or ']' in push");
-                                    goto fail;
-                                }
-                            }
+                            if(sim_parse_push_arr(&p, out, err, err_cap) != 0) goto fail;
                         }
                         else {
                             snprintf(err, err_cap, "sim trace event unknown field '%s'", ek);
@@ -958,4 +1001,148 @@ void ui_sim_get_stats(size_t * events, size_t * set_ops, size_t * push_ops)
     if(events) *events = g_sim.event_count;
     if(set_ops) *set_ops = g_sim.set_ops;
     if(push_ops) *push_ops = g_sim.push_ops;
+}
+
+int ui_sim_apply_live_json(const char * json_line)
+{
+    if(!json_line) {
+        snprintf(g_last_err, sizeof(g_last_err), "live sim json is NULL");
+        return -1;
+    }
+
+    const char * p = json_line;
+    if((unsigned char)p[0] == 0xEFu && (unsigned char)p[1] == 0xBBu && (unsigned char)p[2] == 0xBFu) {
+        p += 3;
+    }
+    sim_skip_ws(&p);
+    if(*p != '{') {
+        snprintf(g_last_err, sizeof(g_last_err), "live sim payload must be JSON object");
+        return -1;
+    }
+    p++;
+    sim_skip_ws(&p);
+
+    sim_trace_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    char err[sizeof(g_last_err)];
+    err[0] = '\0';
+    int rc = -1;
+
+    if(*p == '}') {
+        p++;
+        sim_skip_ws(&p);
+        if(*p != '\0') {
+            snprintf(g_last_err, sizeof(g_last_err), "live sim trailing characters");
+            return -1;
+        }
+        g_last_err[0] = '\0';
+        return 0;
+    }
+
+    for(;;) {
+        char key[32];
+        if(sim_parse_string(&p, key, sizeof(key) - 1u) != 0) {
+            snprintf(err, sizeof(err), "live sim invalid top-level key");
+            rc = -1;
+            goto fail;
+        }
+        sim_skip_ws(&p);
+        if(*p != ':') {
+            snprintf(err, sizeof(err), "live sim expected ':' after key '%s'", key);
+            rc = -1;
+            goto fail;
+        }
+        p++;
+        sim_skip_ws(&p);
+
+        if(strcmp(key, "set") == 0) {
+            if(sim_parse_set_obj(&p, &tmp, err, sizeof(err)) != 0) {
+                rc = -2;
+                goto fail;
+            }
+            if(tmp.set_ops > (size_t)UI_MOCK_MAX_ENTRIES) {
+                snprintf(err, sizeof(err), "live sim set count exceeds %d", UI_MOCK_MAX_ENTRIES);
+                rc = -4;
+                goto fail;
+            }
+        }
+        else if(strcmp(key, "push") == 0) {
+            if(sim_parse_push_arr(&p, &tmp, err, sizeof(err)) != 0) {
+                rc = -3;
+                goto fail;
+            }
+        }
+        else {
+            snprintf(err, sizeof(err), "live sim unknown field '%s'", key);
+            rc = -1;
+            goto fail;
+        }
+
+        sim_skip_ws(&p);
+        if(*p == ',') {
+            p++;
+            sim_skip_ws(&p);
+            if(*p == '}') {
+                snprintf(err, sizeof(err), "live sim trailing comma");
+                rc = -1;
+                goto fail;
+            }
+            continue;
+        }
+        if(*p == '}') {
+            p++;
+            break;
+        }
+        snprintf(err, sizeof(err), "live sim expected ',' or '}'");
+        rc = -1;
+        goto fail;
+    }
+
+    sim_skip_ws(&p);
+    if(*p != '\0') {
+        snprintf(err, sizeof(err), "live sim trailing characters");
+        rc = -1;
+        goto fail;
+    }
+
+    uint32_t cur_t = ui_tick_get();
+    for(size_t i = 0u; i < tmp.op_count; i++) {
+        const sim_op_t * op = &tmp.ops[i];
+        int ar = 0;
+        if(op->kind == SIM_OP_SET) {
+            switch(op->val_type) {
+                case UI_MOCK_VAL_INT:    ar = ui_mock_set_int(op->key, op->i_val); break;
+                case UI_MOCK_VAL_DOUBLE: ar = ui_mock_set_double(op->key, op->d_val); break;
+                case UI_MOCK_VAL_BOOL:   ar = ui_mock_set_bool(op->key, op->b_val); break;
+                case UI_MOCK_VAL_STR:    ar = ui_mock_set_str(op->key, op->s_val ? op->s_val : ""); break;
+            }
+            if(ar != 0) {
+                snprintf(err, sizeof(err), "live sim set failed for key '%s' (table full or invalid)", op->key);
+                rc = -4;
+                goto fail;
+            }
+        }
+        else {
+            switch(op->val_type) {
+                case UI_MOCK_VAL_INT:    ar = ui_mock_push_int(cur_t, op->key, op->i_val); break;
+                case UI_MOCK_VAL_DOUBLE: ar = ui_mock_push_double(cur_t, op->key, op->d_val); break;
+                case UI_MOCK_VAL_BOOL:   ar = ui_mock_push_bool(cur_t, op->key, op->b_val); break;
+                case UI_MOCK_VAL_STR:    ar = ui_mock_push_str(cur_t, op->key, op->s_val ? op->s_val : ""); break;
+            }
+            if(ar != 0) {
+                snprintf(err, sizeof(err), "live sim push failed for topic '%s' (queue full or invalid)", op->key);
+                rc = -4;
+                goto fail;
+            }
+        }
+    }
+
+    sim_trace_free(&tmp);
+    g_last_err[0] = '\0';
+    return 0;
+
+fail:
+    sim_trace_free(&tmp);
+    snprintf(g_last_err, sizeof(g_last_err), "%s", err[0] ? err : "live sim apply failed");
+    return rc;
 }

@@ -48,6 +48,8 @@ const EXPECTED_EXPORTS = [
   'ui_sim_step_to',
   'ui_sim_get_info',
   'ui_sim_set_tick_ms',
+  'ui_sim_apply_live_json',
+  'ui_mock_emit_drain_json',
 ];
 
 function findByName(node, name) {
@@ -106,7 +108,8 @@ int wmain(int argc, wchar_t **argv)
         "ui_mock_emit_int", "ui_mock_emit_double",
         "ui_mock_emit_bool", "ui_mock_emit_str",
         "ui_sim_load_file", "ui_sim_clear", "ui_sim_reset",
-        "ui_sim_step_to", "ui_sim_get_info", "ui_sim_set_tick_ms"
+        "ui_sim_step_to", "ui_sim_get_info", "ui_sim_set_tick_ms",
+        "ui_sim_apply_live_json", "ui_mock_emit_drain_json"
     };
     for(size_t i = 0; i < sizeof(k_exports) / sizeof(k_exports[0]); i++) {
         if(!GetProcAddress(dll, k_exports[i])) {
@@ -170,7 +173,7 @@ int wmain(int argc, wchar_t **argv)
     detach();
 
     FreeLibrary(dll);
-    printf("OK exports=23 mock=%d,%d,%d rollback=%d,%d,%d enc0=%d default=%d,%d,%d\\n",
+    printf("OK exports=29 mock=%d,%d,%d rollback=%d,%d,%d enc0=%d default=%d,%d,%d\\n",
            m_online, m_temp, m_status, r_online, r_temp, r_status, enc_nogrp,
            d_online, d_temp, d_status);
     return (m_online == 1 && m_temp == 3 && m_status == 1
@@ -359,7 +362,7 @@ test('runtime mock data switches UI states with zero rebuild (buildMs === 0) and
     });
     assert.equal(probeRun.status, 0, `mock probe failed:\nstdout: ${probeRun.stdout}\nstderr: ${probeRun.stderr}`);
     const lastLine = String(probeRun.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
-    assert.equal(lastLine, 'OK exports=23 mock=1,3,1 rollback=1,3,1 enc0=0 default=2,2,2');
+    assert.equal(lastLine, 'OK exports=29 mock=1,3,1 rollback=1,3,1 enc0=0 default=2,2,2');
   }
 
   const defExports = fs.readFileSync(path.resolve(import.meta.dirname, '../../host/ui.def'), 'utf8')

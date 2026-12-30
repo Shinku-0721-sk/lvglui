@@ -47,6 +47,8 @@ const EXPECTED_EXPORTS = [
   'ui_sim_step_to',
   'ui_sim_get_info',
   'ui_sim_set_tick_ms',
+  'ui_sim_apply_live_json',
+  'ui_mock_emit_drain_json',
 ];
 
 // Minimal RGB8 PNG decoder for verifying masked corner/center pixels.
@@ -152,7 +154,8 @@ int wmain(int argc, wchar_t **argv)
         "ui_mock_emit_int", "ui_mock_emit_double",
         "ui_mock_emit_bool", "ui_mock_emit_str",
         "ui_sim_load_file", "ui_sim_clear", "ui_sim_reset",
-        "ui_sim_step_to", "ui_sim_get_info", "ui_sim_set_tick_ms"
+        "ui_sim_step_to", "ui_sim_get_info", "ui_sim_set_tick_ms",
+        "ui_sim_apply_live_json", "ui_mock_emit_drain_json"
     };
     for(size_t i = 0; i < sizeof(k_exports) / sizeof(k_exports[0]); i++) {
         if(!GetProcAddress(dll, k_exports[i])) {
@@ -201,7 +204,7 @@ int wmain(int argc, wchar_t **argv)
 
     detach();
     FreeLibrary(dll);
-    printf("OK exports=23 s0=%d s1=%d s2=%d s3=%d\\n", s0, s1, s2, s3);
+    printf("OK exports=29 s0=%d s1=%d s2=%d s3=%d\\n", s0, s1, s2, s3);
     return (s0 == 0 && s1 == 2 && s2 == 1 && s3 == 3) ? 0 : 15;
 }
 `;
@@ -363,7 +366,7 @@ test('round screen mask, round-clip diagnostics, keypad/encoder gestures and ui.
     });
     assert.equal(probeRun.status, 0, `round probe failed:\nstdout: ${probeRun.stdout}\nstderr: ${probeRun.stderr}`);
     const lastLine = String(probeRun.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).at(-1);
-    assert.match(lastLine, /^OK exports=23 s0=0 s1=2 s2=1 s3=3$/);
+    assert.match(lastLine, /^OK exports=29 s0=0 s1=2 s2=1 s3=3$/);
   }
 
   const defExports = fs.readFileSync(path.resolve(import.meta.dirname, '../../host/ui.def'), 'utf8')

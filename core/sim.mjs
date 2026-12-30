@@ -20,6 +20,7 @@ export const SIM_SDK_NODE_URL = pathToFileURL(SIM_SDK_NODE_FILE).href;
 
 export const SIM_PROTOCOL = 'lvglui-sim-v1';
 export const LIVE_RES_PREFIX = 'LVGLUI_LIVE_RES ';
+export const PREVIEW_REQ_PREFIX = 'LVGLUI_PREVIEW_REQ ';
 export const DEFAULT_SIM_DURATION_MS = 5000;
 export const DEFAULT_SIM_TICK_MS = 33;
 export const DEFAULT_SIM_TIMEOUT_MS = 10000;
@@ -37,7 +38,7 @@ export const MAX_SHOT_LIVE_LINE_BYTES = 4 * 1024 * 1024;
 export const MAX_SIM_FILE_BYTES = 16 * 1024 * 1024;
 
 const MAX_STDERR_TAIL = 4096;
-const GRACEFUL_EXIT_MS = 500;
+export const GRACEFUL_EXIT_MS = 500;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
@@ -212,7 +213,7 @@ export function normalizeSimCommandArgv(command) {
   return parseSimCommand(command);
 }
 
-function validateSimSetObject(obj, label = 'sim set') {
+export function validateSimSetObject(obj, label = 'sim set') {
   if (!isPlainObject(obj)) {
     throw new Error(`${label} 必须是平面 JSON 对象`);
   }
@@ -292,7 +293,7 @@ function normalizePushItem(item, label) {
   return { topic, type, value: val === 0 && type === 'double' ? 0 : val };
 }
 
-function normalizePushField(push, label) {
+export function normalizePushField(push, label) {
   if (Array.isArray(push)) {
     return push.map((item, i) => normalizePushItem(item, `${label}[${i}]`));
   }
@@ -370,7 +371,7 @@ export function validateSimTrace(trace, { maxEvents = DEFAULT_MAX_SIM_EVENTS } =
   };
 }
 
-function killProcessTree(child) {
+export function killProcessTree(child) {
   if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return;
   try {
     if (process.platform === 'win32') {
@@ -391,7 +392,7 @@ function killProcessTree(child) {
   }
 }
 
-function appendStderrTail(prev, chunk) {
+export function appendStderrTail(prev, chunk) {
   const combined = prev + chunk;
   return combined.length <= MAX_STDERR_TAIL ? combined : combined.slice(combined.length - MAX_STDERR_TAIL);
 }
@@ -857,7 +858,7 @@ export async function runSimulator(options = {}) {
   });
 }
 
-function attachLineReader(stream, { maxLineBytes, onLine, onError }) {
+export function attachLineReader(stream, { maxLineBytes, onLine, onError }) {
   let chunks = [];
   let pendingBytes = 0;
   let stopped = false;
@@ -923,7 +924,7 @@ function attachLineReader(stream, { maxLineBytes, onLine, onError }) {
   return { stop };
 }
 
-function writeJsonLine(stream, obj) {
+export function writeJsonLine(stream, obj) {
   if (!stream || stream.destroyed || !stream.writable) return false;
   try {
     stream.write(`${JSON.stringify(obj)}\n`);

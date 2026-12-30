@@ -47,6 +47,8 @@ const EXPECTED_EXPORTS = [
   'ui_sim_step_to',
   'ui_sim_get_info',
   'ui_sim_set_tick_ms',
+  'ui_sim_apply_live_json',
+  'ui_mock_emit_drain_json',
 ];
 
 const TEST_UI_C = `#include "lvgl.h"

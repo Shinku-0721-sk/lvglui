@@ -9,6 +9,7 @@
 #ifndef UI_HOST_H
 #define UI_HOST_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef UI_DLL_BUILD
@@ -187,6 +188,8 @@ UI_EXPORT int         ui_mock_emit_int(const char *topic, int64_t val);
 UI_EXPORT int         ui_mock_emit_double(const char *topic, double val);
 UI_EXPORT int         ui_mock_emit_bool(const char *topic, int val);
 UI_EXPORT int         ui_mock_emit_str(const char *topic, const char *val);
+UI_EXPORT int         ui_mock_emit_drain_json(char *buf, size_t cap,
+                                              size_t *out_count, size_t *out_dropped);
 
 /* ---- runtime virtual-clock simulation trace (optional) -----------------
  * Load and replay lvglui-sim-v1 JSON trace files inside live preview. */
@@ -198,6 +201,7 @@ UI_EXPORT int         ui_sim_get_info(uint32_t *cur_ms, uint32_t *duration_ms,
                                       uint32_t *tick_ms, uint32_t *event_count,
                                       uint32_t *dropped);
 UI_EXPORT void        ui_sim_set_tick_ms(uint32_t tick_ms);
+UI_EXPORT int         ui_sim_apply_live_json(const char *json_line);
 
 #ifdef __cplusplus
 }

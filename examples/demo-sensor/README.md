@@ -87,7 +87,7 @@ extra keys/topics the UI never uses (`unusedKeys` / `unusedTopics`) only raise
 `[sim-unused]` warnings and still pass. The same diagnostics are stored in
 `sim.warnings` and visible in the CLI text output / MCP `sim` payload.
 
-Run live in the Windows preview window with loop playback:
+Run live bidirectional closed-loop simulation in the Windows preview window (clicking controls feeds `ui_mock_emit_*` events back to the script in real time; `Ctrl+R` hot-restarts the script):
 
 ```bash
 lvglui preview --project . \
@@ -100,7 +100,7 @@ Live simulation playback hotkeys inside `preview.exe`:
 | Hotkey | Action |
 | --- | --- |
 | `Ctrl+P` | Pause / resume (restarts from `t=0` if `DONE`) |
-| `Ctrl+R` | Restart from `t=0` |
+| `Ctrl+R` | Restart from `t=0` (hot-restarts simulator script) |
 | `Ctrl+.` | Pause and single-step by one `tickMs` |
 | `Ctrl+[` / `Ctrl+]` | Slow down / speed up (`0.25x` / `0.5x` / `1x` / `2x` / `5x` / `10x`) |
 | `Ctrl+L` | Toggle loop playback (`LOOP ON/OFF`) |

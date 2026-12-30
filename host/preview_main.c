@@ -49,6 +49,11 @@
 #define SIM_TITLE_MS    100
 #define SIM_MIN_SPEED   0.25
 #define SIM_MAX_SPEED   10.0
+#define SIM_DEFAULT_DURATION_MS 5000u
+#define SIM_MAX_DURATION_MS     600000u
+#define LIVE_REQ_PREFIX         "LVGLUI_PREVIEW_REQ "
+#define LIVE_MAX_LINE_BYTES     (4u * 1024u * 1024u)
+#define LIVE_EMIT_BUF_CAP       (256u * 1024u)
 
 static HWND    g_hwnd;
 static HMODULE g_dll;
@@ -70,12 +75,14 @@ static int                    (*p_encoder)(int, int);
 static int                    (*p_mem)(char *, int);
 static int                    (*p_mock_load)(const char *);
 static void                   (*p_mock_clear)(void);
+static int                    (*p_mock_emit_drain_json)(char *, size_t, size_t *, size_t *);
 static int                    (*p_sim_load)(const char *);
 static void                   (*p_sim_clear)(void);
 static void                   (*p_sim_reset)(void);
 static int                    (*p_sim_step_to)(uint32_t);
 static int                    (*p_sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
 static void                   (*p_sim_set_tick_ms)(uint32_t);
+static int                    (*p_sim_apply_live_json)(const char *);
 
 static int      g_ptr_down;
 static int      g_ptr_dirty;
@@ -139,6 +146,24 @@ static double  g_sim_accum_ms;
 static ULONGLONG g_sim_last_wall;
 static ULONGLONG g_sim_last_title_ms;
 static unsigned g_live_seq;
+
+/* ---- live bidirectional simulation (--sim-live) --------------------- */
+static int              g_sim_live;
+static int              g_sim_duration_override;
+static int              g_sim_error;
+static int              g_live_attached;
+static int              g_live_in_flight;
+static int              g_live_await_init;
+static int              g_live_eof;
+static int              g_live_stopping;
+static int              g_live_cs_init;
+static CRITICAL_SECTION g_live_cs;
+static HANDLE           g_live_thread;
+static char            *g_live_pending_line;
+static char            *g_live_emit_buf;
+static char             g_live_reader_err[256];
+static int              g_live_has_reader_err;
+static int              g_live_eof_handled;
 
 /* rebuild acceleration: one captured VS environment, then plain cmake */
 static wchar_t g_cmake[PATH_CAP];       /* --cmake: cmake.exe                */
@@ -613,7 +638,8 @@ static void usage(void)
             "                   [--project <root>] [--ui-dir <dir>] [--build-dir <dir>]\n"
             "                   [--fast-build <build-ui.cmd>] [--cmake <exe>] [--vcvars <bat>]\n"
             "                   [--width <n>] [--height <n>] [--topmost] [--round] [--page <name>]\n"
-            "                   [--mock-file <json>] [--sim-trace <json>] [--tick-ms <1..33>]\n"
+            "                   [--mock-file <json>] [--sim-trace <json> | --sim-live]\n"
+            "                   [--sim-duration <0..600000>] [--tick-ms <1..33>]\n"
             "                   [--sim-speed <0.25..10>] [--sim-loop] [--watch <path>]...\n");
 }
 
@@ -744,6 +770,11 @@ static void format_sim_suffix(wchar_t *out, size_t cap)
     if(!out || cap == 0) return;
     out[0] = 0;
     if(!g_sim_active) return;
+
+    if(g_sim_live && g_sim_error) {
+        swprintf(out, cap, L" \u00b7 LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY");
+        return;
+    }
 
     cur_s = (double)g_sim_vt_ms / 1000.0;
     dur_s = (double)g_sim_duration_ms / 1000.0;
@@ -966,13 +997,415 @@ static void end_window_drag(void)
     save_window_pos();
 }
 
+/* ---- live bidirectional stdin reader thread & JSON framing ----------- */
+static void live_send_raw(const char *json)
+{
+    if(!g_sim_live || !json) return;
+    fputs("\n" LIVE_REQ_PREFIX, stdout);
+    fputs(json, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+
+static void live_send_ready(void)
+{
+    g_live_await_init = 1;
+    g_live_in_flight = 1;
+    g_sim_error = 0;
+    g_sim_done = 0;
+    g_sim_vt_ms = 0u;
+    g_sim_accum_ms = 0.0;
+    live_send_raw("{\"req\":\"ready\"}");
+}
+
+static void live_send_restart(void)
+{
+    g_live_await_init = 1;
+    g_live_in_flight = 1;
+    g_sim_error = 0;
+    g_sim_done = 0;
+    g_sim_vt_ms = 0u;
+    g_sim_accum_ms = 0.0;
+    g_sim_last_wall = GetTickCount64();
+    if(g_live_cs_init) {
+        EnterCriticalSection(&g_live_cs);
+        free(g_live_pending_line);
+        g_live_pending_line = NULL;
+        g_live_has_reader_err = 0;
+        g_live_reader_err[0] = '\0';
+        LeaveCriticalSection(&g_live_cs);
+    }
+    live_send_raw("{\"req\":\"restart\"}");
+    if(g_hwnd) set_title(L"restarting sim...");
+}
+
+static void live_send_step(uint32_t target_ms, uint32_t dt_ms)
+{
+    const char *events_json = "[]";
+    size_t ev_count = 0u;
+    size_t ev_dropped = 0u;
+    if(g_live_emit_buf && p_mock_emit_drain_json) {
+        int rc = p_mock_emit_drain_json(g_live_emit_buf, LIVE_EMIT_BUF_CAP, &ev_count, &ev_dropped);
+        if(rc == 0 || rc == -2) {
+            events_json = g_live_emit_buf;
+        }
+    }
+    fprintf(stdout, "\n" LIVE_REQ_PREFIX "{\"req\":\"step\",\"t\":%u,\"dt\":%u,\"events\":%s}\n",
+            (unsigned)target_ms, (unsigned)dt_ms, events_json);
+    fflush(stdout);
+    g_live_in_flight = 1;
+}
+
+static void live_publish_line(const char *line, size_t len)
+{
+    char *copy = (char *)malloc(len + 1u);
+    if(!copy) return;
+    if(len > 0u) memcpy(copy, line, len);
+    copy[len] = '\0';
+    EnterCriticalSection(&g_live_cs);
+    free(g_live_pending_line);
+    g_live_pending_line = copy;
+    LeaveCriticalSection(&g_live_cs);
+}
+
+static DWORD WINAPI live_reader_thread(LPVOID param)
+{
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    char chunk[4096];
+    size_t cap = 4096u;
+    size_t len = 0u;
+    int discarding = 0;
+    char *line = (char *)malloc(cap);
+    (void)param;
+
+    if(!line || h_in == INVALID_HANDLE_VALUE || h_in == NULL) {
+        free(line);
+        EnterCriticalSection(&g_live_cs);
+        g_live_eof = 1;
+        LeaveCriticalSection(&g_live_cs);
+        return 0;
+    }
+
+    for(;;) {
+        DWORD nread = 0;
+        if(g_live_stopping) break;
+        if(!ReadFile(h_in, chunk, (DWORD)sizeof(chunk), &nread, NULL) || nread == 0) {
+            break;
+        }
+        for(DWORD i = 0; i < nread; ++i) {
+            char c = chunk[i];
+            if(c == '\n') {
+                if(discarding) {
+                    discarding = 0;
+                    len = 0u;
+                    continue;
+                }
+                while(len > 0u && line[len - 1u] == '\r') len--;
+                if(len > 0u) {
+                    live_publish_line(line, len);
+                }
+                len = 0u;
+                continue;
+            }
+            if(discarding) continue;
+            if(len + 1u >= cap) {
+                if(cap >= LIVE_MAX_LINE_BYTES) {
+                    discarding = 1;
+                    len = 0u;
+                    EnterCriticalSection(&g_live_cs);
+                    g_live_has_reader_err = 1;
+                    snprintf(g_live_reader_err, sizeof(g_live_reader_err),
+                             "live bridge response exceeds %u bytes", LIVE_MAX_LINE_BYTES);
+                    LeaveCriticalSection(&g_live_cs);
+                    continue;
+                }
+                size_t next_cap = cap * 2u;
+                if(next_cap > LIVE_MAX_LINE_BYTES) next_cap = LIVE_MAX_LINE_BYTES;
+                char *grown = (char *)realloc(line, next_cap);
+                if(!grown) {
+                    discarding = 1;
+                    len = 0u;
+                    EnterCriticalSection(&g_live_cs);
+                    g_live_has_reader_err = 1;
+                    snprintf(g_live_reader_err, sizeof(g_live_reader_err),
+                             "out of memory reading live bridge line");
+                    LeaveCriticalSection(&g_live_cs);
+                    continue;
+                }
+                line = grown;
+                cap = next_cap;
+            }
+            line[len++] = c;
+        }
+    }
+
+    if(!discarding && len > 0u && !g_live_stopping) {
+        while(len > 0u && line[len - 1u] == '\r') len--;
+        if(len > 0u) live_publish_line(line, len);
+    }
+
+    free(line);
+    EnterCriticalSection(&g_live_cs);
+    g_live_eof = 1;
+    LeaveCriticalSection(&g_live_cs);
+    return 0;
+}
+
+static int start_live_reader(void)
+{
+    if(!g_sim_live) return 0;
+    if(!g_live_cs_init) {
+        InitializeCriticalSection(&g_live_cs);
+        g_live_cs_init = 1;
+    }
+    if(!g_live_emit_buf) {
+        g_live_emit_buf = (char *)malloc(LIVE_EMIT_BUF_CAP);
+        if(!g_live_emit_buf) return -1;
+    }
+    g_live_eof = 0;
+    g_live_eof_handled = 0;
+    g_live_stopping = 0;
+    g_live_thread = CreateThread(NULL, 0, live_reader_thread, NULL, 0, NULL);
+    return g_live_thread ? 0 : -1;
+}
+
+static void stop_live_reader(void)
+{
+    if(g_live_thread) {
+        typedef BOOL (WINAPI *cancel_sync_fn)(HANDLE);
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        cancel_sync_fn p_cancel = k32
+            ? (cancel_sync_fn)GetProcAddress(k32, "CancelSynchronousIo")
+            : NULL;
+        g_live_stopping = 1;
+        if(p_cancel) p_cancel(g_live_thread);
+        WaitForSingleObject(g_live_thread, 500);
+        CloseHandle(g_live_thread);
+        g_live_thread = NULL;
+    }
+    if(g_live_cs_init) {
+        EnterCriticalSection(&g_live_cs);
+        free(g_live_pending_line);
+        g_live_pending_line = NULL;
+        LeaveCriticalSection(&g_live_cs);
+        DeleteCriticalSection(&g_live_cs);
+        g_live_cs_init = 0;
+    }
+    free(g_live_emit_buf);
+    g_live_emit_buf = NULL;
+}
+
+/* Minimal JSON envelope parser for bridge commands:
+ *   {"cmd":"init","durationMs":5000,"set":{...},"push":[...]}
+ *   {"cmd":"step","t":200,"done":false,"set":{...},"push":[...]}
+ *   {"cmd":"sim_error","message":"..."}
+ */
+typedef struct {
+    char cmd[24];
+    int has_duration;
+    uint32_t duration_ms;
+    int has_t;
+    uint32_t t_ms;
+    int done;
+    char message[256];
+} live_cmd_t;
+
+static void live_skip_ws(const char **pp)
+{
+    const char *p = *pp;
+    while(*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    *pp = p;
+}
+
+static int live_parse_str(const char **pp, char *out, size_t cap)
+{
+    const char *p = *pp;
+    size_t n = 0u;
+    if(*p != '"' || cap == 0u) return -1;
+    p++;
+    while(*p != '\0' && *p != '"') {
+        char c = *p++;
+        if(c == '\\') {
+            char esc = *p++;
+            switch(esc) {
+                case '"':  c = '"';  break;
+                case '\\': c = '\\'; break;
+                case '/':  c = '/';  break;
+                case 'b':  c = '\b'; break;
+                case 'f':  c = '\f'; break;
+                case 'n':  c = '\n'; break;
+                case 'r':  c = '\r'; break;
+                case 't':  c = '\t'; break;
+                case 'u':
+                    if(!p[0] || !p[1] || !p[2] || !p[3]) return -1;
+                    p += 4;
+                    c = '?';
+                    break;
+                default:
+                    return -1;
+            }
+        }
+        if(n + 1u < cap) out[n++] = c;
+    }
+    if(*p != '"') return -1;
+    out[n] = '\0';
+    *pp = p + 1;
+    return 0;
+}
+
+static int live_parse_u32(const char **pp, uint32_t *out)
+{
+    const char *p = *pp;
+    unsigned long long v = 0ULL;
+    if(*p < '0' || *p > '9') return -1;
+    while(*p >= '0' && *p <= '9') {
+        v = v * 10ULL + (unsigned long long)(*p - '0');
+        if(v > 0xFFFFFFFFULL) return -1;
+        p++;
+    }
+    *out = (uint32_t)v;
+    *pp = p;
+    return 0;
+}
+
+static int live_parse_bool(const char **pp, int *out)
+{
+    const char *p = *pp;
+    if(strncmp(p, "true", 4) == 0) { *out = 1; *pp = p + 4; return 0; }
+    if(strncmp(p, "false", 5) == 0) { *out = 0; *pp = p + 5; return 0; }
+    return -1;
+}
+
+static int live_skip_json_value(const char **pp)
+{
+    const char *p = *pp;
+    live_skip_ws(&p);
+    if(*p == '"') {
+        p++;
+        while(*p != '\0' && *p != '"') {
+            if(*p == '\\') {
+                p++;
+                if(*p == '\0') return -1;
+            }
+            p++;
+        }
+        if(*p != '"') return -1;
+        *pp = p + 1;
+        return 0;
+    }
+    if(*p == '{' || *p == '[') {
+        int depth = 0;
+        do {
+            if(*p == '"') {
+                if(live_skip_json_value(&p) != 0) return -1;
+                continue;
+            }
+            if(*p == '{' || *p == '[') depth++;
+            else if(*p == '}' || *p == ']') depth--;
+            if(*p == '\0') return -1;
+            p++;
+        } while(depth > 0);
+        *pp = p;
+        return 0;
+    }
+    while(*p != '\0' && *p != ',' && *p != '}' && *p != ']'
+          && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    if(p == *pp) return -1;
+    *pp = p;
+    return 0;
+}
+
+static int live_parse_cmd(const char *line, live_cmd_t *out, char **out_payload)
+{
+    const char *p = line;
+    const char *set_start = NULL, *set_end = NULL;
+    const char *push_start = NULL, *push_end = NULL;
+    memset(out, 0, sizeof(*out));
+    *out_payload = NULL;
+    live_skip_ws(&p);
+    if(*p != '{') return -1;
+    p++;
+    live_skip_ws(&p);
+    if(*p == '}') return -1;
+
+    for(;;) {
+        char key[32];
+        if(live_parse_str(&p, key, sizeof(key)) != 0) return -1;
+        live_skip_ws(&p);
+        if(*p != ':') return -1;
+        p++;
+        live_skip_ws(&p);
+        if(strcmp(key, "cmd") == 0) {
+            if(live_parse_str(&p, out->cmd, sizeof(out->cmd)) != 0) return -1;
+        }
+        else if(strcmp(key, "durationMs") == 0) {
+            if(live_parse_u32(&p, &out->duration_ms) != 0) return -1;
+            out->has_duration = 1;
+        }
+        else if(strcmp(key, "t") == 0) {
+            if(live_parse_u32(&p, &out->t_ms) != 0) return -1;
+            out->has_t = 1;
+        }
+        else if(strcmp(key, "done") == 0) {
+            if(live_parse_bool(&p, &out->done) != 0) return -1;
+        }
+        else if(strcmp(key, "message") == 0) {
+            if(live_parse_str(&p, out->message, sizeof(out->message)) != 0) return -1;
+        }
+        else if(strcmp(key, "set") == 0) {
+            set_start = p;
+            if(live_skip_json_value(&p) != 0) return -1;
+            set_end = p;
+        }
+        else if(strcmp(key, "push") == 0) {
+            push_start = p;
+            if(live_skip_json_value(&p) != 0) return -1;
+            push_end = p;
+        }
+        else {
+            if(live_skip_json_value(&p) != 0) return -1;
+        }
+        live_skip_ws(&p);
+        if(*p == ',') { p++; live_skip_ws(&p); continue; }
+        if(*p == '}') { p++; break; }
+        return -1;
+    }
+
+    size_t set_len = (set_start && set_end) ? (size_t)(set_end - set_start) : 0u;
+    size_t push_len = (push_start && push_end) ? (size_t)(push_end - push_start) : 0u;
+    size_t cap = 32u + set_len + push_len;
+    char *payload = (char *)malloc(cap);
+    if(!payload) return -1;
+    size_t pos = 0u;
+    payload[pos++] = '{';
+    if(set_len > 0u) {
+        memcpy(payload + pos, "\"set\":", 6u);
+        pos += 6u;
+        memcpy(payload + pos, set_start, set_len);
+        pos += set_len;
+    }
+    if(push_len > 0u) {
+        if(set_len > 0u) payload[pos++] = ',';
+        memcpy(payload + pos, "\"push\":", 7u);
+        pos += 7u;
+        memcpy(payload + pos, push_start, push_len);
+        pos += push_len;
+    }
+    payload[pos++] = '}';
+    payload[pos] = '\0';
+    *out_payload = payload;
+    return out->cmd[0] ? 0 : -1;
+}
+
 /* ---- DLL lifecycle --------------------------------------------------- */
 static void unload_ui(void)
 {
     release_pointer();
     release_inputs();
     if(g_dll) {
-        if(p_detach) p_detach();
+        if(p_detach && (!g_sim_live || g_live_attached)) p_detach();
         if(p_sim_clear) p_sim_clear();
         if(p_mock_clear) p_mock_clear();
         FreeLibrary(g_dll);
@@ -982,9 +1415,11 @@ static void unload_ui(void)
         p_set_page = NULL; p_goto_page = NULL; p_scroll = NULL; p_pointer = NULL;
         p_key = NULL; p_encoder = NULL;
         p_mem = NULL;
-        p_mock_load = NULL; p_mock_clear = NULL;
+        p_mock_load = NULL; p_mock_clear = NULL; p_mock_emit_drain_json = NULL;
         p_sim_load = NULL; p_sim_clear = NULL; p_sim_reset = NULL;
         p_sim_step_to = NULL; p_sim_get_info = NULL; p_sim_set_tick_ms = NULL;
+        p_sim_apply_live_json = NULL;
+        g_live_attached = 0;
         g_sim_active = 0;
         g_page_total = 0;
     }
@@ -1053,12 +1488,14 @@ static int load_ui(void)
     int (*mem)(char *, int);
     int (*mock_load)(const char *);
     void (*mock_clear)(void);
+    int (*mock_emit_drain_json)(char *, size_t, size_t *, size_t *);
     int (*sim_load)(const char *);
     void (*sim_clear)(void);
     void (*sim_reset)(void);
     int (*sim_step_to)(uint32_t);
     int (*sim_get_info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
     void (*sim_set_tick_ms)(uint32_t);
+    int (*sim_apply_live_json)(const char *);
     int sim_has_exports = 0;
     int sim_init_ok = 1;
     int sim_loaded_here = 0;
@@ -1077,12 +1514,14 @@ static int load_ui(void)
     mem           = (int (*)(char *, int))        GetProcAddress(lib, "ui_mem_info");
     mock_load     = (int (*)(const char *))       GetProcAddress(lib, "ui_mock_load_file");
     mock_clear    = (void (*)(void))              GetProcAddress(lib, "ui_mock_clear");
+    mock_emit_drain_json = (int (*)(char *, size_t, size_t *, size_t *))GetProcAddress(lib, "ui_mock_emit_drain_json");
     sim_load      = (int (*)(const char *))       GetProcAddress(lib, "ui_sim_load_file");
     sim_clear     = (void (*)(void))              GetProcAddress(lib, "ui_sim_clear");
     sim_reset     = (void (*)(void))              GetProcAddress(lib, "ui_sim_reset");
     sim_step_to   = (int (*)(uint32_t))           GetProcAddress(lib, "ui_sim_step_to");
     sim_get_info  = (int (*)(uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *))GetProcAddress(lib, "ui_sim_get_info");
     sim_set_tick_ms = (void (*)(uint32_t))        GetProcAddress(lib, "ui_sim_set_tick_ms");
+    sim_apply_live_json = (int (*)(const char *)) GetProcAddress(lib, "ui_sim_apply_live_json");
     sim_has_exports = (sim_load && sim_clear && sim_reset && sim_step_to && sim_get_info) ? 1 : 0;
 
     /* Resolve the page before attach so the very first screen is the one the
@@ -1155,7 +1594,7 @@ static int load_ui(void)
         }
     }
 
-    if(g_sim_trace_utf8[0]) {
+    if(!g_sim_live && g_sim_trace_utf8[0]) {
         if(!sim_has_exports) {
             fprintf(stderr, "[host] ui.dll does not export ui_sim_*; running without live simulation\n");
             sim_init_ok = 0;
@@ -1172,6 +1611,93 @@ static int load_ui(void)
             /* Apply t=0 set/push events before attach() sees initial state. */
             (void)sim_step_to(0u);
         }
+    }
+
+    if(g_sim_live) {
+        /* Delay ui_attach() until bridge delivers t=0 init payload. */
+        int live_has_exports = (sim_apply_live_json && mock_emit_drain_json && mock_clear && sim_clear) ? 1 : 0;
+        release_pointer();
+        release_inputs();
+        if(g_dll) {
+            if(p_detach && g_live_attached) p_detach();
+            if(p_sim_clear) p_sim_clear();
+            if(p_mock_clear) p_mock_clear();
+            FreeLibrary(g_dll);
+        }
+        if(g_live_path[0]) DeleteFileW(g_live_path);
+
+        set_wstr(g_live_path, PATH_CAP, live);
+        g_dll = lib;
+        p_attach = attach;
+        p_tick = tick;
+        p_pixels = pixels;
+        p_detach = detach;
+        p_page_total = page_total;
+        p_page_name = page_name;
+        p_page_index = page_index_fn;
+        p_set_page = set_page;
+        p_goto_page = goto_page_fn;
+        p_scroll = scroll;
+        p_pointer = pointer;
+        p_key = key_fn;
+        p_encoder = encoder_fn;
+        p_mem = mem;
+        p_mock_load = mock_load;
+        p_mock_clear = mock_clear;
+        p_mock_emit_drain_json = mock_emit_drain_json;
+        p_sim_load = sim_load;
+        p_sim_clear = sim_clear;
+        p_sim_reset = sim_reset;
+        p_sim_step_to = sim_step_to;
+        p_sim_get_info = sim_get_info;
+        p_sim_set_tick_ms = sim_set_tick_ms;
+        p_sim_apply_live_json = sim_apply_live_json;
+        g_live_attached = 0;
+        g_page_total = total;
+        if(requested >= 0) {
+            const char *name = page_name ? page_name(requested) : NULL;
+            g_page_index = requested;
+            if(name && name[0]) snprintf(g_page_name, sizeof(g_page_name), "%s", name);
+            else g_page_name[0] = 0;
+        }
+        else if(total > 0) {
+            const char *name = page_name ? page_name(0) : NULL;
+            g_page_index = 0;
+            if(name && name[0]) snprintf(g_page_name, sizeof(g_page_name), "%s", name);
+            else g_page_name[0] = 0;
+        }
+        else {
+            g_page_index = -1;
+            g_page_name[0] = 0;
+        }
+        g_loaded_stamp = dll_stamp();
+        if(g_mock_file[0]) {
+            g_mock_stamp = mock_stamp();
+            g_mock_stamp_valid = 1;
+            g_mock_change_pending = 0;
+            g_mock_init_failed = mock_init_ok ? 0 : 1;
+            g_mock_init_retries = 0;
+        }
+        g_sim_active = 1;
+        g_sim_paused = 0;
+        g_sim_done = 0;
+        if(!live_has_exports) {
+            fprintf(stderr, "[host] ui.dll missing ui_sim_apply_live_json / ui_mock_emit_drain_json\n");
+            g_sim_error = 1;
+            if(p_attach(g_w, g_h) == 0) {
+                g_live_attached = 1;
+                if(p_tick) p_tick(0u);
+            }
+            set_title(L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY");
+        }
+        else if(initial) {
+            live_send_ready();
+        }
+        else {
+            live_send_restart();
+        }
+        InvalidateRect(g_hwnd, NULL, FALSE);
+        return 0;
     }
 
     if(attach(g_w, g_h) != 0) {
@@ -1236,12 +1762,15 @@ static int load_ui(void)
     p_mem = mem;
     p_mock_load = mock_load;
     p_mock_clear = mock_clear;
+    p_mock_emit_drain_json = mock_emit_drain_json;
     p_sim_load = sim_load;
     p_sim_clear = sim_clear;
     p_sim_reset = sim_reset;
     p_sim_step_to = sim_step_to;
     p_sim_get_info = sim_get_info;
     p_sim_set_tick_ms = sim_set_tick_ms;
+    p_sim_apply_live_json = sim_apply_live_json;
+    g_live_attached = 1;
     if(g_sim_trace[0]) {
         g_sim_stamp = sim_stamp();
         g_sim_stamp_valid = 1;
@@ -1578,6 +2107,19 @@ static void sync_sim_info(void)
 
 static void restart_sim(void)
 {
+    if(g_sim_live) {
+        if(!g_dll || !p_attach || !p_detach) return;
+        release_pointer();
+        release_inputs();
+        if(g_live_attached) {
+            p_detach();
+            g_live_attached = 0;
+        }
+        if(p_sim_clear) p_sim_clear();
+        if(p_mock_clear) p_mock_clear();
+        live_send_restart();
+        return;
+    }
     if(!g_sim_active || !g_dll || !p_detach || !p_attach || !p_sim_reset || !p_sim_step_to) return;
     release_pointer();
     release_inputs();
@@ -1653,6 +2195,147 @@ static int reload_sim(void)
     return 0;
 }
 
+static void poll_live_inbox(void)
+{
+    char *line = NULL;
+    int reader_err = 0;
+    char reader_err_msg[256];
+    int eof = 0;
+
+    if(!g_sim_live || !g_live_cs_init) return;
+    EnterCriticalSection(&g_live_cs);
+    line = g_live_pending_line;
+    g_live_pending_line = NULL;
+    if(g_live_has_reader_err) {
+        reader_err = 1;
+        snprintf(reader_err_msg, sizeof(reader_err_msg), "%s", g_live_reader_err);
+        g_live_has_reader_err = 0;
+        g_live_reader_err[0] = '\0';
+    }
+    eof = g_live_eof;
+    LeaveCriticalSection(&g_live_cs);
+
+    if(reader_err) {
+        fprintf(stderr, "[host] %s\n", reader_err_msg);
+        g_sim_error = 1;
+        g_live_in_flight = 0;
+        g_live_await_init = 0;
+        update_sim_title(1);
+    }
+
+    if(line) {
+        live_cmd_t cmd;
+        char *payload = NULL;
+        if(live_parse_cmd(line, &cmd, &payload) == 0) {
+            if(strcmp(cmd.cmd, "init") == 0) {
+                if(g_dll && p_attach && p_detach) {
+                    release_pointer();
+                    release_inputs();
+                    if(g_live_attached) {
+                        p_detach();
+                        g_live_attached = 0;
+                    }
+                    if(p_sim_clear) p_sim_clear();
+                    if(p_mock_clear) p_mock_clear();
+                    if(g_mock_file_utf8[0] && p_mock_load) {
+                        if(p_mock_load(g_mock_file_utf8) != 0) {
+                            fprintf(stderr, "[host] failed to load mock file %ls during live init\n", g_mock_file);
+                        }
+                    }
+                    if(p_sim_apply_live_json && payload && p_sim_apply_live_json(payload) != 0) {
+                        fprintf(stderr, "[host] ui_sim_apply_live_json failed on init\n");
+                        g_sim_error = 1;
+                    }
+                    else {
+                        g_sim_error = 0;
+                    }
+                    if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
+                    if(p_attach(g_w, g_h) == 0) {
+                        g_live_attached = 1;
+                        if(p_tick) p_tick(0u);
+                    }
+                    else {
+                        fprintf(stderr, "[host] ui_attach failed during live init\n");
+                        g_sim_error = 1;
+                    }
+                    if(cmd.has_duration) g_sim_duration_ms = cmd.duration_ms;
+                    g_sim_vt_ms = 0u;
+                    g_sim_accum_ms = 0.0;
+                    g_sim_last_wall = GetTickCount64();
+                    g_live_await_init = 0;
+                    g_live_in_flight = 0;
+                    g_sim_done = cmd.done ? 1 : 0;
+                    log_memory();
+                    if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+                    set_title(g_sim_error ? L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY" : L"ready");
+                }
+            }
+            else if(strcmp(cmd.cmd, "step") == 0) {
+                if(!g_live_await_init && g_live_attached) {
+                    g_live_in_flight = 0;
+                    if(p_sim_apply_live_json && payload && p_sim_apply_live_json(payload) != 0) {
+                        fprintf(stderr, "[host] ui_sim_apply_live_json failed on step\n");
+                        g_sim_error = 1;
+                        update_sim_title(1);
+                    }
+                    else {
+                        uint32_t target = cmd.has_t ? cmd.t_ms : g_sim_vt_ms;
+                        uint32_t delta = target > g_sim_vt_ms ? target - g_sim_vt_ms : 0u;
+                        uint32_t step = (g_sim_tick_ms >= 1u) ? g_sim_tick_ms : 33u;
+                        int chunks = 0;
+                        while(delta > step && chunks < 64) {
+                            if(p_tick) p_tick(step);
+                            delta -= step;
+                            chunks++;
+                        }
+                        if(p_tick) p_tick(delta);
+                        g_sim_vt_ms = target;
+                        if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+                        if(cmd.done) {
+                            if(g_sim_loop && g_sim_duration_ms > 0u) {
+                                free(payload);
+                                free(line);
+                                restart_sim();
+                                return;
+                            }
+                            g_sim_done = 1;
+                            update_sim_title(1);
+                        }
+                        else {
+                            update_sim_title(0);
+                        }
+                    }
+                }
+            }
+            else if(strcmp(cmd.cmd, "sim_error") == 0) {
+                fprintf(stderr, "[host] live sim error: %s\n", cmd.message[0] ? cmd.message : "unknown");
+                g_sim_error = 1;
+                g_live_in_flight = 0;
+                g_live_await_init = 0;
+                if(!g_live_attached && g_dll && p_attach && p_attach(g_w, g_h) == 0) {
+                    g_live_attached = 1;
+                    if(p_tick) p_tick(0u);
+                }
+                set_title(L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY");
+            }
+        }
+        free(payload);
+        free(line);
+    }
+
+    if(eof && !g_live_eof_handled) {
+        g_live_eof_handled = 1;
+        g_sim_error = 1;
+        g_live_in_flight = 0;
+        g_live_await_init = 0;
+        if(!g_live_attached && g_dll && p_attach && p_attach(g_w, g_h) == 0) {
+            g_live_attached = 1;
+            if(p_tick) p_tick(0u);
+        }
+        set_title(L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY");
+    }
+}
+
 static void sim_on_timer(void)
 {
     ULONGLONG now;
@@ -1660,6 +2343,34 @@ static void sim_on_timer(void)
     uint32_t advance;
     uint32_t target;
     int rc;
+
+    if(g_sim_live) {
+        poll_live_inbox();
+        if(!g_sim_active || !g_live_attached || g_building) return;
+        now = GetTickCount64();
+        if(g_sim_last_wall == 0ULL) {
+            g_sim_last_wall = now;
+            return;
+        }
+        raw_dt = now - g_sim_last_wall;
+        g_sim_last_wall = now;
+        if(raw_dt > 100ULL) raw_dt = 100ULL;
+        if(g_sim_paused || g_sim_done || g_sim_error || g_live_in_flight || g_live_await_init) return;
+
+        g_sim_accum_ms += (double)raw_dt * g_sim_speed;
+        advance = (uint32_t)g_sim_accum_ms;
+        if(advance == 0u) return;
+        g_sim_accum_ms -= (double)advance;
+
+        if(advance >= g_sim_duration_ms || g_sim_vt_ms >= g_sim_duration_ms - advance) {
+            target = g_sim_duration_ms;
+        }
+        else {
+            target = g_sim_vt_ms + advance;
+        }
+        live_send_step(target, target > g_sim_vt_ms ? target - g_sim_vt_ms : 0u);
+        return;
+    }
 
     if(!g_sim_active || !p_sim_step_to || g_building) return;
     now = GetTickCount64();
@@ -1713,6 +2424,10 @@ static int reload_mock(void)
     if(p_mock_load(g_mock_file_utf8) != 0) {
         printf("[host] mock reload failed; keeping previous data (will retry)\n");
         return -1;
+    }
+    if(g_sim_live) {
+        restart_sim();
+        return 0;
     }
     release_pointer();
     release_inputs();
@@ -2254,6 +2969,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g_sim_paused = 1;
                     g_sim_accum_ms = 0.0;
                     g_sim_last_wall = GetTickCount64();
+                    if(g_sim_live) {
+                        if(!g_sim_done && !g_sim_error && !g_live_in_flight && !g_live_await_init
+                           && g_live_attached && g_sim_vt_ms < g_sim_duration_ms) {
+                            uint32_t step = (g_sim_tick_ms >= 1u) ? g_sim_tick_ms : 33u;
+                            uint32_t target = (step >= g_sim_duration_ms || g_sim_vt_ms >= g_sim_duration_ms - step)
+                                ? g_sim_duration_ms
+                                : g_sim_vt_ms + step;
+                            live_send_step(target, target > g_sim_vt_ms ? target - g_sim_vt_ms : 0u);
+                        }
+                        update_sim_title(1);
+                        return 0;
+                    }
                     if(!g_sim_done && g_sim_vt_ms < g_sim_duration_ms && p_sim_step_to) {
                         uint32_t step = (g_sim_tick_ms >= 1u) ? g_sim_tick_ms : 33u;
                         uint32_t target = (step >= g_sim_duration_ms || g_sim_vt_ms >= g_sim_duration_ms - step)
@@ -2466,6 +3193,18 @@ static int parse_args(int argc, wchar_t **argv)
                 return 2;
             }
         }
+        else if(!wcscmp(a, L"--sim-live")) {
+            g_sim_live = 1;
+        }
+        else if(!wcscmp(a, L"--sim-duration")) {
+            int val = 0;
+            if(++i >= argc || !parse_wide_int_range(argv[i], 0, (int)SIM_MAX_DURATION_MS, &val)) {
+                fprintf(stderr, "[host] invalid --sim-duration: expected integer 0..%u\n", SIM_MAX_DURATION_MS);
+                return 2;
+            }
+            g_sim_duration_override = 1;
+            g_sim_duration_ms = (uint32_t)val;
+        }
         else if(!wcscmp(a, L"--tick-ms")) {
             int val = 0;
             if(++i >= argc || !parse_wide_int_range(argv[i], 1, 33, &val)) {
@@ -2492,6 +3231,13 @@ static int parse_args(int argc, wchar_t **argv)
         }
     }
 
+    if(g_sim_live && g_sim_trace[0]) {
+        fprintf(stderr, "[host] --sim-live and --sim-trace are mutually exclusive\n");
+        return 2;
+    }
+    if(g_sim_live && !g_sim_duration_override) {
+        g_sim_duration_ms = SIM_DEFAULT_DURATION_MS;
+    }
     if(!g_dll_src[0] || !g_build_cmd[0]) return 2;
     if(!g_build_dir[0]) {
         dir_of(g_dll_src, g_build_dir);
@@ -2607,6 +3353,10 @@ int wmain(int argc, wchar_t **argv)
     }
 
     src_fingerprint(g_fp, sizeof(g_fp));
+    if(g_sim_live && start_live_reader() != 0) {
+        fprintf(stderr, "[host] failed to start live simulation stdin reader thread\n");
+        g_sim_error = 1;
+    }
     {
         int load = load_ui();
         if(load == -3) {
@@ -2621,7 +3371,7 @@ int wmain(int argc, wchar_t **argv)
             if(load != -2) set_title(L"reload failed (see build.log)");
         }
         else {
-            set_title(L"ready");
+            set_title(g_sim_live ? (g_sim_error ? L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY" : L"connecting sim...") : L"ready");
         }
     }
 
@@ -2632,7 +3382,7 @@ int wmain(int argc, wchar_t **argv)
         start_env_capture();
     }
 
-    if(g_sim_trace[0]) {
+    if(g_sim_trace[0] || g_sim_live) {
         SetTimer(g_hwnd, SIM_TIMER_ID, SIM_TIMER_MS, NULL);
     }
 
@@ -2700,5 +3450,6 @@ done:
     }
     release_build_lock();
     unload_ui();
+    stop_live_reader();
     return 0;
 }

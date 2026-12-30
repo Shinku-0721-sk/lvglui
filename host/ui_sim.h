@@ -28,6 +28,11 @@ int  ui_sim_step_to(uint32_t target_ms);
 int  ui_sim_get_info(uint32_t * cur_ms, uint32_t * duration_ms, uint32_t * tick_ms,
                      uint32_t * event_count, uint32_t * dropped);
 void ui_sim_set_tick_ms(uint32_t tick_ms);
+/* Apply incremental live simulation payload {"set":{...},"push":[...]} into
+ * ui_mock. Supports empty object {} or partial set/push. Returns 0 on success
+ * or negative error code (-1 syntax/schema, -2 invalid set, -3 invalid push,
+ * -4 entry limit / queue full). */
+int  ui_sim_apply_live_json(const char * json_line);
 
 /* Headless-only helpers (used by shot_main.c; not exported by ui.dll). */
 const char * ui_sim_last_error(void);

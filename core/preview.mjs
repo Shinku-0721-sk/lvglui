@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { buildHost } from './build.mjs';
 import { findToolchain } from './toolchain.mjs';
@@ -19,9 +20,10 @@ import {
   DEFAULT_SIM_DURATION_MS,
   DEFAULT_SIM_TICK_MS,
   DEFAULT_SIM_TIMEOUT_MS,
+  MAX_SIM_DURATION_MS,
   MAX_TICK_MS,
   MIN_TICK_MS,
-  runSimulator,
+  normalizeSimCommandArgv,
   validateSimOptions,
   validateSimTrace,
 } from './sim.mjs';
@@ -31,7 +33,11 @@ export { LAUNCHER_SOURCES };
 export const SIM_SPEED_MIN = 0.25;
 export const SIM_SPEED_MAX = 10;
 
+const BRIDGE_SCRIPT_PATH = fileURLToPath(new URL('./preview-sim-bridge.mjs', import.meta.url));
 const MANAGED_SIM_TRACE_RE = /^lvglui-preview-sim-\d+-[0-9a-f]+\.json$/;
+const MANAGED_BRIDGE_FILE_RE = /^lvglui-preview-bridge-\d+-[0-9a-f]+\.json$/;
+const BRIDGE_HANDSHAKE_TIMEOUT_MS = 10000;
+const BRIDGE_HANDSHAKE_POLL_MS = 15;
 
 function validateSimPreviewControls(opts = {}) {
   if (opts.tickMs !== undefined) {
@@ -67,6 +73,26 @@ function isPidAlive(pid) {
     // EPERM means the process still exists but we lack permission to signal it.
     return e?.code === 'EPERM';
   }
+}
+
+function removeManagedBridgeFile(filePath) {
+  if (typeof filePath !== 'string' || filePath === '') return false;
+  try {
+    const resolved = path.resolve(filePath);
+    if (!sameDir(path.dirname(resolved), os.tmpdir())) return false;
+    if (!MANAGED_BRIDGE_FILE_RE.test(path.basename(resolved))) return false;
+    const st = fs.lstatSync(resolved);
+    if (!st.isFile()) return false;
+    fs.rmSync(resolved, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function makeManagedBridgeFileName(kind) {
+  const tag = kind === 'handshake' ? 'b' : 'a';
+  return path.join(os.tmpdir(), `lvglui-preview-bridge-${process.pid}-${tag}${crypto.randomBytes(6).toString('hex')}.json`);
 }
 
 function removeManagedSimTraceFile(filePath) {
@@ -355,7 +381,18 @@ export function previewArgs(ctx, options = {}) {
 
   // Optional virtual-clock live simulation flags.
   validateSimPreviewControls(opts);
-  if (typeof opts.simTrace === 'string' && opts.simTrace !== '') {
+  if (opts.simLive === true && typeof opts.simTrace === 'string' && opts.simTrace !== '') {
+    throw new Error('previewArgs: simLive and simTrace cannot be combined');
+  }
+  if (opts.simLive === true) {
+    args.push('--sim-live');
+    if (opts.simDurationMs !== undefined) {
+      if (!Number.isSafeInteger(opts.simDurationMs) || opts.simDurationMs < 0 || opts.simDurationMs > MAX_SIM_DURATION_MS) {
+        throw new Error(`simDurationMs must be an integer in 0..${MAX_SIM_DURATION_MS}, got ${JSON.stringify(opts.simDurationMs)}`);
+      }
+      args.push('--sim-duration', String(opts.simDurationMs));
+    }
+  } else if (typeof opts.simTrace === 'string' && opts.simTrace !== '') {
     args.push('--sim-trace', opts.simTrace);
   }
   if (opts.tickMs !== undefined) {
@@ -584,11 +621,99 @@ export function previewProject(ctx, options = {}) {
   };
 }
 
+function prepareMockFile(ctx, opts) {
+  const buildDir = path.resolve(ctx.buildDir);
+  const hasInlineMock = opts.mock !== undefined && opts.mock !== null;
+  const hasMockFile = opts.mockFile !== undefined && opts.mockFile !== null;
+  const mockBaseDir = text(opts.mockBaseDir) !== '' ? opts.mockBaseDir : ctx.root;
+  if (!hasMockFile && !hasInlineMock) return { ok: true, effectiveMockFile: undefined };
+  let resolvedMock;
+  try {
+    resolvedMock = resolveMockData({
+      mock: hasInlineMock ? opts.mock : undefined,
+      mockFile: hasMockFile ? opts.mockFile : undefined,
+      baseDir: mockBaseDir,
+    });
+  } catch (e) {
+    return { ok: false, error: failure('mock', e.message) };
+  }
+  if (hasMockFile && !hasInlineMock) {
+    return { ok: true, effectiveMockFile: path.resolve(mockBaseDir, opts.mockFile) };
+  }
+  if (resolvedMock !== null) {
+    try {
+      fs.mkdirSync(buildDir, { recursive: true });
+      const effectiveMockFile = path.join(buildDir, 'preview-mock.json');
+      fs.writeFileSync(effectiveMockFile, `${JSON.stringify(resolvedMock, null, 2)}\n`, 'utf8');
+      return { ok: true, effectiveMockFile };
+    } catch (e) {
+      return {
+        ok: false,
+        error: failure('mock', `cannot write ${path.join(buildDir, 'preview-mock.json')}: ${e.message}`),
+      };
+    }
+  }
+  return { ok: true, effectiveMockFile: undefined };
+}
+
+function ensurePreviewBinaries(ctx, toolchain, platform, args) {
+  const buildDir = path.resolve(ctx.buildDir);
+  const exe = path.join(buildDir, 'preview.exe');
+  const dll = path.join(buildDir, 'ui.dll');
+  const hadExe = fs.existsSync(exe);
+  const hadDll = fs.existsSync(dll);
+  const needExe = !hadExe || toolSourcesNewer(exe, ctx.toolDir);
+  const needUi = needExe || !hadDll || isUiDllStale(dll, ctx);
+  if (needExe || needUi) {
+    const targets = needExe ? ['ui', 'preview'] : ['ui'];
+    if (!toolchain) {
+      if (!hadExe || !hadDll) {
+        return { ok: false, exe, dll, error: null };
+      }
+    } else {
+      const build = buildHost({ ...ctx, buildDir, toolchain }, { targets, platform });
+      if (!build.ok) {
+        const detail = text(build.stderr).trim();
+        const label = needExe ? 'preview.exe' : 'ui.dll';
+        const message = `${label} build failed (exit ${build.exitCode ?? '?'})`
+          + (detail ? `: ${tail(detail)}` : '');
+        if (!hadExe || !hadDll) {
+          return { ok: false, exe, dll, error: failure('build', message, args) };
+        }
+        console.error(`[lvglui] ${label} 重建失败，先用旧二进制：${message}`);
+      }
+    }
+    if (!fs.existsSync(exe)) {
+      return { ok: false, exe, dll, error: failure('build', `preview.exe not found after build: ${exe}`, args) };
+    }
+    if (!fs.existsSync(dll)) {
+      return { ok: false, exe, dll, error: failure('build', `ui.dll not found after build: ${dll}`, args) };
+    }
+  }
+  return { ok: true, exe, dll, error: null };
+}
+
+async function waitForHandshake(handshakePath, timeoutMs = BRIDGE_HANDSHAKE_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const raw = fs.readFileSync(handshakePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (isPlainObject(parsed) && typeof parsed.ok === 'boolean') return parsed;
+    } catch {
+      // Handshake file not ready yet.
+    }
+    await new Promise((r) => setTimeout(r, BRIDGE_HANDSHAKE_POLL_MS));
+  }
+  return null;
+}
+
 /**
- * Async wrapper around `previewProject` that executes an external
- * `lvglui-sim-v1` simulator process when `options.sim` is provided, writes the
- * normalized trace into `os.tmpdir()`, and passes `--sim-trace` to
- * `preview.exe`.
+ * Async wrapper around `previewProject` that launches `preview.exe --sim-live`
+ * behind the detached `core/preview-sim-bridge.mjs` process when `options.sim`
+ * is provided, enabling real-time bidirectional closed-loop simulation.
+ * Static offline `options.simTrace` (file path or object) keeps using
+ * `previewProject` directly without a bridge.
  */
 export async function previewProjectAsync(ctx, options = {}) {
   const opts = isPlainObject(options) ? options : {};
@@ -619,12 +744,14 @@ export async function previewProjectAsync(ctx, options = {}) {
     return previewProject(ctx, opts);
   }
 
+  let simCommand;
   let simDurationMs = opts.simDurationMs ?? DEFAULT_SIM_DURATION_MS;
   let simTickMs = opts.tickMs ?? DEFAULT_SIM_TICK_MS;
   let simTimeoutMs = opts.simTimeoutMs ?? DEFAULT_SIM_TIMEOUT_MS;
-  let seed = 1;
+  let seed = opts.seed ?? 1;
   try {
-    ({ durationMs: simDurationMs, tickMs: simTickMs, timeoutMs: simTimeoutMs } = validateSimOptions({
+    simCommand = normalizeSimCommandArgv(opts.sim);
+    ({ durationMs: simDurationMs, tickMs: simTickMs, timeoutMs: simTimeoutMs, seed } = validateSimOptions({
       durationMs: simDurationMs,
       tickMs: simTickMs,
       timeoutMs: simTimeoutMs,
@@ -634,38 +761,166 @@ export async function previewProjectAsync(ctx, options = {}) {
     return failure('sim', e.message);
   }
 
-  let simResult;
+  const resolved = resolveToolchain(ctx, platform);
+  const toolchain = resolved.ok ? resolved.toolchain : null;
+  const mockPrep = prepareMockFile(ctx, opts);
+  if (!mockPrep.ok) return mockPrep.error;
+
+  const buildDir = path.resolve(ctx.buildDir);
+  let args;
   try {
-    simResult = await runSimulator({
-      command: opts.sim,
-      durationMs: simDurationMs,
-      tickMs: simTickMs,
-      timeoutMs: simTimeoutMs,
-      seed,
-      cwd: opts.simCwd ?? opts.mockBaseDir ?? ctx.root ?? process.cwd(),
+    args = previewArgs(ctx, {
+      ...opts,
+      toolchain,
+      mockFile: mockPrep.effectiveMockFile,
+      simLive: true,
+      simDurationMs,
     });
   } catch (e) {
-    return failure('sim', e.message);
+    return failure('ctx', e.message);
   }
 
-  const nextOpts = { ...opts };
-  delete nextOpts.sim;
-  return previewProject(ctx, {
-    ...nextOpts,
-    simTrace: simResult.simTrace,
-    // Only emit explicit --tick-ms when caller requested it; otherwise
-    // preview.exe reads tickMs from the generated sim-trace.json.
-    ...(opts.tickMs !== undefined ? { tickMs: opts.tickMs } : {}),
-  });
+  const bins = ensurePreviewBinaries(ctx, toolchain, platform, args);
+  if (!bins.ok) {
+    return bins.error ?? failure('toolchain', resolved.message, args);
+  }
+
+  const configPath = makeManagedBridgeFileName('config');
+  const handshakePath = makeManagedBridgeFileName('handshake');
+  const bridgeConfig = {
+    previewExe: bins.exe,
+    previewArgs: args,
+    previewCwd: buildDir,
+    simCommand,
+    simDurationMs,
+    tickMs: simTickMs,
+    simTimeoutMs,
+    seed,
+    simCwd: opts.simCwd ?? opts.mockBaseDir ?? ctx.root ?? process.cwd(),
+    handshakePath,
+    configPath,
+  };
+
+  try {
+    fs.writeFileSync(configPath, `${JSON.stringify(bridgeConfig)}\n`, 'utf8');
+  } catch (e) {
+    return failure('spawn', `cannot write bridge config: ${e.message}`, args);
+  }
+
+  const spawnFn = typeof opts.spawn === 'function' ? opts.spawn : spawn;
+  let bridgeChild;
+  try {
+    bridgeChild = spawnFn(process.execPath, [BRIDGE_SCRIPT_PATH, '--config', configPath], {
+      cwd: buildDir,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  } catch (e) {
+    removeManagedBridgeFile(configPath);
+    removeManagedBridgeFile(handshakePath);
+    return failure('spawn', `cannot start preview sim bridge: ${e.message}`, args);
+  }
+  if (!bridgeChild) {
+    removeManagedBridgeFile(configPath);
+    removeManagedBridgeFile(handshakePath);
+    return failure('spawn', 'cannot start preview sim bridge', args);
+  }
+  if (typeof bridgeChild.on === 'function') {
+    bridgeChild.on('error', (error) => {
+      console.error(`[preview-bridge] ${error.message}`);
+    });
+  }
+  if (typeof bridgeChild.pid !== 'number') {
+    removeManagedBridgeFile(configPath);
+    removeManagedBridgeFile(handshakePath);
+    return failure('spawn', 'cannot start preview sim bridge', args);
+  }
+
+  let previewPid = bridgeChild.pid;
+  const isCustomStubSpawn = typeof opts.spawn === 'function';
+  if (!isCustomStubSpawn) {
+    try {
+      const hs = await waitForHandshake(handshakePath);
+      if (!hs) {
+        try { process.kill(bridgeChild.pid, 'SIGTERM'); } catch { /* ignore */ }
+        removeManagedBridgeFile(configPath);
+        return failure('spawn', 'preview sim bridge handshake timed out', args);
+      }
+      if (!hs.ok) {
+        removeManagedBridgeFile(configPath);
+        return failure(hs.stage || 'spawn', hs.message || 'preview sim bridge failed to start preview.exe', args);
+      }
+      if (Number.isInteger(hs.previewPid) && hs.previewPid > 0) {
+        previewPid = hs.previewPid;
+      }
+    } finally {
+      removeManagedBridgeFile(handshakePath);
+    }
+  } else {
+    removeManagedBridgeFile(handshakePath);
+    removeManagedBridgeFile(configPath);
+  }
+
+  const pidFile = previewPidPath(ctx);
+  try {
+    const prev = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    if (prev?.simTraceFile && !isPidAlive(prev.pid)) {
+      removeManagedSimTraceFile(prev.simTraceFile);
+    }
+  } catch {
+    // No previous pid file or malformed JSON.
+  }
+  try {
+    fs.mkdirSync(buildDir, { recursive: true });
+    fs.writeFileSync(pidFile, JSON.stringify({
+      pid: previewPid,
+      bridgePid: bridgeChild.pid,
+      simMode: 'live',
+      startedAt: new Date().toISOString(),
+      args,
+    }));
+  } catch {
+    // The pid file only powers preview stop.
+  }
+  if (typeof bridgeChild.unref === 'function') bridgeChild.unref();
+
+  return {
+    ok: true,
+    pid: previewPid,
+    bridgePid: bridgeChild.pid,
+    simMode: 'live',
+    args,
+    error: null,
+  };
 }
 
 export function previewPidPath(ctx) {
   return path.join(path.resolve(ctx.buildDir), 'preview.pid');
 }
 
+function stopSinglePid(pid, platform) {
+  if (!isPidAlive(pid)) return { wasRunning: false, ok: true };
+  if (platform !== 'win32') {
+    try {
+      process.kill(pid, 'SIGTERM');
+      return { wasRunning: true, ok: true };
+    } catch {
+      return { wasRunning: true, ok: false };
+    }
+  }
+  try {
+    const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, encoding: 'utf8' });
+    return { wasRunning: true, ok: r.status === 0 || !isPidAlive(pid) };
+  } catch {
+    return { wasRunning: true, ok: !isPidAlive(pid) };
+  }
+}
+
 /**
  * Stop the preview window this tool started, if any. The pid file is written
- * by `previewProject`; taskkill /T also covers a build the window spawned.
+ * by `previewProject` / `previewProjectAsync`; taskkill /T also covers a
+ * bridge process, simulator child tree, or build the window spawned.
  *
  * @returns {{ok: boolean, stopped: boolean, pid: number|null, message: string}}
  */
@@ -680,45 +935,35 @@ export function stopPreview(ctx, options = {}) {
   }
   const cleanupPidTrace = () => removeManagedSimTraceFile(data?.simTraceFile);
   const pid = Number.isInteger(data?.pid) && data.pid > 0 ? data.pid : null;
-  if (pid === null) {
+  const bridgePid = Number.isInteger(data?.bridgePid) && data.bridgePid > 0 ? data.bridgePid : null;
+  if (pid === null && bridgePid === null) {
     cleanupPidTrace();
     try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
     return { ok: true, stopped: false, pid: null, message: 'preview pid file is malformed' };
   }
-  // A detached window that already exited leaves a stale pid; treat "not
-  // running" as a successful stop so the caller does not have to care.
-  try {
-    process.kill(pid, 0);
-  } catch {
-    cleanupPidTrace();
-    try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
-    return { ok: true, stopped: false, pid, message: 'preview is not running' };
-  }
-  if (platform !== 'win32') {
-    let ok = false;
-    try {
-      process.kill(pid, 'SIGTERM');
-      ok = true;
-    } catch {
-      ok = false;
-    }
-    cleanupPidTrace();
-    try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
-    return ok
-      ? { ok: true, stopped: true, pid, message: 'preview stopped' }
-      : { ok: false, stopped: false, pid, message: 'failed to send SIGTERM to preview process' };
-  }
-  let status = null;
-  try {
-    const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, encoding: 'utf8' });
-    status = r.status;
-  } catch {
-    status = null;
-  }
+  // Stop bridge first so its signal handler / taskkill /T tears down both
+  // preview.exe and any live simulator subprocess cleanly.
+  const bridgeRes = bridgePid !== null ? stopSinglePid(bridgePid, platform) : { wasRunning: false, ok: true };
+  const previewRes = (pid !== null && pid !== bridgePid)
+    ? stopSinglePid(pid, platform)
+    : { wasRunning: false, ok: true };
+
   cleanupPidTrace();
   try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
-  if (status !== 0) {
-    return { ok: false, stopped: false, pid, message: 'taskkill failed; close the window manually' };
+
+  const reportedPid = pid ?? bridgePid;
+  if (!bridgeRes.wasRunning && !previewRes.wasRunning) {
+    return { ok: true, stopped: false, pid: reportedPid, message: 'preview is not running' };
   }
-  return { ok: true, stopped: true, pid, message: 'preview stopped' };
+  if (!bridgeRes.ok || !previewRes.ok) {
+    return {
+      ok: false,
+      stopped: false,
+      pid: reportedPid,
+      message: platform === 'win32'
+        ? 'taskkill failed; close the window manually'
+        : 'failed to send SIGTERM to preview process',
+    };
+  }
+  return { ok: true, stopped: true, pid: reportedPid, message: 'preview stopped' };
 }

@@ -1111,6 +1111,137 @@ int ui_mock_emit_pop(ui_mock_emit_event_t * out)
     return 1;
 }
 
+typedef struct {
+    char * buf;
+    size_t cap;
+    size_t pos;
+    int overflow;
+} emit_buf_t;
+
+static void emit_buf_putc(emit_buf_t * eb, char c)
+{
+    if(eb->overflow) return;
+    if(eb->pos >= eb->cap - 2u) {
+        eb->overflow = 1;
+        return;
+    }
+    eb->buf[eb->pos++] = c;
+}
+
+static void emit_buf_puts(emit_buf_t * eb, const char * s)
+{
+    if(!s) return;
+    while(*s != '\0' && !eb->overflow) {
+        emit_buf_putc(eb, *s++);
+    }
+}
+
+static void emit_buf_json_str(emit_buf_t * eb, const char * s)
+{
+    emit_buf_putc(eb, '"');
+    if(s) {
+        for(const unsigned char * p = (const unsigned char *)s; *p != '\0' && !eb->overflow; ++p) {
+            unsigned char c = *p;
+            switch(c) {
+                case '"':  emit_buf_puts(eb, "\\\""); break;
+                case '\\': emit_buf_puts(eb, "\\\\"); break;
+                case '\b': emit_buf_puts(eb, "\\b");  break;
+                case '\f': emit_buf_puts(eb, "\\f");  break;
+                case '\n': emit_buf_puts(eb, "\\n");  break;
+                case '\r': emit_buf_puts(eb, "\\r");  break;
+                case '\t': emit_buf_puts(eb, "\\t");  break;
+                default:
+                    if(c < 0x20u) {
+                        char esc[8];
+                        snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)c);
+                        emit_buf_puts(eb, esc);
+                    }
+                    else {
+                        emit_buf_putc(eb, (char)c);
+                    }
+                    break;
+            }
+        }
+    }
+    emit_buf_putc(eb, '"');
+}
+
+int ui_mock_emit_drain_json(char * buf, size_t cap, size_t * out_count, size_t * out_dropped)
+{
+    if(out_count) *out_count = 0u;
+    if(out_dropped) *out_dropped = s_emit_dropped;
+    if(!buf || cap < 3u) return -1;
+
+    emit_buf_t eb;
+    eb.buf = buf;
+    eb.cap = cap;
+    eb.pos = 0u;
+    eb.overflow = 0;
+
+    emit_buf_putc(&eb, '[');
+
+    size_t drained = 0u;
+    int truncated = 0;
+    while(s_emit_count > 0u) {
+        const ui_mock_emit_event_t * ev = &s_emit_queue[s_emit_head];
+        size_t saved_pos = eb.pos;
+        eb.overflow = 0;
+
+        if(drained > 0u) emit_buf_putc(&eb, ',');
+        char head[32];
+        snprintf(head, sizeof(head), "{\"t\":%u,\"topic\":", (unsigned)ev->t_ms);
+        emit_buf_puts(&eb, head);
+        emit_buf_json_str(&eb, ev->topic);
+        emit_buf_puts(&eb, ",\"value\":");
+        switch(ev->type) {
+            case UI_MOCK_VAL_INT: {
+                char num[32];
+                snprintf(num, sizeof(num), "%lld", (long long)ev->i_val);
+                emit_buf_puts(&eb, num);
+                break;
+            }
+            case UI_MOCK_VAL_DOUBLE: {
+                char num[64];
+                if(isfinite(ev->d_val)) {
+                    double dv = ev->d_val == 0.0 ? 0.0 : ev->d_val;
+                    snprintf(num, sizeof(num), "%.15g", dv);
+                }
+                else {
+                    strcpy(num, "0");
+                }
+                emit_buf_puts(&eb, num);
+                break;
+            }
+            case UI_MOCK_VAL_BOOL:
+                emit_buf_puts(&eb, ev->b_val ? "true" : "false");
+                break;
+            case UI_MOCK_VAL_STR:
+            default:
+                emit_buf_json_str(&eb, ev->s_val);
+                break;
+            }
+        emit_buf_putc(&eb, '}');
+
+        if(eb.overflow) {
+            eb.pos = saved_pos;
+            truncated = 1;
+            break;
+        }
+
+        s_emit_queue[s_emit_head].topic[0] = '\0';
+        s_emit_queue[s_emit_head].s_val[0] = '\0';
+        s_emit_head = (s_emit_head + 1u) % UI_MOCK_EMIT_CAP;
+        s_emit_count--;
+        drained++;
+    }
+
+    buf[eb.pos++] = ']';
+    buf[eb.pos] = '\0';
+    if(out_count) *out_count = drained;
+    if(out_dropped) *out_dropped = s_emit_dropped;
+    return truncated ? -2 : 0;
+}
+
 size_t ui_mock_emit_count(void)
 {
     return s_emit_count;

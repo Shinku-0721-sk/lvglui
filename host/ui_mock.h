@@ -134,6 +134,12 @@ int ui_mock_emit_str(const char * topic, const char * val);
 
 /* Outbound queue consumer & stats API (for headless host simulation). */
 int ui_mock_emit_pop(ui_mock_emit_event_t * out);
+/* Drain outbound events into `buf` as strict JSON array:
+ *   [{"t":500,"topic":"auto_mode","value":true},...]
+ * Always NUL-terminated and valid JSON when cap >= 3. Writes "[]" when empty.
+ * Returns 0 on full drain, -1 on invalid buffer (cap < 3), or -2 when the
+ * buffer could not fit all queued events (remaining events stay queued). */
+int ui_mock_emit_drain_json(char * buf, size_t cap, size_t * out_count, size_t * out_dropped);
 size_t ui_mock_emit_count(void);
 size_t ui_mock_emit_dropped(void);
 void ui_mock_emit_clear(void);

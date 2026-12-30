@@ -593,7 +593,7 @@ const TOOLS = [
           type: 'array',
           minItems: 1,
           items: { type: 'string', minLength: 1 },
-          description: '可选：独立传感器模拟进程命令数组（无 shell 启动；协议 lvglui-sim-v1），生成 trace 后在预览窗实时回放。',
+          description: '可选：独立传感器模拟进程命令数组（无 shell 启动；协议 lvglui-sim-v1）。通过后台桥接启用实时双向闭环：窗口内点按钮/拖滑块触发的 ui_mock_emit_* 会实时发给脚本计算并推回屏幕，Ctrl+R 可热重启脚本；脚本异常时窗口保留错误态等待修复后 Ctrl+R 恢复。',
         },
         simDurationMs: {
           type: 'integer',
