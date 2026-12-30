@@ -16,7 +16,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 
-import { stopPreview, previewPidPath } from '../../core/preview.mjs';
+import { stopPreview, previewPidPath, waitForHandshake } from '../../core/preview.mjs';
+import { parseArgs, validationProblem } from '../../cli/lvglui.mjs';
+import { callTool } from '../../cli/lvglui-mcp.mjs';
 
 const TOOL_DIR = path.resolve(import.meta.dirname, '../..');
 const BRIDGE_SCRIPT = path.join(TOOL_DIR, 'core', 'preview-sim-bridge.mjs');
@@ -404,4 +406,213 @@ test('M30a stopPreview cleanly stops both pid and bridgePid (and keeps invalid-p
     process.kill = origKill;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('M30b P0-2: restart preempts stalled in-flight step immediately and echoes gen cleanly', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-bridge-preempt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const stallFlag = path.join(dir, 'stall.flag');
+  fs.writeFileSync(stallFlag, 'stall', 'utf8');
+  const simFile = path.join(dir, 'sim_stall.mjs');
+  fs.writeFileSync(simFile, `
+import fs from 'node:fs';
+const { send, wait } = await import(process.env.LVGLUI_SDK_NODE_URL);
+send({ temp: 25, pid: process.pid });
+while (await wait(200)) {
+  if (fs.existsSync(${JSON.stringify(stallFlag)})) {
+    // Deliberately stall longer than any fast preemption check.
+    await new Promise((r) => setTimeout(r, 10000));
+  }
+  send({ temp: 99, pid: process.pid });
+}
+`, 'utf8');
+
+  const mockFile = writeMockPreview(dir, 'mock_preempt.mjs', `
+import fs from 'node:fs';
+`.replace("import fs from 'node:fs';", '') + `
+const t0 = Date.now();
+sendReq({ req: 'ready', gen: 1 });
+const init1 = await nextCmd();
+sendReq({ req: 'step', gen: 1, t: 200, dt: 200, events: [] });
+await new Promise((r) => setTimeout(r, 80));
+fs.rmSync(${JSON.stringify(stallFlag)}, { force: true });
+const restartAt = Date.now() - t0;
+sendReq({ req: 'restart', gen: 2 });
+const afterRestart = await nextCmd();
+const replyAt = Date.now() - t0;
+sendReq({ req: 'step', gen: 2, t: 200, dt: 200, events: [] });
+const s2 = await nextCmd();
+finish({ init1, afterRestart, s2, waitMs: replyAt - restartAt });
+`);
+
+  const { result } = await runBridgeScenario(t, {
+    mockFile,
+    simCommand: [process.execPath, simFile],
+    simDurationMs: 1000,
+    simTimeoutMs: 5000,
+  });
+
+  assert.equal(result.init1.cmd, 'init');
+  assert.equal(result.init1.gen, 1);
+  assert.equal(result.afterRestart.cmd, 'init', 'must preempt stalled step without emitting stale sim_error');
+  assert.equal(result.afterRestart.gen, 2);
+  assert.ok(result.waitMs < 2000, `restart preemption took too long: ${result.waitMs}ms (timeout is 5000ms)`);
+  assert.notEqual(result.init1.set.pid, result.afterRestart.set.pid);
+  assert.equal(result.s2.cmd, 'step');
+  assert.equal(result.s2.gen, 2);
+  assert.equal(result.s2.set.temp, 99);
+  assert.equal(await waitForExit(result.init1.set.pid), true);
+  assert.equal(await waitForExit(result.afterRestart.set.pid), true);
+});
+
+test('M30b P0-3: active mode multi-at + done and at + wait deliver every event without loss or timeout', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-bridge-at-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Case A: t=0, at:200, at:400, done
+  const simMultiAt = path.join(dir, 'sim_multi_at.mjs');
+  fs.writeFileSync(simMultiAt, `
+process.stdout.write(JSON.stringify({ set: { temp: 20 } }) + '\\n');
+process.stdout.write(JSON.stringify({ at: 200, set: { temp: 30 } }) + '\\n');
+process.stdout.write(JSON.stringify({ at: 400, set: { temp: 35 } }) + '\\n');
+process.stdout.write(JSON.stringify({ done: true }) + '\\n');
+`, 'utf8');
+
+  const mockMultiAt = writeMockPreview(dir, 'mock_multi_at.mjs', `
+sendReq({ req: 'ready', gen: 1 });
+const init = await nextCmd();
+sendReq({ req: 'step', gen: 1, t: 100, dt: 100, events: [] });
+const s100 = await nextCmd();
+sendReq({ req: 'step', gen: 1, t: 200, dt: 100, events: [] });
+const s200 = await nextCmd();
+sendReq({ req: 'step', gen: 1, t: 400, dt: 200, events: [] });
+const s400 = await nextCmd();
+finish({ init, s100, s200, s400 });
+`);
+
+  const rA = await runBridgeScenario(t, {
+    mockFile: mockMultiAt,
+    simCommand: [process.execPath, simMultiAt],
+    simDurationMs: 1000,
+    simTimeoutMs: 2000,
+  });
+
+  assert.equal(rA.result.init.set.temp, 20);
+  assert.equal(rA.result.s100.set, undefined);
+  assert.equal(rA.result.s100.done, false);
+  assert.equal(rA.result.s200.set.temp, 30);
+  assert.equal(rA.result.s200.done, false);
+  assert.equal(rA.result.s400.set.temp, 35);
+  assert.equal(rA.result.s400.done, true);
+
+  // Case B: at:200 followed immediately by wait:200
+  const simAtWait = path.join(dir, 'sim_at_wait.mjs');
+  fs.writeFileSync(simAtWait, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+process.stdout.write(JSON.stringify({ at: 200, set: { temp: 30 } }) + '\\n');
+process.stdout.write(JSON.stringify({ wait: 200 }) + '\\n');
+rl.once('line', () => {
+  process.stdout.write(JSON.stringify({ set: { temp: 44 }, done: true }) + '\\n');
+  rl.close();
+});
+`, 'utf8');
+
+  const mockAtWait = writeMockPreview(dir, 'mock_at_wait.mjs', `
+sendReq({ req: 'ready', gen: 1 });
+const init = await nextCmd();
+sendReq({ req: 'step', gen: 1, t: 200, dt: 200, events: [] });
+const s200 = await nextCmd();
+sendReq({ req: 'step', gen: 1, t: 400, dt: 200, events: [] });
+const s400 = await nextCmd();
+finish({ init, s200, s400 });
+`);
+
+  const rB = await runBridgeScenario(t, {
+    mockFile: mockAtWait,
+    simCommand: [process.execPath, simAtWait],
+    simDurationMs: 1000,
+    simTimeoutMs: 2000,
+  });
+
+  assert.equal(rB.result.init.cmd, 'init');
+  assert.equal(rB.result.s200.cmd, 'step');
+  assert.equal(rB.result.s200.set.temp, 30);
+  assert.equal(rB.result.s200.done, false);
+  assert.equal(rB.result.s400.cmd, 'step');
+  assert.equal(rB.result.s400.set.temp, 44);
+  assert.equal(rB.result.s400.done, true);
+});
+
+test('M30b P1-3/P1-4: instant preview exit reports ok:false, config deleted immediately, waitForHandshake fails fast on dead bridge', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvglui-bridge-hs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const exitMock = path.join(dir, 'exit_fast.mjs');
+  fs.writeFileSync(exitMock, 'process.exit(2);\n', 'utf8');
+
+  const configPath = path.join(os.tmpdir(), `lvglui-preview-bridge-${process.pid}-${Math.random().toString(16).slice(2, 14)}.json`);
+  const handshakePath = path.join(os.tmpdir(), `lvglui-preview-bridge-${process.pid}-${Math.random().toString(16).slice(2, 14)}.json`);
+  t.after(() => {
+    fs.rmSync(configPath, { force: true });
+    fs.rmSync(handshakePath, { force: true });
+  });
+
+  fs.writeFileSync(configPath, JSON.stringify({
+    previewExe: process.execPath,
+    previewArgs: [exitMock],
+    previewCwd: dir,
+    simCommand: [process.execPath, '-e', 'process.exit(0)'],
+    simDurationMs: 500,
+    tickMs: 33,
+    simTimeoutMs: 2000,
+    handshakePath,
+    configPath,
+  }), 'utf8');
+
+  const bridge = spawn(process.execPath, [BRIDGE_SCRIPT, '--config', configPath], {
+    cwd: dir,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+
+  const code = await new Promise((resolve) => bridge.on('close', (c) => resolve(c)));
+  assert.equal(code, 2);
+  const hs = JSON.parse(fs.readFileSync(handshakePath, 'utf8'));
+  assert.equal(hs.ok, false);
+  assert.equal(hs.stage, 'spawn');
+  assert.match(hs.message, /exited before ready/);
+  assert.equal(fs.existsSync(configPath), false, 'one-shot config file must be removed immediately after parse');
+
+  // Verify waitForHandshake fails immediately when bridgePid is dead (does not wait 10s).
+  const missingHs = path.join(os.tmpdir(), `lvglui-preview-bridge-${process.pid}-missing-${Date.now()}.json`);
+  const tStart = Date.now();
+  const deadRes = await waitForHandshake(missingHs, { bridgePid: bridge.pid, timeoutMs: 10000 });
+  const elapsed = Date.now() - tStart;
+  assert.equal(deadRes?.ok, false);
+  assert.ok(elapsed < 1000, `waitForHandshake took ${elapsed}ms instead of failing fast`);
+});
+
+test('M30b P1-6: CLI and MCP preview --seed / stop / simCommand gating', async () => {
+  const pStopSeed = parseArgs(['preview', '--stop', '--seed', '42']);
+  assert.match(validationProblem(pStopSeed.command, pStopSeed.flags, pStopSeed.positionals), /--stop.*--seed/);
+
+  const pNoSimSeed = parseArgs(['preview', '--seed', '42']);
+  assert.match(validationProblem(pNoSimSeed.command, pNoSimSeed.flags, pNoSimSeed.positionals), /--sim/);
+
+  const pOkSeed = parseArgs(['preview', '--sim', 'node sim.mjs', '--seed', '42']);
+  assert.equal(validationProblem(pOkSeed.command, pOkSeed.flags, pOkSeed.positionals), null);
+
+  const rStopSeed = await callTool('preview_ui', { stop: true, seed: 42 });
+  assert.equal(rStopSeed.isError, true);
+  assert.match(rStopSeed.content[0].text, /seed/);
+
+  const rNoSimSeed = await callTool('preview_ui', { seed: 42 });
+  assert.equal(rNoSimSeed.isError, true);
+  assert.match(rNoSimSeed.content[0].text, /simCommand/);
+
+  const rBadSeed = await callTool('preview_ui', { simCommand: ['node', 'sim.mjs'], seed: -1 });
+  assert.equal(rBadSeed.isError, true);
+  assert.match(rBadSeed.content[0].text, /seed/);
 });

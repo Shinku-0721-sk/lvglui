@@ -693,15 +693,39 @@ function ensurePreviewBinaries(ctx, toolchain, platform, args) {
   return { ok: true, exe, dll, error: null };
 }
 
-async function waitForHandshake(handshakePath, timeoutMs = BRIDGE_HANDSHAKE_TIMEOUT_MS) {
+function readHandshakeFile(handshakePath) {
+  try {
+    const raw = fs.readFileSync(handshakePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (isPlainObject(parsed) && typeof parsed.ok === 'boolean') return parsed;
+  } catch {
+    // Handshake file not ready yet.
+  }
+  return null;
+}
+
+export async function waitForHandshake(handshakePath, timeoutOrOpts = BRIDGE_HANDSHAKE_TIMEOUT_MS) {
+  const opts = isPlainObject(timeoutOrOpts)
+    ? timeoutOrOpts
+    : { timeoutMs: timeoutOrOpts };
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? opts.timeoutMs
+    : BRIDGE_HANDSHAKE_TIMEOUT_MS;
+  const bridgePid = Number.isInteger(opts.bridgePid) && opts.bridgePid > 0
+    ? opts.bridgePid
+    : null;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const raw = fs.readFileSync(handshakePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (isPlainObject(parsed) && typeof parsed.ok === 'boolean') return parsed;
-    } catch {
-      // Handshake file not ready yet.
+    const parsed = readHandshakeFile(handshakePath);
+    if (parsed) return parsed;
+    if (bridgePid !== null && !isPidAlive(bridgePid)) {
+      const lastTry = readHandshakeFile(handshakePath);
+      if (lastTry) return lastTry;
+      return {
+        ok: false,
+        stage: 'spawn',
+        message: 'preview sim bridge exited before writing handshake',
+      };
     }
     await new Promise((r) => setTimeout(r, BRIDGE_HANDSHAKE_POLL_MS));
   }
@@ -841,14 +865,16 @@ export async function previewProjectAsync(ctx, options = {}) {
   const isCustomStubSpawn = typeof opts.spawn === 'function';
   if (!isCustomStubSpawn) {
     try {
-      const hs = await waitForHandshake(handshakePath);
+      const hs = await waitForHandshake(handshakePath, {
+        bridgePid: bridgeChild.pid,
+        timeoutMs: BRIDGE_HANDSHAKE_TIMEOUT_MS,
+      });
       if (!hs) {
-        try { process.kill(bridgeChild.pid, 'SIGTERM'); } catch { /* ignore */ }
-        removeManagedBridgeFile(configPath);
+        stopSinglePid(bridgeChild.pid, platform);
         return failure('spawn', 'preview sim bridge handshake timed out', args);
       }
       if (!hs.ok) {
-        removeManagedBridgeFile(configPath);
+        stopSinglePid(bridgeChild.pid, platform);
         return failure(hs.stage || 'spawn', hs.message || 'preview sim bridge failed to start preview.exe', args);
       }
       if (Number.isInteger(hs.previewPid) && hs.previewPid > 0) {
@@ -856,17 +882,24 @@ export async function previewProjectAsync(ctx, options = {}) {
       }
     } finally {
       removeManagedBridgeFile(handshakePath);
+      removeManagedBridgeFile(configPath);
     }
   } else {
     removeManagedBridgeFile(handshakePath);
     removeManagedBridgeFile(configPath);
   }
 
+  let warning = null;
   const pidFile = previewPidPath(ctx);
   try {
     const prev = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
     if (prev?.simTraceFile && !isPidAlive(prev.pid)) {
       removeManagedSimTraceFile(prev.simTraceFile);
+    }
+    if (Number.isInteger(prev?.bridgePid) && prev.bridgePid > 0 && prev.bridgePid !== bridgeChild.pid && isPidAlive(prev.bridgePid)) {
+      warning = `previous live preview bridge (bridgePid=${prev.bridgePid}, pid=${prev.pid ?? '?'}) is still running; preview.pid now tracks the new instance`;
+    } else if (prev?.simMode === 'live' && Number.isInteger(prev?.pid) && prev.pid > 0 && prev.pid !== previewPid && isPidAlive(prev.pid)) {
+      warning = `previous live preview window (pid=${prev.pid}) is still running; preview.pid now tracks the new instance`;
     }
   } catch {
     // No previous pid file or malformed JSON.
@@ -892,6 +925,7 @@ export async function previewProjectAsync(ctx, options = {}) {
     simMode: 'live',
     args,
     error: null,
+    ...(warning ? { warning } : {}),
   };
 }
 

@@ -833,6 +833,16 @@ int ui_mock_has(const char * key)
     return lvglui_mock_has(key);
 }
 
+int ui_mock_has_key_silent(const char * key)
+{
+    return find_entry(key) != NULL ? 1 : 0;
+}
+
+int ui_mock_entry_count(void)
+{
+    return s_count;
+}
+
 int64_t ui_mock_get_int(const char * key, int64_t fallback)
 {
     cov_set_add(&s_accessed_keys, key);

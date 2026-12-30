@@ -154,6 +154,7 @@ export async function runPreviewSimBridge(config = {}) {
     let sessionGen = 0;
 
     // Active session state (reset on every ready / restart).
+    let clientGen = null;
     let mode = 'active';
     let firstLineChecked = false;
     let tickInterval = tickMs;
@@ -171,9 +172,9 @@ export async function runPreviewSimBridge(config = {}) {
     let simEnding = false;
     let pendingSet = null;
     let pendingPush = [];
-    let heldActiveMsg = null;
     let bufferedEvents = [];
     let batchWaiter = null;
+    let atWaiter = null;
     let lineChain = Promise.resolve();
     let reqChain = Promise.resolve();
 
@@ -198,6 +199,11 @@ export async function runPreviewSimBridge(config = {}) {
       simReader = null;
       const child = simChild;
       simChild = null;
+      if (atWaiter) {
+        const aw = atWaiter;
+        atWaiter = null;
+        aw.reject(new Error('sim session reset'));
+      }
       if (batchWaiter) {
         const w = batchWaiter;
         batchWaiter = null;
@@ -210,9 +216,10 @@ export async function runPreviewSimBridge(config = {}) {
       }
     };
 
-    const sendToPreview = (obj) => {
-      if (exiting || !previewChild) return false;
-      return writeJsonLine(previewChild.stdin, obj);
+    const sendToPreview = (gen, obj) => {
+      if (exiting || !previewChild || gen !== sessionGen) return false;
+      const payload = clientGen !== null ? { ...obj, gen: clientGen } : obj;
+      return writeJsonLine(previewChild.stdin, payload);
     };
 
     const reportSimError = (gen, message) => {
@@ -223,7 +230,7 @@ export async function runPreviewSimBridge(config = {}) {
         ? `${message} | ${simStderrTail.trim().slice(-400)}`
         : message;
       teardownSim();
-      sendToPreview({ cmd: 'sim_error', message: fullMsg });
+      sendToPreview(gen, { cmd: 'sim_error', message: fullMsg });
     };
 
     const finishBridge = (exitCode, { killPreview = false } = {}) => {
@@ -315,7 +322,30 @@ export async function runPreviewSimBridge(config = {}) {
       return evs;
     };
 
-    const processActiveMessage = (gen, msg) => {
+    const waitForCurT = (gen, targetT) => new Promise((res, rej) => {
+      if (exiting || gen !== sessionGen || simErrored) {
+        rej(new Error('sim session superseded'));
+        return;
+      }
+      if (curT >= targetT) {
+        res();
+        return;
+      }
+      atWaiter = { targetT, resolve: res, reject: rej };
+    });
+
+    const wakeAtWaiterIfDue = (gen) => {
+      if (exiting || gen !== sessionGen || !atWaiter) return false;
+      if (curT >= atWaiter.targetT) {
+        const aw = atWaiter;
+        atWaiter = null;
+        aw.resolve();
+        return true;
+      }
+      return false;
+    };
+
+    const processActiveMessage = async (gen, msg) => {
       for (const k of Object.keys(msg)) {
         if (k !== 'at' && k !== 'set' && k !== 'push' && k !== 'wait' && k !== 'done') {
           throw new Error(`未知字段: ${JSON.stringify(k)}`);
@@ -333,11 +363,19 @@ export async function runPreviewSimBridge(config = {}) {
           const p = pendingPush.length > 0 ? pendingPush : null;
           pendingSet = null;
           pendingPush = [];
-          heldActiveMsg = msg;
           wakeAtT = msg.at;
           simBlockedOnHost = false;
+          // Flush accumulated ops for current curT before applying async
+          // backpressure on sim stdout until host advances curT >= msg.at.
           resolveBatch(gen, { set: s, push: p, done: false });
-          return;
+          try { simChild?.stdout?.pause(); } catch { /* ignore */ }
+          try {
+            await waitForCurT(gen, msg.at);
+          } catch {
+            return;
+          }
+          if (exiting || gen !== sessionGen || simErrored) return;
+          try { simChild?.stdout?.resume(); } catch { /* ignore */ }
         }
       }
       if (msg.set !== undefined) {
@@ -383,7 +421,7 @@ export async function runPreviewSimBridge(config = {}) {
       }
     };
 
-    const handleSimLine = (gen, rawLine) => {
+    const handleSimLine = async (gen, rawLine) => {
       if (exiting || gen !== sessionGen || simErrored) return;
       lineNo++;
       const trimmed = rawLine.trim();
@@ -451,12 +489,13 @@ export async function runPreviewSimBridge(config = {}) {
         return;
       }
 
-      processActiveMessage(gen, msg);
+      await processActiveMessage(gen, msg);
     };
 
-    const startSimSession = async () => {
+    const startSimSession = async (nextClientGen = null) => {
       teardownSim();
       const gen = ++sessionGen;
+      clientGen = nextClientGen;
       mode = 'active';
       firstLineChecked = false;
       tickInterval = tickMs;
@@ -475,7 +514,6 @@ export async function runPreviewSimBridge(config = {}) {
       simStderrTail = '';
       pendingSet = null;
       pendingPush = [];
-      heldActiveMsg = null;
       bufferedEvents = [];
       lineChain = Promise.resolve();
 
@@ -521,23 +559,27 @@ export async function runPreviewSimBridge(config = {}) {
           }
           return;
         }
-        // Clean exit (code 0): flush any remaining pending data as done.
-        const s = pendingSet;
-        const p = pendingPush.length > 0 ? pendingPush : null;
-        pendingSet = null;
-        pendingPush = [];
-        simDone = true;
-        if (batchWaiter) {
-          resolveBatch(gen, { set: s, push: p, done: true });
-        }
+        // Drain pending stdout line microtasks before consuming pendingSet/pendingPush.
+        void lineChain.finally(() => {
+          if (exiting || gen !== sessionGen || simErrored) return;
+          if (atWaiter) return;
+          const s = pendingSet;
+          const p = pendingPush.length > 0 ? pendingPush : null;
+          pendingSet = null;
+          pendingPush = [];
+          simDone = true;
+          if (batchWaiter) {
+            resolveBatch(gen, { set: s, push: p, done: true });
+          }
+        });
       });
       simReader = attachLineReader(child.stdout, {
         maxLineBytes: MAX_SIM_LINE_BYTES,
         onLine: (line) => {
-          lineChain = lineChain.then(() => {
+          lineChain = lineChain.then(async () => {
             if (exiting || gen !== sessionGen || simErrored) return;
             try {
-              handleSimLine(gen, line);
+              await handleSimLine(gen, line);
             } catch (e) {
               reportSimError(gen, e.message);
             }
@@ -558,7 +600,7 @@ export async function runPreviewSimBridge(config = {}) {
       if (exiting || gen !== sessionGen || simErrored) return;
       simInited = true;
       if (initBatch.done) simDone = true;
-      sendToPreview({
+      sendToPreview(gen, {
         cmd: 'init',
         durationMs,
         ...buildPayloadFields(initBatch.set, initBatch.push),
@@ -566,9 +608,9 @@ export async function runPreviewSimBridge(config = {}) {
       });
     };
 
-    const handleStepReq = async (req) => {
-      const gen = sessionGen;
-      if (exiting || simErrored || !simInited) return;
+    const handleStepReq = async (gen, req) => {
+      if (exiting || gen !== sessionGen || simErrored || !simInited) return;
+      if (req.gen !== undefined && clientGen !== null && req.gen !== clientGen) return;
       const rawT = Number.isSafeInteger(req.t) && req.t >= 0 ? req.t : curT;
       const stepT = Math.min(durationMs, Math.max(curT, rawT));
       const hostDone = stepT >= durationMs;
@@ -588,15 +630,15 @@ export async function runPreviewSimBridge(config = {}) {
 
       if (simDone) {
         curT = stepT;
-        sendToPreview({ cmd: 'step', t: stepT, done: true });
+        sendToPreview(gen, { cmd: 'step', t: stepT, done: true });
         return;
       }
 
       // Hold between script wake-up intervals so preview stays smooth at 60fps
-      // while honoring script `wait(ms)` / `runTick({ interval })`.
+      // while honoring script `wait(ms)` / `at` / `runTick({ interval })`.
       if (stepT < wakeAtT && !hostDone) {
         curT = stepT;
-        sendToPreview({ cmd: 'step', t: stepT, done: false });
+        sendToPreview(gen, { cmd: 'step', t: stepT, done: false });
         return;
       }
 
@@ -614,24 +656,14 @@ export async function runPreviewSimBridge(config = {}) {
           batchWaiter = null;
           batchPromise.catch(() => {});
           if (simClosed && !simErrored && simDone) {
-            sendToPreview({ cmd: 'step', t: stepT, done: true });
+            sendToPreview(gen, { cmd: 'step', t: stepT, done: true });
           } else {
             reportSimError(gen, '无法向模拟进程发送 tick 指令（管道已关闭）');
           }
           return;
         }
-      } else if (heldActiveMsg) {
-        const msg = heldActiveMsg;
-        heldActiveMsg = null;
-        try {
-          processActiveMessage(gen, msg);
-        } catch (e) {
-          clearStepTimer();
-          batchWaiter = null;
-          batchPromise.catch(() => {});
-          reportSimError(gen, e.message);
-          return;
-        }
+      } else if (atWaiter) {
+        wakeAtWaiterIfDue(gen);
       } else if (simBlockedOnHost) {
         const evs = consumeBufferedEvents();
         simBlockedOnHost = false;
@@ -640,12 +672,23 @@ export async function runPreviewSimBridge(config = {}) {
           batchWaiter = null;
           batchPromise.catch(() => {});
           if (simClosed && !simErrored && simDone) {
-            sendToPreview({ cmd: 'step', t: stepT, done: true });
+            sendToPreview(gen, { cmd: 'step', t: stepT, done: true });
           } else {
             reportSimError(gen, '无法向模拟进程发送 ack 指令（管道已关闭）');
           }
           return;
         }
+      } else if (simClosed && !simErrored) {
+        clearStepTimer();
+        batchWaiter = null;
+        batchPromise.catch(() => {});
+        const s = pendingSet;
+        const p = pendingPush.length > 0 ? pendingPush : null;
+        pendingSet = null;
+        pendingPush = [];
+        simDone = true;
+        sendToPreview(gen, { cmd: 'step', t: stepT, done: true, ...buildPayloadFields(s, p) });
+        return;
       }
 
       let batch;
@@ -663,11 +706,31 @@ export async function runPreviewSimBridge(config = {}) {
         simDone = true;
         beginSimGracefulEnd(gen);
       }
-      sendToPreview({
+      sendToPreview(gen, {
         cmd: 'step',
         t: stepT,
         done,
         ...buildPayloadFields(batch.set, batch.push),
+      });
+    };
+
+    let handshakeWritten = false;
+    const emitHandshakeOk = () => {
+      if (handshakeWritten || !previewChild || !Number.isInteger(previewChild.pid) || previewChild.pid <= 0) return;
+      handshakeWritten = true;
+      writeHandshakeAtomic(handshakePath, {
+        ok: true,
+        previewPid: previewChild.pid,
+        bridgePid: process.pid,
+      });
+    };
+    const emitHandshakeFail = (message) => {
+      if (handshakeWritten) return;
+      handshakeWritten = true;
+      writeHandshakeAtomic(handshakePath, {
+        ok: false,
+        stage: 'spawn',
+        message,
       });
     };
 
@@ -681,16 +744,26 @@ export async function runPreviewSimBridge(config = {}) {
         return;
       }
       if (!isPlainObject(req) || typeof req.req !== 'string') return;
-      reqChain = reqChain.then(async () => {
-        if (exiting) return;
-        if (req.req === 'ready' || req.req === 'restart') {
-          await startSimSession();
-        } else if (req.req === 'step') {
-          await handleStepReq(req);
-        }
-      }).catch((e) => {
-        reportSimError(sessionGen, `桥接内部错误: ${e.message}`);
-      });
+      if (req.req === 'ready' || req.req === 'restart') {
+        if (req.req === 'ready') emitHandshakeOk();
+        const nextClientGen = Number.isSafeInteger(req.gen) && req.gen >= 0 ? req.gen : null;
+        // Preempt any stalled in-flight step immediately instead of queueing behind reqChain.
+        teardownSim();
+        const restartPromise = startSimSession(nextClientGen).catch((e) => {
+          reportSimError(sessionGen, `桥接内部错误: ${e.message}`);
+        });
+        reqChain = restartPromise;
+        return;
+      }
+      if (req.req === 'step') {
+        const genSnap = sessionGen;
+        reqChain = reqChain.then(async () => {
+          if (exiting || genSnap !== sessionGen) return;
+          await handleStepReq(genSnap, req);
+        }).catch((e) => {
+          if (genSnap === sessionGen) reportSimError(sessionGen, `桥接内部错误: ${e.message}`);
+        });
+      }
     };
 
     let spawned;
@@ -702,48 +775,31 @@ export async function runPreviewSimBridge(config = {}) {
         windowsHide: false,
       });
     } catch (e) {
-      writeHandshakeAtomic(handshakePath, {
-        ok: false,
-        stage: 'spawn',
-        message: `cannot start ${config.previewExe}: ${e.message}`,
-      });
+      emitHandshakeFail(`cannot start ${config.previewExe}: ${e.message}`);
       finishBridge(1, { killPreview: false });
       return;
     }
 
     previewChild = spawned;
-    let handshakeWritten = false;
-    const emitHandshakeOk = () => {
-      if (handshakeWritten || !Number.isInteger(spawned.pid) || spawned.pid <= 0) return;
-      handshakeWritten = true;
-      writeHandshakeAtomic(handshakePath, {
-        ok: true,
-        previewPid: spawned.pid,
-        bridgePid: process.pid,
-      });
-    };
 
     spawned.stdin.on('error', () => { /* preview exited */ });
     spawned.stdout.on('error', () => { /* preview exited */ });
     spawned.on('error', (err) => {
-      if (!handshakeWritten) {
-        handshakeWritten = true;
-        writeHandshakeAtomic(handshakePath, {
-          ok: false,
-          stage: 'spawn',
-          message: `cannot start ${config.previewExe}: ${err.message}`,
-        });
-      }
+      emitHandshakeFail(`cannot start ${config.previewExe}: ${err.message}`);
       finishBridge(1, { killPreview: false });
     });
-    spawned.on('close', () => {
+    spawned.on('close', (code, signal) => {
+      if (!handshakeWritten) {
+        emitHandshakeFail(`preview.exe exited before ready (code=${code}, signal=${signal})`);
+        finishBridge(code === 0 ? 1 : (code ?? 1), { killPreview: false });
+        return;
+      }
       finishBridge(0, { killPreview: false });
     });
     spawned.stdout.on('end', () => {
+      if (!handshakeWritten) return;
       finishBridge(0, { killPreview: false });
     });
-
-    emitHandshakeOk();
 
     previewReader = attachLineReader(spawned.stdout, {
       maxLineBytes: MAX_SHOT_LIVE_LINE_BYTES,
@@ -775,6 +831,9 @@ async function main() {
     removeManagedBridgeFile(configPath);
     process.exit(2);
   }
+  // Remove one-shot config immediately after parsing so Windows taskkill /F
+  // during `preview --stop` never leaks lvglui-preview-bridge-*.json files.
+  removeManagedBridgeFile(configPath);
   const { exitCode } = await runPreviewSimBridge({ ...config, configPath });
   process.exit(exitCode);
 }

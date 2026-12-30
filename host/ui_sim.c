@@ -422,6 +422,10 @@ static int sim_parse_push_arr(const char ** pp, sim_trace_t * out, char * err, s
             p++;
             sim_skip_ws(&p);
             if(strcmp(pk, "topic") == 0) {
+                if(has_topic) {
+                    snprintf(err, err_cap, "sim push duplicate field 'topic'");
+                    return -1;
+                }
                 if(sim_parse_string(&p, topic, UI_MOCK_TOPIC_MAX) != 0 || topic[0] == '\0') {
                     snprintf(err, err_cap, "sim push topic invalid or > %d bytes", UI_MOCK_TOPIC_MAX);
                     return -1;
@@ -429,6 +433,10 @@ static int sim_parse_push_arr(const char ** pp, sim_trace_t * out, char * err, s
                 has_topic = 1;
             }
             else if(strcmp(pk, "type") == 0) {
+                if(has_type) {
+                    snprintf(err, err_cap, "sim push duplicate field 'type'");
+                    return -1;
+                }
                 if(sim_parse_string(&p, type_str, sizeof(type_str) - 1u) != 0) {
                     snprintf(err, err_cap, "sim push invalid type");
                     return -1;
@@ -436,6 +444,10 @@ static int sim_parse_push_arr(const char ** pp, sim_trace_t * out, char * err, s
                 has_type = 1;
             }
             else if(strcmp(pk, "value") == 0) {
+                if(has_val) {
+                    snprintf(err, err_cap, "sim push duplicate field 'value'");
+                    return -1;
+                }
                 if(*p == '"') {
                     if(sim_parse_string(&p, val_s, UI_MOCK_MSG_STR_MAX) != 0) {
                         snprintf(err, err_cap, "sim push string value invalid or > %d bytes", UI_MOCK_MSG_STR_MAX);
@@ -1039,6 +1051,8 @@ int ui_sim_apply_live_json(const char * json_line)
         return 0;
     }
 
+    int has_set = 0;
+    int has_push = 0;
     for(;;) {
         char key[32];
         if(sim_parse_string(&p, key, sizeof(key) - 1u) != 0) {
@@ -1056,6 +1070,12 @@ int ui_sim_apply_live_json(const char * json_line)
         sim_skip_ws(&p);
 
         if(strcmp(key, "set") == 0) {
+            if(has_set) {
+                snprintf(err, sizeof(err), "live sim duplicate top-level field 'set'");
+                rc = -1;
+                goto fail;
+            }
+            has_set = 1;
             if(sim_parse_set_obj(&p, &tmp, err, sizeof(err)) != 0) {
                 rc = -2;
                 goto fail;
@@ -1067,6 +1087,12 @@ int ui_sim_apply_live_json(const char * json_line)
             }
         }
         else if(strcmp(key, "push") == 0) {
+            if(has_push) {
+                snprintf(err, sizeof(err), "live sim duplicate top-level field 'push'");
+                rc = -1;
+                goto fail;
+            }
+            has_push = 1;
             if(sim_parse_push_arr(&p, &tmp, err, sizeof(err)) != 0) {
                 rc = -3;
                 goto fail;
@@ -1103,6 +1129,37 @@ int ui_sim_apply_live_json(const char * json_line)
         snprintf(err, sizeof(err), "live sim trailing characters");
         rc = -1;
         goto fail;
+    }
+
+    /* Atomic preflight: reject table/queue overflow before mutating ui_mock. */
+    {
+        int new_keys = 0;
+        for(size_t i = 0u; i < tmp.op_count; i++) {
+            const sim_op_t * op = &tmp.ops[i];
+            if(op->kind != SIM_OP_SET) continue;
+            if(ui_mock_has_key_silent(op->key)) continue;
+            int seen = 0;
+            for(size_t j = 0u; j < i; j++) {
+                if(tmp.ops[j].kind == SIM_OP_SET && strcmp(tmp.ops[j].key, op->key) == 0) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if(!seen) new_keys++;
+        }
+        if(ui_mock_entry_count() + new_keys > UI_MOCK_MAX_ENTRIES) {
+            snprintf(err, sizeof(err), "live sim set would exceed %d entries (cur=%d new=%d)",
+                     UI_MOCK_MAX_ENTRIES, ui_mock_entry_count(), new_keys);
+            rc = -4;
+            goto fail;
+        }
+        if(tmp.push_ops > (size_t)UI_MOCK_QUEUE_CAP
+           || ui_mock_msg_count() + (int)tmp.push_ops > UI_MOCK_QUEUE_CAP) {
+            snprintf(err, sizeof(err), "live sim push would exceed queue capacity %d (cur=%d add=%zu)",
+                     UI_MOCK_QUEUE_CAP, ui_mock_msg_count(), tmp.push_ops);
+            rc = -4;
+            goto fail;
+        }
     }
 
     uint32_t cur_t = ui_tick_get();

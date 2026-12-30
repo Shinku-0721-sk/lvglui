@@ -1099,7 +1099,7 @@ int ui_resolve_target(const char * name, int dir, int percent, int is_drag_pct,
    换成 clib 或外部分配器时没有 monitor，返回 -1，让调用方别伪造数字。 */
 int ui_mem_info(char * buf, int cap)
 {
-    if(!buf || cap <= 0) return -1;
+    if(!s_attached || !buf || cap <= 0) return -1;
 #if defined(LV_USE_STDLIB_MALLOC) && defined(LV_STDLIB_BUILTIN)
 #if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
     lv_mem_monitor_t mon;

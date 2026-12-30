@@ -216,7 +216,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --height <n>      显示高度
   --shape <mode>    屏幕形状：rect（默认）或 round（圆屏遮罩与内切圆越界诊断）
   --frames <n>      渲染帧数（默认 12）
-  --seed <uint32>   render/preview 固定随机种子（默认 1，供 UI 内 rand() 与仿真确定性重放）
+  --seed <uint32>   render 固定随机种子（默认 1，供 UI 内 rand() 确定性重放）；preview 下需配合 --sim，仅作用于仿真进程 LVGLUI_SEED
   --out <dir>       渲染输出目录（默认 <project>/.lvglui/out）
   --no-build        渲染时跳过编译，直接复用已有 shot.exe
   --rebuild         强制重新编译（默认仅在源码/配置变化时做增量编译；--force-build 同义）
@@ -696,6 +696,9 @@ export function validationProblem(command, flags, positionals) {
   }
   if (flags.seed !== undefined) {
     if (command !== 'render' && command !== 'preview') return '--seed 只用于 render 或 preview';
+    if (command === 'preview' && flags.stop !== true && flags.sim === undefined) {
+      return '--seed 在 preview 下必须配合 --sim 使用';
+    }
     try {
       validateSeed(flags.seed);
     } catch (e) {
@@ -816,8 +819,9 @@ export function validationProblem(command, flags, positionals) {
   }
   if (flags.stop === true && (flags.sim !== undefined || flags.simDuration !== undefined
     || flags.simTimeout !== undefined || flags.tickMs !== undefined
-    || flags.simSpeed !== undefined || flags.simLoop !== undefined)) {
-    return '--stop 不能与 --sim / --sim-duration / --sim-timeout / --tick-ms / --sim-speed / --sim-loop 同时使用';
+    || flags.simSpeed !== undefined || flags.simLoop !== undefined
+    || flags.seed !== undefined)) {
+    return '--stop 不能与 --sim / --sim-duration / --sim-timeout / --tick-ms / --sim-speed / --sim-loop / --seed 同时使用';
   }
   if ((flags.rebuild !== undefined || flags.forceBuild !== undefined) && command !== 'render') {
     return '--rebuild 只用于 render';

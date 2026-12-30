@@ -94,6 +94,9 @@ const char * lvglui_mock_str(const char * key, const char * fallback);
 
 /* Typed query aliases for ui_port_stub.c. */
 int ui_mock_has(const char * key);
+/* Internal host-only helpers (not exported by ui.def; never touch coverage). */
+int ui_mock_has_key_silent(const char * key);
+int ui_mock_entry_count(void);
 int64_t ui_mock_get_int(const char * key, int64_t fallback);
 double ui_mock_get_double(const char * key, double fallback);
 int ui_mock_get_bool(const char * key, int fallback);

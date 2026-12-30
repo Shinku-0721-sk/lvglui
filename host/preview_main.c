@@ -54,6 +54,7 @@
 #define LIVE_REQ_PREFIX         "LVGLUI_PREVIEW_REQ "
 #define LIVE_MAX_LINE_BYTES     (4u * 1024u * 1024u)
 #define LIVE_EMIT_BUF_CAP       (256u * 1024u)
+#define LIVE_INBOX_CAP          32u
 
 static HWND    g_hwnd;
 static HMODULE g_dll;
@@ -155,11 +156,15 @@ static int              g_live_attached;
 static int              g_live_in_flight;
 static int              g_live_await_init;
 static int              g_live_eof;
-static int              g_live_stopping;
+static volatile LONG    g_live_stopping;
 static int              g_live_cs_init;
 static CRITICAL_SECTION g_live_cs;
 static HANDLE           g_live_thread;
-static char            *g_live_pending_line;
+static uint32_t         g_live_gen;
+static char            *g_live_inbox[LIVE_INBOX_CAP];
+static size_t           g_live_inbox_head;
+static size_t           g_live_inbox_tail;
+static size_t           g_live_inbox_count;
 static char            *g_live_emit_buf;
 static char             g_live_reader_err[256];
 static int              g_live_has_reader_err;
@@ -1007,19 +1012,57 @@ static void live_send_raw(const char *json)
     fflush(stdout);
 }
 
+static int live_ready_to_run(void)
+{
+    return (g_live_thread != NULL && p_sim_apply_live_json != NULL && p_mock_emit_drain_json != NULL) ? 1 : 0;
+}
+
+static void live_inbox_clear_locked(void)
+{
+    for(size_t i = 0u; i < g_live_inbox_count; ++i) {
+        size_t idx = (g_live_inbox_head + i) % LIVE_INBOX_CAP;
+        free(g_live_inbox[idx]);
+        g_live_inbox[idx] = NULL;
+    }
+    g_live_inbox_head = 0u;
+    g_live_inbox_tail = 0u;
+    g_live_inbox_count = 0u;
+}
+
+static char *live_inbox_pop_locked(void)
+{
+    if(g_live_inbox_count == 0u) return NULL;
+    char *line = g_live_inbox[g_live_inbox_head];
+    g_live_inbox[g_live_inbox_head] = NULL;
+    g_live_inbox_head = (g_live_inbox_head + 1u) % LIVE_INBOX_CAP;
+    g_live_inbox_count--;
+    return line;
+}
+
+static void live_next_gen(void)
+{
+    g_live_gen++;
+    if(g_live_gen == 0u) g_live_gen = 1u;
+}
+
 static void live_send_ready(void)
 {
+    char req[64];
+    live_next_gen();
     g_live_await_init = 1;
     g_live_in_flight = 1;
     g_sim_error = 0;
     g_sim_done = 0;
     g_sim_vt_ms = 0u;
     g_sim_accum_ms = 0.0;
-    live_send_raw("{\"req\":\"ready\"}");
+    snprintf(req, sizeof(req), "{\"req\":\"ready\",\"gen\":%u}", (unsigned)g_live_gen);
+    live_send_raw(req);
 }
 
 static void live_send_restart(void)
 {
+    char req[64];
+    live_next_gen();
     g_live_await_init = 1;
     g_live_in_flight = 1;
     g_sim_error = 0;
@@ -1029,13 +1072,13 @@ static void live_send_restart(void)
     g_sim_last_wall = GetTickCount64();
     if(g_live_cs_init) {
         EnterCriticalSection(&g_live_cs);
-        free(g_live_pending_line);
-        g_live_pending_line = NULL;
+        live_inbox_clear_locked();
         g_live_has_reader_err = 0;
         g_live_reader_err[0] = '\0';
         LeaveCriticalSection(&g_live_cs);
     }
-    live_send_raw("{\"req\":\"restart\"}");
+    snprintf(req, sizeof(req), "{\"req\":\"restart\",\"gen\":%u}", (unsigned)g_live_gen);
+    live_send_raw(req);
     if(g_hwnd) set_title(L"restarting sim...");
 }
 
@@ -1050,8 +1093,8 @@ static void live_send_step(uint32_t target_ms, uint32_t dt_ms)
             events_json = g_live_emit_buf;
         }
     }
-    fprintf(stdout, "\n" LIVE_REQ_PREFIX "{\"req\":\"step\",\"t\":%u,\"dt\":%u,\"events\":%s}\n",
-            (unsigned)target_ms, (unsigned)dt_ms, events_json);
+    fprintf(stdout, "\n" LIVE_REQ_PREFIX "{\"req\":\"step\",\"gen\":%u,\"t\":%u,\"dt\":%u,\"events\":%s}\n",
+            (unsigned)g_live_gen, (unsigned)target_ms, (unsigned)dt_ms, events_json);
     fflush(stdout);
     g_live_in_flight = 1;
 }
@@ -1063,8 +1106,15 @@ static void live_publish_line(const char *line, size_t len)
     if(len > 0u) memcpy(copy, line, len);
     copy[len] = '\0';
     EnterCriticalSection(&g_live_cs);
-    free(g_live_pending_line);
-    g_live_pending_line = copy;
+    if(g_live_inbox_count >= LIVE_INBOX_CAP) {
+        free(g_live_inbox[g_live_inbox_head]);
+        g_live_inbox[g_live_inbox_head] = NULL;
+        g_live_inbox_head = (g_live_inbox_head + 1u) % LIVE_INBOX_CAP;
+        g_live_inbox_count--;
+    }
+    g_live_inbox[g_live_inbox_tail] = copy;
+    g_live_inbox_tail = (g_live_inbox_tail + 1u) % LIVE_INBOX_CAP;
+    g_live_inbox_count++;
     LeaveCriticalSection(&g_live_cs);
 }
 
@@ -1088,7 +1138,7 @@ static DWORD WINAPI live_reader_thread(LPVOID param)
 
     for(;;) {
         DWORD nread = 0;
-        if(g_live_stopping) break;
+        if(InterlockedCompareExchange(&g_live_stopping, 0, 0) != 0) break;
         if(!ReadFile(h_in, chunk, (DWORD)sizeof(chunk), &nread, NULL) || nread == 0) {
             break;
         }
@@ -1139,7 +1189,7 @@ static DWORD WINAPI live_reader_thread(LPVOID param)
         }
     }
 
-    if(!discarding && len > 0u && !g_live_stopping) {
+    if(!discarding && len > 0u && InterlockedCompareExchange(&g_live_stopping, 0, 0) == 0) {
         while(len > 0u && line[len - 1u] == '\r') len--;
         if(len > 0u) live_publish_line(line, len);
     }
@@ -1164,35 +1214,50 @@ static int start_live_reader(void)
     }
     g_live_eof = 0;
     g_live_eof_handled = 0;
-    g_live_stopping = 0;
+    InterlockedExchange(&g_live_stopping, 0);
     g_live_thread = CreateThread(NULL, 0, live_reader_thread, NULL, 0, NULL);
     return g_live_thread ? 0 : -1;
 }
 
 static void stop_live_reader(void)
 {
+    int thread_exited = 1;
     if(g_live_thread) {
         typedef BOOL (WINAPI *cancel_sync_fn)(HANDLE);
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
         cancel_sync_fn p_cancel = k32
             ? (cancel_sync_fn)GetProcAddress(k32, "CancelSynchronousIo")
             : NULL;
-        g_live_stopping = 1;
-        if(p_cancel) p_cancel(g_live_thread);
-        WaitForSingleObject(g_live_thread, 500);
+        InterlockedExchange(&g_live_stopping, 1);
+        /* Close stdout first so the bridge sees EOF and closes our stdin pipe. */
+        fflush(stdout);
+        fclose(stdout);
+        thread_exited = 0;
+        for(int attempt = 0; attempt < 10; ++attempt) {
+            if(p_cancel) p_cancel(g_live_thread);
+            DWORD wr = WaitForSingleObject(g_live_thread, 50);
+            if(wr == WAIT_OBJECT_0) {
+                thread_exited = 1;
+                break;
+            }
+        }
         CloseHandle(g_live_thread);
         g_live_thread = NULL;
     }
-    if(g_live_cs_init) {
-        EnterCriticalSection(&g_live_cs);
-        free(g_live_pending_line);
-        g_live_pending_line = NULL;
-        LeaveCriticalSection(&g_live_cs);
-        DeleteCriticalSection(&g_live_cs);
-        g_live_cs_init = 0;
+    /* Only destroy the critical section and shared buffers after confirming
+     * the reader thread has exited; otherwise let process exit reclaim them
+     * to avoid EnterCriticalSection UAF. */
+    if(thread_exited) {
+        if(g_live_cs_init) {
+            EnterCriticalSection(&g_live_cs);
+            live_inbox_clear_locked();
+            LeaveCriticalSection(&g_live_cs);
+            DeleteCriticalSection(&g_live_cs);
+            g_live_cs_init = 0;
+        }
+        free(g_live_emit_buf);
+        g_live_emit_buf = NULL;
     }
-    free(g_live_emit_buf);
-    g_live_emit_buf = NULL;
 }
 
 /* Minimal JSON envelope parser for bridge commands:
@@ -1202,6 +1267,8 @@ static void stop_live_reader(void)
  */
 typedef struct {
     char cmd[24];
+    int has_gen;
+    uint32_t gen;
     int has_duration;
     uint32_t duration_ms;
     int has_t;
@@ -1340,6 +1407,10 @@ static int live_parse_cmd(const char *line, live_cmd_t *out, char **out_payload)
         if(strcmp(key, "cmd") == 0) {
             if(live_parse_str(&p, out->cmd, sizeof(out->cmd)) != 0) return -1;
         }
+        else if(strcmp(key, "gen") == 0) {
+            if(live_parse_u32(&p, &out->gen) != 0) return -1;
+            out->has_gen = 1;
+        }
         else if(strcmp(key, "durationMs") == 0) {
             if(live_parse_u32(&p, &out->duration_ms) != 0) return -1;
             out->has_duration = 1;
@@ -1397,6 +1468,20 @@ static int live_parse_cmd(const char *line, live_cmd_t *out, char **out_payload)
     payload[pos] = '\0';
     *out_payload = payload;
     return out->cmd[0] ? 0 : -1;
+}
+
+static void live_fallback_attach(void)
+{
+    if(g_live_attached || !g_dll || !p_attach) return;
+    if(g_mock_file_utf8[0] && p_mock_load) {
+        (void)p_mock_load(g_mock_file_utf8);
+    }
+    if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
+    if(p_attach(g_w, g_h) == 0) {
+        g_live_attached = 1;
+        if(p_tick) p_tick(0u);
+        if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+    }
 }
 
 /* ---- DLL lifecycle --------------------------------------------------- */
@@ -1677,18 +1762,21 @@ static int load_ui(void)
             g_mock_change_pending = 0;
             g_mock_init_failed = mock_init_ok ? 0 : 1;
             g_mock_init_retries = 0;
+            if(g_mock_init_failed) {
+                g_mock_pending_stamp = g_mock_stamp;
+                g_mock_change_tick = GetTickCount();
+            }
         }
         g_sim_active = 1;
         g_sim_paused = 0;
         g_sim_done = 0;
-        if(!live_has_exports) {
-            fprintf(stderr, "[host] ui.dll missing ui_sim_apply_live_json / ui_mock_emit_drain_json\n");
+        if(!live_has_exports || g_live_thread == NULL) {
+            fprintf(stderr, "[host] live sim unavailable (missing exports or reader thread)\n");
             g_sim_error = 1;
-            if(p_attach(g_w, g_h) == 0) {
-                g_live_attached = 1;
-                if(p_tick) p_tick(0u);
-            }
-            set_title(L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY");
+            g_live_await_init = 0;
+            g_live_in_flight = 0;
+            live_fallback_attach();
+            set_title(L"ready");
         }
         else if(initial) {
             live_send_ready();
@@ -2059,7 +2147,7 @@ static void finish_build(void)
     if(code == 0) {
         int loaded = load_ui();
         if(loaded == 0) {
-            set_title(L"ready");
+            if(!(g_sim_live && g_live_await_init)) set_title(L"ready");
             printf("[host] reloaded ok\n");
         }
         else if(loaded == -3) {
@@ -2109,6 +2197,13 @@ static void restart_sim(void)
 {
     if(g_sim_live) {
         if(!g_dll || !p_attach || !p_detach) return;
+        if(!live_ready_to_run()) {
+            g_sim_error = 1;
+            g_live_await_init = 0;
+            g_live_in_flight = 0;
+            set_title(L"ready");
+            return;
+        }
         release_pointer();
         release_inputs();
         if(g_live_attached) {
@@ -2197,127 +2292,158 @@ static int reload_sim(void)
 
 static void poll_live_inbox(void)
 {
-    char *line = NULL;
     int reader_err = 0;
     char reader_err_msg[256];
     int eof = 0;
 
     if(!g_sim_live || !g_live_cs_init) return;
-    EnterCriticalSection(&g_live_cs);
-    line = g_live_pending_line;
-    g_live_pending_line = NULL;
-    if(g_live_has_reader_err) {
-        reader_err = 1;
-        snprintf(reader_err_msg, sizeof(reader_err_msg), "%s", g_live_reader_err);
-        g_live_has_reader_err = 0;
-        g_live_reader_err[0] = '\0';
-    }
-    eof = g_live_eof;
-    LeaveCriticalSection(&g_live_cs);
 
-    if(reader_err) {
-        fprintf(stderr, "[host] %s\n", reader_err_msg);
-        g_sim_error = 1;
-        g_live_in_flight = 0;
-        g_live_await_init = 0;
-        update_sim_title(1);
-    }
+    for(size_t drained = 0u; drained < LIVE_INBOX_CAP; ++drained) {
+        char *line = NULL;
+        EnterCriticalSection(&g_live_cs);
+        line = live_inbox_pop_locked();
+        if(g_live_has_reader_err) {
+            reader_err = 1;
+            snprintf(reader_err_msg, sizeof(reader_err_msg), "%s", g_live_reader_err);
+            g_live_has_reader_err = 0;
+            g_live_reader_err[0] = '\0';
+        }
+        eof = g_live_eof;
+        LeaveCriticalSection(&g_live_cs);
 
-    if(line) {
+        if(reader_err) {
+            reader_err = 0;
+            fprintf(stderr, "[host] %s\n", reader_err_msg);
+            g_sim_error = 1;
+            g_live_in_flight = 0;
+            g_live_await_init = 0;
+            set_title(L"ready");
+        }
+
+        if(!line) break;
+
         live_cmd_t cmd;
         char *payload = NULL;
-        if(live_parse_cmd(line, &cmd, &payload) == 0) {
-            if(strcmp(cmd.cmd, "init") == 0) {
-                if(g_dll && p_attach && p_detach) {
-                    release_pointer();
-                    release_inputs();
-                    if(g_live_attached) {
-                        p_detach();
-                        g_live_attached = 0;
-                    }
-                    if(p_sim_clear) p_sim_clear();
-                    if(p_mock_clear) p_mock_clear();
-                    if(g_mock_file_utf8[0] && p_mock_load) {
-                        if(p_mock_load(g_mock_file_utf8) != 0) {
-                            fprintf(stderr, "[host] failed to load mock file %ls during live init\n", g_mock_file);
-                        }
-                    }
-                    if(p_sim_apply_live_json && payload && p_sim_apply_live_json(payload) != 0) {
-                        fprintf(stderr, "[host] ui_sim_apply_live_json failed on init\n");
-                        g_sim_error = 1;
-                    }
-                    else {
-                        g_sim_error = 0;
-                    }
-                    if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
-                    if(p_attach(g_w, g_h) == 0) {
-                        g_live_attached = 1;
-                        if(p_tick) p_tick(0u);
-                    }
-                    else {
-                        fprintf(stderr, "[host] ui_attach failed during live init\n");
-                        g_sim_error = 1;
-                    }
-                    if(cmd.has_duration) g_sim_duration_ms = cmd.duration_ms;
-                    g_sim_vt_ms = 0u;
-                    g_sim_accum_ms = 0.0;
-                    g_sim_last_wall = GetTickCount64();
-                    g_live_await_init = 0;
-                    g_live_in_flight = 0;
-                    g_sim_done = cmd.done ? 1 : 0;
-                    log_memory();
-                    if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
-                    set_title(g_sim_error ? L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY" : L"ready");
-                }
-            }
-            else if(strcmp(cmd.cmd, "step") == 0) {
-                if(!g_live_await_init && g_live_attached) {
-                    g_live_in_flight = 0;
-                    if(p_sim_apply_live_json && payload && p_sim_apply_live_json(payload) != 0) {
-                        fprintf(stderr, "[host] ui_sim_apply_live_json failed on step\n");
-                        g_sim_error = 1;
-                        update_sim_title(1);
-                    }
-                    else {
-                        uint32_t target = cmd.has_t ? cmd.t_ms : g_sim_vt_ms;
-                        uint32_t delta = target > g_sim_vt_ms ? target - g_sim_vt_ms : 0u;
-                        uint32_t step = (g_sim_tick_ms >= 1u) ? g_sim_tick_ms : 33u;
-                        int chunks = 0;
-                        while(delta > step && chunks < 64) {
-                            if(p_tick) p_tick(step);
-                            delta -= step;
-                            chunks++;
-                        }
-                        if(p_tick) p_tick(delta);
-                        g_sim_vt_ms = target;
-                        if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
-                        if(cmd.done) {
-                            if(g_sim_loop && g_sim_duration_ms > 0u) {
-                                free(payload);
-                                free(line);
-                                restart_sim();
-                                return;
-                            }
-                            g_sim_done = 1;
-                            update_sim_title(1);
-                        }
-                        else {
-                            update_sim_title(0);
-                        }
-                    }
-                }
-            }
-            else if(strcmp(cmd.cmd, "sim_error") == 0) {
-                fprintf(stderr, "[host] live sim error: %s\n", cmd.message[0] ? cmd.message : "unknown");
+        if(live_parse_cmd(line, &cmd, &payload) != 0) {
+            fprintf(stderr, "[host] malformed live bridge command\n");
+            g_sim_error = 1;
+            g_live_in_flight = 0;
+            g_live_await_init = 0;
+            set_title(L"ready");
+            free(payload);
+            free(line);
+            continue;
+        }
+
+        /* Discard stale responses belonging to an earlier ready/restart gen. */
+        if(!cmd.has_gen || cmd.gen != g_live_gen) {
+            free(payload);
+            free(line);
+            continue;
+        }
+
+        if(strcmp(cmd.cmd, "init") == 0) {
+            if(!g_dll || !p_attach || !p_detach || !live_ready_to_run()) {
                 g_sim_error = 1;
-                g_live_in_flight = 0;
                 g_live_await_init = 0;
-                if(!g_live_attached && g_dll && p_attach && p_attach(g_w, g_h) == 0) {
+                g_live_in_flight = 0;
+                live_fallback_attach();
+                set_title(L"ready");
+            }
+            else {
+                release_pointer();
+                release_inputs();
+                if(g_live_attached) {
+                    p_detach();
+                    g_live_attached = 0;
+                }
+                if(p_sim_clear) p_sim_clear();
+                if(p_mock_clear) p_mock_clear();
+                if(g_mock_file_utf8[0] && p_mock_load) {
+                    if(p_mock_load(g_mock_file_utf8) != 0) {
+                        fprintf(stderr, "[host] failed to load mock file %ls during live init\n", g_mock_file);
+                    }
+                }
+                if(payload && p_sim_apply_live_json(payload) != 0) {
+                    fprintf(stderr, "[host] ui_sim_apply_live_json failed on init\n");
+                    g_sim_error = 1;
+                }
+                else {
+                    g_sim_error = 0;
+                }
+                if(g_page_index >= 0 && p_set_page) p_set_page(g_page_index);
+                if(p_attach(g_w, g_h) == 0) {
                     g_live_attached = 1;
                     if(p_tick) p_tick(0u);
                 }
-                set_title(L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY");
+                else {
+                    fprintf(stderr, "[host] ui_attach failed during live init\n");
+                    g_sim_error = 1;
+                }
+                if(cmd.has_duration) g_sim_duration_ms = cmd.duration_ms;
+                g_sim_vt_ms = 0u;
+                g_sim_accum_ms = 0.0;
+                g_sim_last_wall = GetTickCount64();
+                g_live_await_init = 0;
+                g_live_in_flight = 0;
+                g_sim_done = cmd.done ? 1 : 0;
+                if(g_live_attached) log_memory();
+                if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+                set_title(L"ready");
             }
+        }
+        else if(strcmp(cmd.cmd, "step") == 0) {
+            if(!g_live_await_init && g_live_attached && live_ready_to_run()) {
+                uint32_t target = cmd.has_t ? cmd.t_ms : g_sim_vt_ms;
+                uint32_t delta;
+                uint32_t step = (g_sim_tick_ms >= 1u) ? g_sim_tick_ms : 33u;
+                int chunks = 0;
+                g_live_in_flight = 0;
+                /* Enforce monotonic virtual clock. */
+                if(target < g_sim_vt_ms) target = g_sim_vt_ms;
+                delta = target - g_sim_vt_ms;
+                /* Advance clock to target BEFORE applying target's set/push so
+                 * push timestamps match target and data is not exposed early. */
+                while(delta > step && chunks < 64) {
+                    if(p_tick) p_tick(step);
+                    delta -= step;
+                    chunks++;
+                }
+                if(delta > 0u) {
+                    if(p_tick) p_tick(delta);
+                }
+                g_sim_vt_ms = target;
+                if(payload && p_sim_apply_live_json(payload) != 0) {
+                    fprintf(stderr, "[host] ui_sim_apply_live_json failed on step\n");
+                    g_sim_error = 1;
+                    set_title(L"ready");
+                }
+                else {
+                    if(p_tick) p_tick(0u);
+                    if(g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+                    if(cmd.done) {
+                        if(g_sim_loop && g_sim_duration_ms > 0u) {
+                            free(payload);
+                            free(line);
+                            restart_sim();
+                            return;
+                        }
+                        g_sim_done = 1;
+                        update_sim_title(1);
+                    }
+                    else {
+                        update_sim_title(0);
+                    }
+                }
+            }
+        }
+        else if(strcmp(cmd.cmd, "sim_error") == 0) {
+            fprintf(stderr, "[host] live sim error: %s\n", cmd.message[0] ? cmd.message : "unknown");
+            g_sim_error = 1;
+            g_live_in_flight = 0;
+            g_live_await_init = 0;
+            live_fallback_attach();
+            set_title(L"ready");
         }
         free(payload);
         free(line);
@@ -2328,11 +2454,8 @@ static void poll_live_inbox(void)
         g_sim_error = 1;
         g_live_in_flight = 0;
         g_live_await_init = 0;
-        if(!g_live_attached && g_dll && p_attach && p_attach(g_w, g_h) == 0) {
-            g_live_attached = 1;
-            if(p_tick) p_tick(0u);
-        }
-        set_title(L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY");
+        live_fallback_attach();
+        set_title(L"ready");
     }
 }
 
@@ -2499,7 +2622,7 @@ static void poll_files(void)
             printf("[host] new ui.dll detected, reloading\n");
             loaded = load_ui();
             if(loaded == 0) {
-                set_title(L"ready");
+                if(!(g_sim_live && g_live_await_init)) set_title(L"ready");
                 printf("[host] reloaded ok\n");
             }
             else if(loaded == -3) {
@@ -2948,6 +3071,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 static const double k_speeds[] = { 0.25, 0.5, 1.0, 2.0, 5.0, 10.0 };
                 const int k_speed_count = (int)(sizeof(k_speeds) / sizeof(k_speeds[0]));
                 if(wp == 'P') {
+                    if(lp & 0x40000000) return 0;
                     if(g_sim_done) {
                         restart_sim();
                         g_sim_paused = 0;
@@ -2961,6 +3085,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if(wp == 'R') {
+                    if(lp & 0x40000000) return 0;
                     g_sim_paused = 0;
                     restart_sim();
                     return 0;
@@ -3000,6 +3125,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if(wp == VK_OEM_4) {
+                    if(lp & 0x40000000) return 0;
                     double next = g_sim_speed;
                     for(int i = k_speed_count - 1; i >= 0; --i) {
                         if(k_speeds[i] < g_sim_speed - 0.001) {
@@ -3013,6 +3139,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if(wp == VK_OEM_6) {
+                    if(lp & 0x40000000) return 0;
                     double next = g_sim_speed;
                     for(int i = 0; i < k_speed_count; ++i) {
                         if(k_speeds[i] > g_sim_speed + 0.001) {
@@ -3026,6 +3153,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if(wp == 'L') {
+                    if(lp & 0x40000000) return 0;
                     g_sim_loop = !g_sim_loop;
                     update_sim_title(1);
                     return 0;
@@ -3371,7 +3499,7 @@ int wmain(int argc, wchar_t **argv)
             if(load != -2) set_title(L"reload failed (see build.log)");
         }
         else {
-            set_title(g_sim_live ? (g_sim_error ? L"LVGLUI \u00b7 LIVE SIM ERR \u00b7 Ctrl+R RETRY" : L"connecting sim...") : L"ready");
+            set_title(g_sim_live ? (g_sim_error ? L"ready" : L"connecting sim...") : L"ready");
         }
     }
 

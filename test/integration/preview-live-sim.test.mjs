@@ -106,7 +106,7 @@ int main(void)
     if(ui_sim_apply_live_json("{\\"push\\":{\\"topic\\":\\"a\\",\\"value\\":1}}") >= 0) return 45;
     if(ui_sim_apply_live_json("{\\"push\\":[{\\"topic\\":\\"a\\",\\"type\\":\\"int\\",\\"value\\":1.5}]}") >= 0) return 46;
 
-    /* 7. MAX_MOCK_ENTRIES overflow returns -4 */
+    /* 7. MAX_MOCK_ENTRIES overflow returns -4 atomically (zero partial pollution) */
     ui_mock_clear();
     char big[4096];
     size_t pos = 0u;
@@ -120,6 +120,38 @@ int main(void)
         fprintf(stderr, "expected -4 on 129 keys, got %d (%s)\\n", over_rc, ui_sim_last_error());
         return 47;
     }
+
+    /* 7b. Table already at 127 keys -> inserting 2 new keys must fail -4 with ZERO pollution */
+    ui_mock_clear();
+    for(int i = 0; i < 127; i++) {
+        char kn[16];
+        snprintf(kn, sizeof(kn), "k%d", i);
+        if(ui_mock_set_int(kn, i) != 0) return 48;
+    }
+    if(ui_sim_apply_live_json("{\\"set\\":{\\"k0\\":999,\\"new1\\":1,\\"new2\\":2}}") != -4) return 49;
+    if(ui_mock_get_int("k0", -1) != 0 || ui_mock_has_key_silent("new1") || ui_mock_has_key_silent("new2")) {
+        fprintf(stderr, "partial set pollution detected\\n");
+        return 50;
+    }
+
+    /* 7c. Queue at 1023 -> push 2 msgs with a set must fail -4 with ZERO pollution */
+    ui_mock_clear();
+    for(int i = 0; i < 1023; i++) {
+        if(ui_mock_push_int(0u, "q", i) != 0) return 51;
+    }
+    if(ui_sim_apply_live_json("{\\"set\\":{\\"temp\\":99.5},\\"push\\":[{\\"topic\\":\\"a\\",\\"value\\":1},{\\"topic\\":\\"b\\",\\"value\\":2}]}") != -4) return 52;
+    if(ui_mock_has_key_silent("temp") || ui_mock_msg_count() != 1023 || ui_mock_msg_dropped() != 0u) {
+        fprintf(stderr, "partial push pollution detected cnt=%d drop=%u\\n", ui_mock_msg_count(), (unsigned)ui_mock_msg_dropped());
+        return 53;
+    }
+
+    /* 8. P2-2: reject duplicate top-level keys and duplicate push item fields */
+    ui_mock_clear();
+    if(ui_sim_apply_live_json("{\\"set\\":{\\"a\\":1},\\"set\\":{\\"b\\":2}}") >= 0) return 54;
+    if(ui_sim_apply_live_json("{\\"push\\":[],\\"push\\":[]}") >= 0) return 55;
+    if(ui_sim_apply_live_json("{\\"push\\":[{\\"topic\\":\\"t\\",\\"type\\":\\"int\\",\\"value\\":1,\\"value\\":\\"bad\\"}]}") >= 0) return 56;
+    if(ui_sim_apply_live_json("{\\"push\\":[{\\"topic\\":\\"t\\",\\"topic\\":\\"u\\",\\"value\\":1}]}") >= 0) return 57;
+    if(ui_sim_apply_live_json("{\\"push\\":[{\\"topic\\":\\"t\\",\\"type\\":\\"int\\",\\"type\\":\\"str\\",\\"value\\":1}]}") >= 0) return 58;
 
     puts("OK live-abi");
     return 0;

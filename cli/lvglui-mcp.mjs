@@ -623,6 +623,12 @@ const TOOLS = [
           type: 'boolean',
           description: '可选：到达 durationMs 后自动从 t=0 循环播放（需配合 simCommand）',
         },
+        seed: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 0xFFFFFFFF,
+          description: '可选：仿真随机种子（0..4294967295，仅作用于 simCommand 的 LVGLUI_SEED；需配合 simCommand）',
+        },
         topmost: { type: 'boolean', description: '让窗口保持在其它窗口之上（Ctrl+Alt+T 也可以随时切换）' },
         page: { type: 'string', description: '启动页：页名或从 1 开始的页号（需要 ui_page_* 契约）' },
         stop: { type: 'boolean', description: '关闭本工具启动的预览窗口，不再打开新窗口' },
@@ -1370,8 +1376,9 @@ export async function callTool(name, args = {}, serverOptions = {}) {
   if (name === 'preview_ui') {
     if (args.stop === true && (args.simCommand !== undefined || args.simDurationMs !== undefined
       || args.simTimeoutMs !== undefined || args.tickMs !== undefined
-      || args.simSpeed !== undefined || args.simLoop !== undefined)) {
-      return errorResult('stop: true 不能与 simCommand / simDurationMs / simTimeoutMs / tickMs / simSpeed / simLoop 同时使用');
+      || args.simSpeed !== undefined || args.simLoop !== undefined
+      || args.seed !== undefined)) {
+      return errorResult('stop: true 不能与 simCommand / simDurationMs / simTimeoutMs / tickMs / simSpeed / simLoop / seed 同时使用');
     }
     if (args.simCommand !== undefined) {
       if (!Array.isArray(args.simCommand)) {
@@ -1427,6 +1434,16 @@ export async function callTool(name, args = {}, serverOptions = {}) {
     if (args.simLoop !== undefined && args.simCommand === undefined) {
       return errorResult('simLoop 必须配合 simCommand 使用');
     }
+    if (args.seed !== undefined) {
+      if (args.simCommand === undefined) {
+        return errorResult('seed 必须配合 simCommand 使用');
+      }
+      try {
+        validateSeed(args.seed);
+      } catch (e) {
+        return errorResult(e.message);
+      }
+    }
 
     const ctx = load(project, true, args);
     if (!ctx.ok) return errorResult('工程探测失败', { problems: ctx.problems });
@@ -1453,6 +1470,7 @@ export async function callTool(name, args = {}, serverOptions = {}) {
       tickMs: args.tickMs,
       simSpeed: args.simSpeed,
       simLoop: args.simLoop,
+      seed: args.seed,
     });
     return toolResult(p, !p.ok);
   }
