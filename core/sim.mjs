@@ -19,10 +19,12 @@ export const SIM_SDK_NODE_FILE = path.join(SIM_SDK_DIR, 'node', 'lvglui_sim.mjs'
 export const SIM_SDK_NODE_URL = pathToFileURL(SIM_SDK_NODE_FILE).href;
 
 export const SIM_PROTOCOL = 'lvglui-sim-v1';
+export const LIVE_RES_PREFIX = 'LVGLUI_LIVE_RES ';
 export const DEFAULT_SIM_DURATION_MS = 5000;
 export const DEFAULT_SIM_TICK_MS = 33;
 export const DEFAULT_SIM_TIMEOUT_MS = 10000;
 export const DEFAULT_MAX_SIM_EVENTS = 50000;
+export const DEFAULT_MAX_EMITTED_EVENTS = 50000;
 export const MIN_TICK_MS = 1;
 export const MAX_TICK_MS = 33;
 export const MAX_SIM_DURATION_MS = 600000;
@@ -851,5 +853,723 @@ export async function runSimulator(options = {}) {
       stdoutPendingBytes = 0;
       handleStdoutLine(lineBuf);
     });
+  });
+}
+
+function attachLineReader(stream, { maxLineBytes, onLine, onError }) {
+  let chunks = [];
+  let pendingBytes = 0;
+  let stopped = false;
+
+  const stop = () => {
+    stopped = true;
+    chunks = [];
+    pendingBytes = 0;
+  };
+
+  stream.on('data', (chunk) => {
+    if (stopped) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let offset = 0;
+    while (offset < buf.length && !stopped) {
+      const nl = buf.indexOf(0x0A, offset);
+      if (nl === -1) {
+        const restLen = buf.length - offset;
+        if (pendingBytes + restLen > maxLineBytes) {
+          stop();
+          onError(`单行输出超过上限 ${maxLineBytes} 字节`);
+          return;
+        }
+        chunks.push(buf.subarray(offset));
+        pendingBytes += restLen;
+        return;
+      }
+      const segLen = nl - offset;
+      if (pendingBytes + segLen > maxLineBytes) {
+        stop();
+        onError(`单行输出超过上限 ${maxLineBytes} 字节`);
+        return;
+      }
+      const seg = buf.subarray(offset, nl);
+      let lineBuf;
+      if (chunks.length === 0) {
+        lineBuf = seg;
+      } else {
+        chunks.push(seg);
+        lineBuf = Buffer.concat(chunks, pendingBytes + segLen);
+        chunks = [];
+        pendingBytes = 0;
+      }
+      offset = nl + 1;
+      const trimmedBuf = (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0D)
+        ? lineBuf.subarray(0, lineBuf.length - 1)
+        : lineBuf;
+      onLine(trimmedBuf.toString('utf8'));
+    }
+  });
+
+  stream.on('end', () => {
+    if (stopped || pendingBytes === 0) return;
+    const lineBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, pendingBytes);
+    chunks = [];
+    pendingBytes = 0;
+    const trimmedBuf = (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0D)
+      ? lineBuf.subarray(0, lineBuf.length - 1)
+      : lineBuf;
+    onLine(trimmedBuf.toString('utf8'));
+  });
+
+  return { stop };
+}
+
+function writeJsonLine(stream, obj) {
+  if (!stream || stream.destroyed || !stream.writable) return false;
+  try {
+    stream.write(`${JSON.stringify(obj)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run a live bidirectional lockstep simulation bridging `shot.exe --sim-live`
+ * and an external simulator script over pure stdio JSONL pipes (zero OS spawn
+ * logic in C). Supports both active (`send`/`push`/`wait`/`at`/`done`) and
+ * passive (`runTick`) scripts, and remains 100% compatible with legacy one-way
+ * scripts that emit data and exit without reading ack events.
+ *
+ * @param {{
+ *   shotPath: string,
+ *   shotArgs: string[],
+ *   command: string | string[],
+ *   durationMs?: number,
+ *   tickMs?: number,
+ *   timeoutMs?: number,
+ *   seed?: number,
+ *   cwd?: string,
+ *   maxEvents?: number,
+ *   maxEmittedEvents?: number,
+ * }} options
+ * @returns {Promise<{
+ *   shotResult: { elapsed: number, status: number, error: null, stdout: string, stderr: string },
+ *   simTrace: object,
+ *   emittedEvents: Array<{t: number, topic: string, value: any}>,
+ *   emittedCount: number,
+ *   emittedDropped: number,
+ *   emittedTopics: string[],
+ *   stats: object,
+ * }>}
+ */
+export async function runLiveBidirectionalSim(options = {}) {
+  if (typeof options.shotPath !== 'string' || options.shotPath === '') {
+    throw new Error('shotPath 必须是非空字符串');
+  }
+  const shotArgs = Array.isArray(options.shotArgs) ? options.shotArgs : [];
+  const argv = normalizeSimCommandArgv(options.command);
+  const {
+    durationMs,
+    tickMs,
+    timeoutMs,
+    seed,
+    maxEvents,
+  } = validateSimOptions(options);
+  const maxEmittedEvents = Number.isSafeInteger(options.maxEmittedEvents) && options.maxEmittedEvents > 0
+    ? options.maxEmittedEvents
+    : DEFAULT_MAX_EMITTED_EVENTS;
+  const cwd = options.cwd ?? process.cwd();
+
+  const startedAt = Date.now();
+  const simEnv = {
+    ...buildSimEnv(process.env),
+    LVGLUI_PROTOCOL: SIM_PROTOCOL,
+    LVGLUI_SEED: String(seed),
+    LVGLUI_DURATION_MS: String(durationMs),
+    LVGLUI_TICK_MS: String(tickMs),
+  };
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let wallTimer = null;
+    let simGracefulTimer = null;
+    let shotChild = null;
+    let simChild = null;
+    let shotReader = null;
+    let simReader = null;
+    let shotStderrTail = '';
+    let simStderrTail = '';
+    const shotStdoutLines = [];
+    let shotStdoutBytes = 0;
+    const MAX_CAPTURED_SHOT_STDOUT = 2 * 1024 * 1024;
+    let shotClosed = false;
+    let shotExitCode = null;
+    let shotExitSignal = null;
+    let shotCloseWaiter = null;
+    let simClosed = false;
+    let simExitCode = null;
+    let simExitSignal = null;
+    let simExitWaiter = null;
+    let shotResWaiter = null;
+    let finishing = false;
+
+    // Simulation state
+    let lineNo = 0;
+    let mode = 'active';
+    let firstLineChecked = false;
+    let tickInterval = tickMs;
+    let curT = 0;
+    let lastTickSent = null;
+    let hostDoneSent = false;
+    let childDoneSent = false;
+    let simEnding = false;
+    let pendingSet = null;
+    let pendingPush = [];
+    let pendingTickEvents = [];
+    const events = [];
+    let setOps = 0;
+    let pushOps = 0;
+    let traceBytes = Buffer.byteLength(
+      JSON.stringify({ protocol: SIM_PROTOCOL, durationMs, tickMs, events: [] }),
+      'utf8',
+    );
+    const emittedEvents = [];
+    let emittedCount = 0;
+    let emittedLocalDropped = 0;
+    let emittedShotDropped = 0;
+    const emittedTopicsSet = new Set();
+
+    const clearTimers = () => {
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = null;
+      }
+      if (simGracefulTimer) {
+        clearTimeout(simGracefulTimer);
+        simGracefulTimer = null;
+      }
+    };
+
+    const failNow = (message) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      shotReader?.stop();
+      simReader?.stop();
+      const parts = [message];
+      if (simStderrTail.trim()) parts.push(`[sim stderr]\n${simStderrTail.trim()}`);
+      if (shotStderrTail.trim()) parts.push(`[shot stderr]\n${shotStderrTail.trim()}`);
+      const err = new Error(parts.join('\n'));
+      if (shotResWaiter) {
+        const w = shotResWaiter;
+        shotResWaiter = null;
+        w.reject(err);
+      }
+      if (shotCloseWaiter) {
+        const w = shotCloseWaiter;
+        shotCloseWaiter = null;
+        w.reject(err);
+      }
+      if (simExitWaiter) {
+        const w = simExitWaiter;
+        simExitWaiter = null;
+        w.reject(err);
+      }
+      try { shotChild?.stdout?.destroy(); } catch { /* ignore */ }
+      try { simChild?.stdout?.destroy(); } catch { /* ignore */ }
+      try { shotChild?.stdin?.destroy(); } catch { /* ignore */ }
+      try { simChild?.stdin?.destroy(); } catch { /* ignore */ }
+      killProcessTree(simChild);
+      killProcessTree(shotChild);
+      reject(err);
+    };
+
+    const recordInboundEvent = (t, setObj, pushArr) => {
+      if (!setObj && (!pushArr || pushArr.length === 0)) return;
+      if (events.length >= maxEvents) {
+        throw new Error(`模拟事件数超过上限 ${maxEvents}`);
+      }
+      const ev = { t };
+      let addSetOps = 0;
+      let addPushOps = 0;
+      if (setObj) {
+        ev.set = setObj;
+        addSetOps = Object.keys(setObj).length;
+      }
+      if (pushArr && pushArr.length > 0) {
+        ev.push = pushArr;
+        addPushOps = pushArr.length;
+      }
+      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8') + (events.length > 0 ? 1 : 0);
+      if (traceBytes + evBytes > MAX_SIM_FILE_BYTES) {
+        throw new Error(`模拟 trace 累积体积超过上限 ${MAX_SIM_FILE_BYTES} 字节`);
+      }
+      traceBytes += evBytes;
+      setOps += addSetOps;
+      pushOps += addPushOps;
+      events.push(ev);
+    };
+
+    const recordEmittedBatch = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const clean = [];
+      for (const item of arr) {
+        if (!isPlainObject(item) || typeof item.topic !== 'string') continue;
+        const ev = {
+          t: Number.isSafeInteger(item.t) && item.t >= 0 ? item.t : curT,
+          topic: item.topic,
+          value: item.value,
+        };
+        emittedCount++;
+        emittedTopicsSet.add(ev.topic);
+        if (emittedEvents.length < maxEmittedEvents) {
+          emittedEvents.push(ev);
+        } else {
+          emittedLocalDropped++;
+        }
+        clean.push(ev);
+      }
+      return clean;
+    };
+
+    const waitShotResponse = () => new Promise((res, rej) => {
+      if (settled) {
+        rej(new Error('live session already closed'));
+        return;
+      }
+      if (shotClosed) {
+        rej(new Error(`shot.exe 提前退出 (code=${shotExitCode}, signal=${shotExitSignal})`));
+        return;
+      }
+      shotResWaiter = { resolve: res, reject: rej };
+    });
+
+    const waitShotClose = () => {
+      if (shotClosed) return Promise.resolve();
+      return new Promise((res, rej) => {
+        shotCloseWaiter = { resolve: res, reject: rej };
+      });
+    };
+
+    const shotStep = async (targetT, setObj, pushArr) => {
+      if (settled) throw new Error('live session already closed');
+      const hasSet = setObj && Object.keys(setObj).length > 0;
+      const hasPush = Array.isArray(pushArr) && pushArr.length > 0;
+      if (hasSet || hasPush) {
+        recordInboundEvent(curT, hasSet ? setObj : null, hasPush ? pushArr : null);
+      }
+      const cmd = { cmd: 'step', t: Math.max(curT, targetT) };
+      if (hasSet) cmd.set = setObj;
+      if (hasPush) cmd.push = pushArr;
+      const waitPromise = waitShotResponse();
+      if (!writeJsonLine(shotChild.stdin, cmd)) {
+        throw new Error('向 shot.exe 发送 step 指令失败（管道已关闭）');
+      }
+      const res = await waitPromise;
+      if (!isPlainObject(res) || res.ok !== true || !Number.isSafeInteger(res.t) || res.t < 0) {
+        throw new Error(`shot.exe 返回无效 step 响应: ${JSON.stringify(res)}`);
+      }
+      curT = res.t;
+      const evs = recordEmittedBatch(res.events);
+      return { t: curT, events: evs };
+    };
+
+    const shotFinish = async () => {
+      if (settled) return;
+      finishing = true;
+      const waitPromise = waitShotResponse();
+      if (!writeJsonLine(shotChild.stdin, { cmd: 'finish' })) {
+        throw new Error('向 shot.exe 发送 finish 指令失败（管道已关闭）');
+      }
+      const res = await waitPromise;
+      if (!isPlainObject(res) || res.done !== true || !Number.isSafeInteger(res.t) || res.t < 0) {
+        throw new Error(`shot.exe 返回无效 finish 响应: ${JSON.stringify(res)}`);
+      }
+      curT = res.t;
+      recordEmittedBatch(res.events);
+      if (Number.isSafeInteger(res.emittedTotal) && res.emittedTotal > emittedCount) {
+        emittedCount = res.emittedTotal;
+      }
+      if (Number.isSafeInteger(res.emittedDropped) && res.emittedDropped > 0) {
+        emittedShotDropped = res.emittedDropped;
+      }
+      try { shotChild.stdin.end(); } catch { /* ignore */ }
+      await waitShotClose();
+    };
+
+    const beginSimGracefulEnd = () => {
+      if (simEnding) return;
+      simEnding = true;
+      try { simChild?.stdin?.end(); } catch { /* ignore */ }
+      if (!simGracefulTimer) {
+        simGracefulTimer = setTimeout(() => {
+          if (!settled && !simClosed) killProcessTree(simChild);
+        }, GRACEFUL_EXIT_MS);
+      }
+    };
+
+    const sendNextTick = () => {
+      const t = lastTickSent === null ? curT : Math.max(curT, lastTickSent + tickInterval);
+      if (t > durationMs) {
+        beginSimGracefulEnd();
+        return;
+      }
+      const dt = lastTickSent === null ? 0 : (t - lastTickSent);
+      lastTickSent = t;
+      const done = (t + tickInterval > durationMs) || t >= durationMs;
+      const evs = pendingTickEvents;
+      pendingTickEvents = [];
+      writeJsonLine(simChild.stdin, { t, dt, done, events: evs });
+    };
+
+    let lineChain = Promise.resolve();
+
+    const processSimLine = async (rawLine) => {
+      if (settled) return;
+      lineNo++;
+      const trimmed = rawLine.trim();
+      if (trimmed === '') return;
+
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch (e) {
+        throw new Error(`模拟输出第 ${lineNo} 行不是合法 JSON: ${e.message}`);
+      }
+      if (!isPlainObject(msg)) {
+        throw new Error(`模拟输出第 ${lineNo} 行必须是 JSON 对象`);
+      }
+
+      if (!firstLineChecked) {
+        firstLineChecked = true;
+        if (msg.hello === 'tick') {
+          for (const k of Object.keys(msg)) {
+            if (k !== 'hello' && k !== 'interval') {
+              throw new Error(`模拟输出第 ${lineNo} 行 hello 握手包含未知字段: ${JSON.stringify(k)}`);
+            }
+          }
+          if (msg.interval !== undefined) {
+            if (!Number.isSafeInteger(msg.interval) || msg.interval < 1 || msg.interval > 60000) {
+              throw new Error(`模拟输出第 ${lineNo} 行 interval 必须是 1..60000 的整数`);
+            }
+            tickInterval = msg.interval;
+          }
+          mode = 'tick';
+          sendNextTick();
+          return;
+        }
+      }
+
+      if (childDoneSent || (mode === 'tick' && simEnding)) {
+        throw new Error(`模拟输出第 ${lineNo} 行在 done 之后继续发送数据`);
+      }
+
+      if (mode === 'tick') {
+        for (const k of Object.keys(msg)) {
+          if (k !== 'set' && k !== 'push' && k !== 'done') {
+            throw new Error(`tick 模式未知字段: ${JSON.stringify(k)}`);
+          }
+        }
+        const setObj = msg.set !== undefined ? validateSimSetObject(msg.set, `第 ${lineNo} 行 set`) : null;
+        const pushArr = msg.push !== undefined ? normalizePushField(msg.push, `第 ${lineNo} 行 push`) : null;
+        if (msg.done !== undefined && typeof msg.done !== 'boolean') {
+          throw new Error('done 必须是 boolean');
+        }
+        const hasOps = Boolean((setObj && Object.keys(setObj).length > 0) || (pushArr && pushArr.length > 0));
+        if (msg.done === true) {
+          if (hasOps) await shotStep(curT, setObj, pushArr);
+          childDoneSent = true;
+          beginSimGracefulEnd();
+        } else if (curT >= durationMs || (lastTickSent !== null && lastTickSent + tickInterval > durationMs)) {
+          if (hasOps || curT < durationMs) {
+            await shotStep(durationMs, setObj, pushArr);
+          }
+          beginSimGracefulEnd();
+        } else {
+          const nextTarget = Math.min(durationMs, curT + tickInterval);
+          const stepRes = await shotStep(nextTarget, setObj, pushArr);
+          pendingTickEvents = stepRes.events;
+          sendNextTick();
+        }
+        return;
+      }
+
+      // Active mode: buffer consecutive set/push at current curT until wait/at/done.
+      for (const k of Object.keys(msg)) {
+        if (k !== 'at' && k !== 'set' && k !== 'push' && k !== 'wait' && k !== 'done') {
+          throw new Error(`未知字段: ${JSON.stringify(k)}`);
+        }
+      }
+      if (hostDoneSent && msg.wait !== undefined) {
+        throw new Error('已达到 durationMs，不能在收到 done 之后继续 wait');
+      }
+      if (msg.at !== undefined) {
+        if (!Number.isSafeInteger(msg.at) || msg.at < curT || msg.at > durationMs) {
+          throw new Error(`at (${String(msg.at)}) 必须是 ${curT}..${durationMs} 之间的整数`);
+        }
+        if (msg.at > curT) {
+          const s = pendingSet;
+          const p = pendingPush.length > 0 ? pendingPush : null;
+          pendingSet = null;
+          pendingPush = [];
+          await shotStep(msg.at, s, p);
+        }
+      }
+      if (msg.set !== undefined) {
+        const setObj = validateSimSetObject(msg.set, `第 ${lineNo} 行 set`);
+        pendingSet = pendingSet ? { ...pendingSet, ...setObj } : { ...setObj };
+      }
+      if (msg.push !== undefined) {
+        const pushArr = normalizePushField(msg.push, `第 ${lineNo} 行 push`);
+        pendingPush.push(...pushArr);
+      }
+      if (msg.done !== undefined && typeof msg.done !== 'boolean') {
+        throw new Error('done 必须是 boolean');
+      }
+
+      if (msg.wait !== undefined) {
+        if (!Number.isSafeInteger(msg.wait) || msg.wait < 1) {
+          throw new Error(`wait 必须是正整数 ms，收到 ${String(msg.wait)}`);
+        }
+        const prevT = curT;
+        const nextT = Math.min(durationMs, curT + msg.wait);
+        const s = pendingSet;
+        const p = pendingPush.length > 0 ? pendingPush : null;
+        pendingSet = null;
+        pendingPush = [];
+        const stepRes = await shotStep(nextT, s, p);
+        const dt = stepRes.t - prevT;
+        const done = msg.done === true || stepRes.t >= durationMs;
+        writeJsonLine(simChild.stdin, {
+          ok: true,
+          t: stepRes.t,
+          dt,
+          done,
+          events: stepRes.events,
+        });
+        if (msg.done === true) {
+          childDoneSent = true;
+          beginSimGracefulEnd();
+        } else if (done) {
+          hostDoneSent = true;
+          if (!simGracefulTimer) {
+            simGracefulTimer = setTimeout(() => {
+              if (!settled && !simClosed) killProcessTree(simChild);
+            }, GRACEFUL_EXIT_MS);
+          }
+        }
+      } else if (msg.done === true) {
+        childDoneSent = true;
+        beginSimGracefulEnd();
+      }
+    };
+
+    const enqueueSimLine = (rawLine) => {
+      lineChain = lineChain.then(
+        () => processSimLine(rawLine),
+        () => undefined,
+      ).catch((e) => {
+        failNow(`模拟输出第 ${lineNo} 行协议错误: ${e.message}`);
+      });
+    };
+
+    const finishAll = async () => {
+      try {
+        await lineChain;
+        if (settled) return;
+        if (pendingSet || pendingPush.length > 0) {
+          const s = pendingSet;
+          const p = pendingPush.length > 0 ? pendingPush : null;
+          pendingSet = null;
+          pendingPush = [];
+          await shotStep(curT, s, p);
+        }
+        if (settled) return;
+        await shotFinish();
+        if (settled) return;
+        if (shotExitCode !== 0) {
+          const why = shotExitCode !== null ? `exit ${shotExitCode}` : `signal ${shotExitSignal}`;
+          failNow(`shot.exe 异常退出 (${why})`);
+          return;
+        }
+        settled = true;
+        clearTimers();
+        shotReader?.stop();
+        simReader?.stop();
+        const emittedTopics = [...emittedTopicsSet].sort();
+        const emittedDropped = emittedShotDropped + emittedLocalDropped;
+        resolve({
+          shotResult: {
+            elapsed: Date.now() - startedAt,
+            status: shotExitCode,
+            error: null,
+            stdout: shotStdoutLines.join('\n'),
+            stderr: shotStderrTail,
+          },
+          simTrace: {
+            protocol: SIM_PROTOCOL,
+            durationMs,
+            tickMs,
+            events,
+          },
+          emittedEvents,
+          emittedCount,
+          emittedDropped,
+          emittedTopics,
+          stats: {
+            mode,
+            bridgeMode: 'live',
+            durationMs,
+            tickMs,
+            eventCount: events.length,
+            setOps,
+            pushOps,
+            emittedCount,
+            emittedDropped,
+            emittedTopics,
+            exitCode: 0,
+            elapsedMs: Date.now() - startedAt,
+          },
+        });
+      } catch (e) {
+        failNow(e.message);
+      }
+    };
+
+    const startSimProcess = () => {
+      if (settled) return;
+      try {
+        simChild = spawn(argv[0], argv.slice(1), {
+          cwd,
+          env: simEnv,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          detached: process.platform !== 'win32',
+        });
+      } catch (e) {
+        failNow(`无法启动模拟进程 ${JSON.stringify(argv[0])}: ${e.message}`);
+        return;
+      }
+      simChild.stdin.on('error', () => { /* EPIPE handled by close/exit */ });
+      simChild.stderr.setEncoding('utf8');
+      simChild.stderr.on('data', (chunk) => {
+        simStderrTail = appendStderrTail(simStderrTail, chunk);
+      });
+      simChild.on('error', (err) => {
+        failNow(`模拟进程启动失败 (${argv[0]}): ${err.message}`);
+      });
+      simChild.on('close', (code, signal) => {
+        simClosed = true;
+        simExitCode = code;
+        simExitSignal = signal;
+        if (simExitWaiter) {
+          const w = simExitWaiter;
+          simExitWaiter = null;
+          w.resolve();
+        }
+        if (settled) return;
+        if (code !== 0) {
+          const why = code !== null ? `exit ${code}` : `signal ${signal}`;
+          failNow(`模拟进程异常退出 (${why})`);
+          return;
+        }
+        void finishAll();
+      });
+      simReader = attachLineReader(simChild.stdout, {
+        maxLineBytes: MAX_SIM_LINE_BYTES,
+        onLine: enqueueSimLine,
+        onError: (msg) => failNow(`模拟输出${msg}`),
+      });
+    };
+
+    wallTimer = setTimeout(() => {
+      failNow(`双向仿真会话超时（墙钟上限 ${timeoutMs} ms）`);
+    }, timeoutMs);
+
+    try {
+      shotChild = spawn(options.shotPath, shotArgs, {
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      });
+    } catch (e) {
+      failNow(`无法启动 shot.exe (${options.shotPath}): ${e.message}`);
+      return;
+    }
+
+    shotChild.stdin.on('error', () => { /* EPIPE handled by close/waiter */ });
+    shotChild.stderr.setEncoding('utf8');
+    shotChild.stderr.on('data', (chunk) => {
+      shotStderrTail = appendStderrTail(shotStderrTail, chunk);
+    });
+    shotChild.on('error', (err) => {
+      failNow(`shot.exe 启动失败: ${err.message}`);
+    });
+    shotChild.on('close', (code, signal) => {
+      shotClosed = true;
+      shotExitCode = code;
+      shotExitSignal = signal;
+      if (shotCloseWaiter) {
+        const w = shotCloseWaiter;
+        shotCloseWaiter = null;
+        w.resolve();
+      }
+      if (settled) return;
+      if (shotResWaiter) {
+        const w = shotResWaiter;
+        shotResWaiter = null;
+        w.reject(new Error(`shot.exe 提前退出 (code=${code}, signal=${signal})`));
+        return;
+      }
+      if (!finishing) {
+        const why = code !== null ? `exit ${code}` : `signal ${signal}`;
+        failNow(`shot.exe 非预期退出 (${why})`);
+      }
+    });
+
+    const handleShotLine = (line) => {
+      if (settled) return;
+      if (!line.startsWith(LIVE_RES_PREFIX)) {
+        if (shotStdoutBytes + line.length + 1 <= MAX_CAPTURED_SHOT_STDOUT) {
+          shotStdoutLines.push(line);
+          shotStdoutBytes += line.length + 1;
+        }
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(line.slice(LIVE_RES_PREFIX.length));
+      } catch (e) {
+        failNow(`shot.exe live 响应不是合法 JSON: ${e.message}`);
+        return;
+      }
+      if (shotResWaiter) {
+        const w = shotResWaiter;
+        shotResWaiter = null;
+        w.resolve(parsed);
+      }
+    };
+
+    shotReader = attachLineReader(shotChild.stdout, {
+      maxLineBytes: MAX_SIM_LINE_BYTES,
+      onLine: handleShotLine,
+      onError: (msg) => failNow(`shot.exe ${msg}`),
+    });
+
+    // Wait for initial handshake before launching the external simulator.
+    waitShotResponse()
+      .then((readyMsg) => {
+        if (settled) return;
+        if (!isPlainObject(readyMsg) || readyMsg.ready !== true) {
+          failNow(`shot.exe live 握手失败: ${JSON.stringify(readyMsg)}`);
+          return;
+        }
+        curT = Number.isSafeInteger(readyMsg.t) && readyMsg.t >= 0 ? readyMsg.t : 0;
+        startSimProcess();
+      })
+      .catch((err) => {
+        if (!settled) failNow(`shot.exe live 握手失败: ${err.message}`);
+      });
   });
 }

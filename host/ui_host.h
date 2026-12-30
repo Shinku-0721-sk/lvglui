@@ -180,6 +180,10 @@ UI_EXPORT int         ui_mem_info(char *buf, int cap);
  * success or -1 on error (leaving the store empty). */
 UI_EXPORT int         ui_mock_load_file(const char *utf8_path);
 UI_EXPORT void        ui_mock_clear(void);
+UI_EXPORT int         ui_mock_emit_int(const char *topic, int64_t val);
+UI_EXPORT int         ui_mock_emit_double(const char *topic, double val);
+UI_EXPORT int         ui_mock_emit_bool(const char *topic, int val);
+UI_EXPORT int         ui_mock_emit_str(const char *topic, const char *val);
 
 /* ---- runtime virtual-clock simulation trace (optional) -----------------
  * Load and replay lvglui-sim-v1 JSON trace files inside live preview. */

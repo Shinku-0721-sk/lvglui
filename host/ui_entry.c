@@ -17,6 +17,7 @@
 
 #include "lvgl.h"
 #include "ui_host.h"
+#include "ui_mock.h"
 #include "path_utf8.h"
 #include "core/lv_obj_class_private.h"
 
@@ -1224,6 +1225,7 @@ int ui_attach(int width, int height)
 
     s_version = 1;
     s_virtual_time_ms = 0;
+    ui_mock_set_clock(ui_tick_get);
     lv_refr_now(s_disp);
     s_attached = true;
     return 0;

@@ -254,7 +254,7 @@ test('named gestures: compiles and fails cleanly at runtime when LV_USE_OBJ_NAME
     // for quoted #include "lv_conf.h".
     const srcCopyDir = path.join(tmpDir, 'host-copy');
     fs.mkdirSync(srcCopyDir, { recursive: true });
-    for (const file of ['ui_entry.c', 'ui_host.h', 'path_utf8.h']) {
+    for (const file of ['ui_entry.c', 'ui_host.h', 'ui_mock.h', 'path_utf8.h']) {
       fs.copyFileSync(path.join(repoRoot, 'host', file), path.join(srcCopyDir, file));
     }
     let rebuild;

@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 import {
+  LIVE_RES_PREFIX,
   MAX_SIM_FILE_BYTES,
   MAX_SIM_LINE_BYTES,
   SIM_PROTOCOL,
@@ -22,10 +23,17 @@ import {
   buildSimEnv,
   normalizeSimCommandArgv,
   parseSimCommand,
+  runLiveBidirectionalSim,
   runSimulator,
   validateSimTrace,
 } from '../../core/sim.mjs';
-import { renderProject, renderProjectAsync, simInfo } from '../../core/render.mjs';
+import {
+  renderProject,
+  renderProjectAsync,
+  simCoverageInfo,
+  simEmitInfo,
+  simInfo,
+} from '../../core/render.mjs';
 
 function tempDir(t, prefix = 'lvglui-sim-unit-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -647,8 +655,8 @@ from lvglui_sim import send, push, emit, wait, done, seed, duration_ms, tick_ms
 assert os.environ.get("LVGLUI_SDK_DIR"), "LVGLUI_SDK_DIR missing"
 send(temp=21.5, seq=1)
 push("pulse", 80)
-if wait(50):
-    emit(set={"ok": True, "seed": seed(), "dur": duration_ms(), "tick": tick_ms()}, wait=25)
+wait(50)
+emit(set={"ok": True, "seed": seed(), "dur": duration_ms(), "tick": tick_ms()}, wait=25)
 done()
 `);
   const res = await runSimulator({
@@ -939,8 +947,8 @@ test('P1-14/P1-15: Node thin SDK rejects NaN/Infinity/float/bool and short-circu
     // Write failure short-circuits wait() and runTick() immediately without blocking on stdin.
     const original = process.stdout.write.bind(process.stdout);
     process.stdout.write = () => { throw new Error('broken-pipe'); };
-    const waitOk = await wait(10);
-    assert.equal(waitOk, false);
+    const waitEvents = await wait(10);
+    assert.deepEqual(waitEvents, []);
     await runTick(() => { throw new Error('handler must not run after failed hello write'); }, { interval: 16 });
     original('OK\\n');
     process.exit(0);
@@ -999,7 +1007,7 @@ class Boom:
 
 real = sys.stdout
 sys.stdout = Boom()
-assert wait(10) is False
+assert wait(10) == []
 def must_not_run(*_):
     raise AssertionError("handler should not run after hello write failure")
 run_tick(must_not_run, interval=16)
@@ -1017,4 +1025,301 @@ sys.exit(0)
   });
   assert.equal(run.status, 0, `stdout=${run.stdout}\nstderr=${run.stderr}`);
   assert.match(run.stdout, /^OK$/m);
+});
+
+test('M29a: runLiveBidirectionalSim active, passive tick, legacy one-way, and fault guards', async (t) => {
+  const dir = tempDir(t);
+  const sdkUrl = pathToFileURL(SIM_SDK_NODE_FILE).href;
+
+  // Fake shot.exe speaking the exact LVGLUI_LIVE_RES JSONL protocol.
+  const fakeShot = writeScript(dir, 'fake-shot.mjs', `
+    import readline from 'node:readline';
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const mode = process.env.FAKE_SHOT_MODE || 'normal';
+    let curT = 0;
+    let fired = false;
+    let evs = 0;
+    let sets = 0;
+    let pushes = 0;
+    let emittedTotal = 0;
+    const emittedTopics = new Set();
+
+    function res(obj) {
+      process.stdout.write(${JSON.stringify(LIVE_RES_PREFIX)} + JSON.stringify(obj) + '\\n');
+    }
+
+    if (mode === 'crash-before-ready') {
+      process.stderr.write('boom-before-ready\\n');
+      process.exit(3);
+    }
+
+    res({ ready: true, t: 0 });
+
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      if (mode === 'crash-on-step') {
+        process.stderr.write('boom-on-step\\n');
+        process.exit(4);
+      }
+      if (mode === 'hang-on-step') {
+        return; // deliberately never reply to test timeout cleanup
+      }
+      const msg = JSON.parse(line);
+      if (msg.cmd === 'finish') {
+        res({ done: true, t: curT, events: [], emittedTotal, emittedDropped: 0 });
+        process.stdout.write('seed 1\\n');
+        process.stdout.write('vt ' + curT + '\\n');
+        process.stdout.write('sim events=' + evs + ' set=' + sets + ' push=' + pushes + ' dropped=0 remaining=0\\n');
+        process.stdout.write('sim_cov ' + JSON.stringify({
+          accessedKeys: ['temp'], missingKeys: [], unusedKeys: [],
+          accessedTopics: [], missingTopics: [], unusedTopics: [],
+          emittedTopics: [...emittedTopics].sort(),
+        }) + '\\n');
+        process.stdout.write('10 10 1 .fb.bin\\n');
+        rl.close();
+        process.exit(0);
+        return;
+      }
+      const hasSet = msg.set && Object.keys(msg.set).length > 0;
+      const hasPush = Array.isArray(msg.push) && msg.push.length > 0;
+      if (hasSet || hasPush) evs++;
+      if (hasSet) sets += Object.keys(msg.set).length;
+      if (hasPush) pushes += msg.push.length;
+      curT = Number(msg.t);
+      const out = [];
+      if (mode === 'normal' && !fired && curT >= 50) {
+        fired = true;
+        out.push({ t: 50, topic: 'cool_on', value: true });
+        emittedTotal++;
+        emittedTopics.add('cool_on');
+      }
+      // Noise line from UI printf must be ignored by protocol parser.
+      process.stdout.write('[ui] printf noise at t=' + curT + '\\n');
+      res({ ok: true, t: curT, events: out });
+    });
+  `);
+
+  // 1. Active mode round-trip via Node thin SDK wait() & lastEvents().
+  const activeSim = writeScript(dir, 'live-active.mjs', `
+    import assert from 'node:assert/strict';
+    import { send, wait, lastEvents, emit, done } from ${JSON.stringify(sdkUrl)};
+    let cool = false;
+    send({ temp: 30, cool });
+    const ev1 = await wait(50);
+    assert.deepEqual(ev1, [{ t: 50, topic: 'cool_on', value: true }]);
+    assert.deepEqual(lastEvents(), ev1);
+    cool = ev1[0].value === true;
+    const emitOk = await emit({ set: { temp: cool ? 18 : 32, cool }, wait: 50 });
+    assert.equal(typeof emitOk, 'boolean');
+    assert.deepEqual(lastEvents(), []);
+    done();
+  `);
+  const activeRes = await runLiveBidirectionalSim({
+    shotPath: process.execPath,
+    shotArgs: [fakeShot],
+    command: [process.execPath, activeSim],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(activeRes.stats.bridgeMode, 'live');
+  assert.equal(activeRes.stats.mode, 'active');
+  assert.equal(activeRes.emittedCount, 1);
+  assert.deepEqual(activeRes.emittedEvents, [{ t: 50, topic: 'cool_on', value: true }]);
+  assert.deepEqual(activeRes.emittedTopics, ['cool_on']);
+  assert.equal(activeRes.simTrace.events.length, 2);
+  assert.equal(activeRes.simTrace.events[1].set.temp, 18);
+  assert.equal(activeRes.simTrace.events[1].set.cool, true);
+
+  // Verify noise printf stays in stdout without corrupting sim/sim_cov parsing.
+  assert.equal(simInfo(activeRes.shotResult.stdout).events, 2);
+  assert.deepEqual(simCoverageInfo(activeRes.shotResult.stdout).emittedTopics, ['cool_on']);
+
+  // 2. Passive tick mode round-trip (2-arg (t, events) and 1-arg (t) compat).
+  const tickSim = writeScript(dir, 'live-tick.mjs', `
+    import { runTick } from ${JSON.stringify(sdkUrl)};
+    let cool = false;
+    await runTick((t, events) => {
+      for (const ev of events) {
+        if (ev.topic === 'cool_on') cool = Boolean(ev.value);
+      }
+      return { set: { temp: cool ? 19 : 29, tick: t } };
+    }, { interval: 50 });
+  `);
+  const tickRes = await runLiveBidirectionalSim({
+    shotPath: process.execPath,
+    shotArgs: [fakeShot],
+    command: [process.execPath, tickSim],
+    durationMs: 150,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(tickRes.stats.mode, 'tick');
+  assert.equal(tickRes.emittedCount, 1);
+  const temps = tickRes.simTrace.events.map((ev) => ev.set.temp);
+  assert.equal(temps[0], 29);
+  assert.ok(temps.includes(19), `expected cooling temp 19 in ${JSON.stringify(temps)}`);
+
+  // 3. Legacy one-way script: sends set and exits without wait() or reading acks.
+  const oneWay = writeScript(dir, 'one-way.mjs', `
+    import { send } from ${JSON.stringify(sdkUrl)};
+    send({ temp: 42 });
+  `);
+  const oneWayRes = await runLiveBidirectionalSim({
+    shotPath: process.execPath,
+    shotArgs: [fakeShot],
+    command: [process.execPath, oneWay],
+    durationMs: 100,
+    tickMs: 16,
+    timeoutMs: 5000,
+    cwd: dir,
+  });
+  assert.equal(oneWayRes.simTrace.events.length, 1);
+  assert.equal(oneWayRes.simTrace.events[0].set.temp, 42);
+
+  // 4. Fault guards: shot crash before ready, shot crash on step, sim crash, timeout.
+  const origMode = process.env.FAKE_SHOT_MODE;
+  try {
+    process.env.FAKE_SHOT_MODE = 'crash-before-ready';
+    await assert.rejects(
+      runLiveBidirectionalSim({
+        shotPath: process.execPath,
+        shotArgs: [fakeShot],
+        command: [process.execPath, oneWay],
+        durationMs: 100,
+        timeoutMs: 3000,
+      }),
+      /shot\.exe/,
+    );
+
+    process.env.FAKE_SHOT_MODE = 'crash-on-step';
+    await assert.rejects(
+      runLiveBidirectionalSim({
+        shotPath: process.execPath,
+        shotArgs: [fakeShot],
+        command: [process.execPath, oneWay],
+        durationMs: 100,
+        timeoutMs: 3000,
+      }),
+      /shot\.exe|boom-on-step/,
+    );
+
+    process.env.FAKE_SHOT_MODE = 'hang-on-step';
+    await assert.rejects(
+      runLiveBidirectionalSim({
+        shotPath: process.execPath,
+        shotArgs: [fakeShot],
+        command: [process.execPath, activeSim],
+        durationMs: 100,
+        timeoutMs: 300,
+      }),
+      /超时/,
+    );
+
+    process.env.FAKE_SHOT_MODE = 'normal';
+    const crashSim = writeScript(dir, 'crash-sim.mjs', `process.exit(7);`);
+    await assert.rejects(
+      runLiveBidirectionalSim({
+        shotPath: process.execPath,
+        shotArgs: [fakeShot],
+        command: [process.execPath, crashSim],
+        durationMs: 100,
+        timeoutMs: 3000,
+      }),
+      /exit 7/,
+    );
+  } finally {
+    if (origMode === undefined) delete process.env.FAKE_SHOT_MODE;
+    else process.env.FAKE_SHOT_MODE = origMode;
+  }
+
+  // 5. Python SDK wait() / last_events() / run_tick 1-, 2-, 3-arg and *args compat.
+  const python = findPython();
+  if (python) {
+    const pyActive = writeScript(dir, 'live_active.py', `
+from lvglui_sim import send, wait, last_events, emit, done
+send(temp=30.0)
+evs = wait(50)
+assert evs == [{"t": 50, "topic": "cool_on", "value": True}], evs
+assert last_events() == evs
+assert emit(set={"temp": 17.5}, wait=50) in (True, False)
+assert last_events() == []
+done()
+`);
+    const pyActiveRes = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [python, '-u', pyActive],
+      durationMs: 100,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.equal(pyActiveRes.emittedCount, 1);
+    assert.equal(pyActiveRes.simTrace.events[1].set.temp, 17.5);
+
+    const pyTick1 = writeScript(dir, 'live_tick1.py', `
+from lvglui_sim import run_tick
+run_tick(lambda t: {"set": {"t": t}}, interval=50)
+`);
+    const pyTick1Res = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [python, '-u', pyTick1],
+      durationMs: 100,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.equal(pyTick1Res.stats.mode, 'tick');
+
+    const pyTick2 = writeScript(dir, 'live_tick2.py', `
+from lvglui_sim import run_tick
+seen = []
+def step(t, events):
+    seen.extend(events)
+    return {"set": {"cool": len(seen) > 0, "t": t}}
+run_tick(step, interval=50)
+`);
+    const pyTick2Res = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [python, '-u', pyTick2],
+      durationMs: 150,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.ok(pyTick2Res.simTrace.events.some((ev) => ev.set.cool === true));
+
+    const pyTickVar = writeScript(dir, 'live_tick_var.py', `
+from lvglui_sim import run_tick
+def step(*args):
+    t, events = args[0], args[1]
+    return {"set": {"argc": len(args), "evn": len(events), "t": t}}
+run_tick(step, interval=50)
+`);
+    const pyTickVarRes = await runLiveBidirectionalSim({
+      shotPath: process.execPath,
+      shotArgs: [fakeShot],
+      command: [python, '-u', pyTickVar],
+      durationMs: 150,
+      tickMs: 16,
+      timeoutMs: 5000,
+      cwd: dir,
+    });
+    assert.ok(pyTickVarRes.simTrace.events.some((ev) => ev.set.argc === 2 && ev.set.evn === 1));
+  }
+
+  // 6. simEmitInfo parser helper.
+  const parsedEmit = simEmitInfo(
+    'noise\nsim_emit {"events":[{"t":200,"topic":"ac_on","value":true}],"emittedTotal":3,"emittedDropped":2}\n',
+  );
+  assert.deepEqual(parsedEmit, {
+    events: [{ t: 200, topic: 'ac_on', value: true }],
+    emittedTotal: 3,
+    emittedDropped: 2,
+  });
 });

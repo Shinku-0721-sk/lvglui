@@ -46,6 +46,14 @@ static int s_q_tail = 0;
 static int s_q_count = 0;
 static uint32_t s_q_dropped = 0;
 
+/* Fixed-capacity outbound command ring buffer (zero heap allocation). */
+static ui_mock_emit_event_t s_emit_queue[UI_MOCK_EMIT_CAP];
+static size_t s_emit_head = 0u;
+static size_t s_emit_tail = 0u;
+static size_t s_emit_count = 0u;
+static size_t s_emit_dropped = 0u;
+static uint32_t (*s_clock_fn)(void) = NULL;
+
 /* ---- runtime access coverage tracking (fixed capacity, zero heap) -------- */
 #define UI_MOCK_COV_STR_MAX 64
 
@@ -61,6 +69,7 @@ static cov_set_t s_sim_defined_keys;
 static cov_set_t s_sim_defined_topics;
 static cov_set_t s_accessed_topics;
 static cov_set_t s_consumed_topics;
+static cov_set_t s_emitted_topics;
 
 void ui_mock_coverage_reset(void)
 {
@@ -70,6 +79,7 @@ void ui_mock_coverage_reset(void)
     memset(&s_sim_defined_topics, 0, sizeof(s_sim_defined_topics));
     memset(&s_accessed_topics, 0, sizeof(s_accessed_topics));
     memset(&s_consumed_topics, 0, sizeof(s_consumed_topics));
+    memset(&s_emitted_topics, 0, sizeof(s_emitted_topics));
 }
 
 static int cov_set_contains(const cov_set_t * set, const char * value)
@@ -185,6 +195,9 @@ void ui_mock_dump_coverage_json(FILE * out)
     if(s_accessed_topics.count > 1) {
         qsort(s_accessed_topics.items, (size_t)s_accessed_topics.count, sizeof(s_accessed_topics.items[0]), cov_cmp_str);
     }
+    if(s_emitted_topics.count > 1) {
+        qsort(s_emitted_topics.items, (size_t)s_emitted_topics.count, sizeof(s_emitted_topics.items[0]), cov_cmp_str);
+    }
 
     fputs("sim_cov {\"accessedKeys\":", out);
     cov_write_json_array(out, &s_accessed_keys);
@@ -198,10 +211,13 @@ void ui_mock_dump_coverage_json(FILE * out)
     cov_write_json_array(out, &missing_topics);
     fputs(",\"unusedTopics\":", out);
     cov_write_json_array(out, &unused_topics);
+    fputs(",\"emittedTopics\":", out);
+    cov_write_json_array(out, &s_emitted_topics);
     {
         int any_truncated = s_accessed_keys.truncated || s_defined_keys.truncated
             || s_sim_defined_keys.truncated || s_sim_defined_topics.truncated
             || s_accessed_topics.truncated || s_consumed_topics.truncated
+            || s_emitted_topics.truncated
             || missing_keys.truncated || unused_keys.truncated
             || missing_topics.truncated || unused_topics.truncated;
         if(any_truncated) {
@@ -220,6 +236,7 @@ void ui_mock_dump_coverage_json(FILE * out)
             EMIT_TRUNC_SET(s_sim_defined_topics.truncated, "definedTopics");
             EMIT_TRUNC_SET(s_accessed_topics.truncated, "accessedTopics");
             EMIT_TRUNC_SET(s_consumed_topics.truncated, "consumedTopics");
+            EMIT_TRUNC_SET(s_emitted_topics.truncated, "emittedTopics");
             EMIT_TRUNC_SET(missing_keys.truncated, "missingKeys");
             EMIT_TRUNC_SET(unused_keys.truncated, "unusedKeys");
             EMIT_TRUNC_SET(missing_topics.truncated, "missingTopics");
@@ -240,6 +257,15 @@ void ui_mock_queue_clear(void)
     s_q_dropped = 0;
 }
 
+void ui_mock_emit_clear(void)
+{
+    memset(s_emit_queue, 0, sizeof(s_emit_queue));
+    s_emit_head = 0u;
+    s_emit_tail = 0u;
+    s_emit_count = 0u;
+    s_emit_dropped = 0u;
+}
+
 void ui_mock_clear_keep_coverage(void)
 {
     memset(s_entries, 0, sizeof(s_entries));
@@ -252,6 +278,7 @@ void ui_mock_clear(void)
     memset(s_entries, 0, sizeof(s_entries));
     s_count = 0;
     ui_mock_queue_clear();
+    ui_mock_emit_clear();
     ui_mock_coverage_reset();
 }
 
@@ -967,4 +994,129 @@ int ui_mock_msg_count(void)
 uint32_t ui_mock_msg_dropped(void)
 {
     return s_q_dropped;
+}
+
+/* ---- fixed-capacity outbound command ring buffer ----------------------- */
+
+void ui_mock_set_clock(uint32_t (*fn)(void))
+{
+    s_clock_fn = fn;
+}
+
+static size_t emit_utf8_limit(const char * s, size_t limit)
+{
+    size_t n = 0u;
+    while(n < limit && s[n] != '\0') n++;
+    if(s[n] == '\0') return n;
+    size_t end = n;
+    while(end > 0u && (((unsigned char)s[end - 1u]) & 0xC0u) == 0x80u) end--;
+    if(end > 0u) {
+        unsigned char lead = (unsigned char)s[end - 1u];
+        size_t need = 1u;
+        if((lead & 0xF8u) == 0xF0u) need = 4u;
+        else if((lead & 0xF0u) == 0xE0u) need = 3u;
+        else if((lead & 0xE0u) == 0xC0u) need = 2u;
+        if(end - 1u + need > n) n = end - 1u;
+    }
+    return n;
+}
+
+static int emit_prepare(const char * topic, ui_mock_val_type_t type, ui_mock_emit_event_t * out)
+{
+    if(!topic || !topic[0]) return -1;
+    size_t len = strlen(topic);
+    if(len > UI_MOCK_TOPIC_MAX || len >= sizeof(out->topic)) return -1;
+    if(s_emit_count >= UI_MOCK_EMIT_CAP) {
+        cov_set_add(&s_emitted_topics, topic);
+        s_emit_dropped++;
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->t_ms = s_clock_fn ? s_clock_fn() : 0u;
+    memcpy(out->topic, topic, len);
+    out->topic[len] = '\0';
+    out->type = type;
+    return 0;
+}
+
+static void emit_commit(const ui_mock_emit_event_t * ev)
+{
+    s_emit_queue[s_emit_tail] = *ev;
+    s_emit_tail = (s_emit_tail + 1u) % UI_MOCK_EMIT_CAP;
+    s_emit_count++;
+    cov_set_add(&s_emitted_topics, ev->topic);
+}
+
+int ui_mock_emit_int(const char * topic, int64_t val)
+{
+    ui_mock_emit_event_t ev;
+    if(emit_prepare(topic, UI_MOCK_VAL_INT, &ev) != 0) return -1;
+    ev.i_val = val;
+    ev.d_val = (double)val;
+    ev.b_val = val != 0 ? 1 : 0;
+    snprintf(ev.s_val, sizeof(ev.s_val), "%lld", (long long)val);
+    ev.s_val[UI_MOCK_MSG_STR_MAX] = '\0';
+    emit_commit(&ev);
+    return 0;
+}
+
+int ui_mock_emit_double(const char * topic, double val)
+{
+    if(!isfinite(val)) return -1;
+    if(val == 0.0) val = 0.0;
+    ui_mock_emit_event_t ev;
+    if(emit_prepare(topic, UI_MOCK_VAL_DOUBLE, &ev) != 0) return -1;
+    ev.d_val = val;
+    ev.i_val = (val >= (double)INT64_MIN && val <= 9223372036854775000.0) ? (int64_t)val : 0;
+    ev.b_val = val != 0.0 ? 1 : 0;
+    snprintf(ev.s_val, sizeof(ev.s_val), "%.15g", val);
+    ev.s_val[UI_MOCK_MSG_STR_MAX] = '\0';
+    emit_commit(&ev);
+    return 0;
+}
+
+int ui_mock_emit_bool(const char * topic, int val)
+{
+    ui_mock_emit_event_t ev;
+    if(emit_prepare(topic, UI_MOCK_VAL_BOOL, &ev) != 0) return -1;
+    int b = val != 0 ? 1 : 0;
+    ev.b_val = b;
+    ev.i_val = b;
+    ev.d_val = b ? 1.0 : 0.0;
+    strcpy(ev.s_val, b ? "true" : "false");
+    emit_commit(&ev);
+    return 0;
+}
+
+int ui_mock_emit_str(const char * topic, const char * val)
+{
+    if(!val) return -1;
+    ui_mock_emit_event_t ev;
+    if(emit_prepare(topic, UI_MOCK_VAL_STR, &ev) != 0) return -1;
+    size_t len = emit_utf8_limit(val, UI_MOCK_MSG_STR_MAX);
+    if(len > 0u) memcpy(ev.s_val, val, len);
+    ev.s_val[len] = '\0';
+    emit_commit(&ev);
+    return 0;
+}
+
+int ui_mock_emit_pop(ui_mock_emit_event_t * out)
+{
+    if(!out || s_emit_count == 0u) return 0;
+    *out = s_emit_queue[s_emit_head];
+    s_emit_queue[s_emit_head].topic[0] = '\0';
+    s_emit_queue[s_emit_head].s_val[0] = '\0';
+    s_emit_head = (s_emit_head + 1u) % UI_MOCK_EMIT_CAP;
+    s_emit_count--;
+    return 1;
+}
+
+size_t ui_mock_emit_count(void)
+{
+    return s_emit_count;
+}
+
+size_t ui_mock_emit_dropped(void)
+{
+    return s_emit_dropped;
 }

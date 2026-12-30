@@ -17,13 +17,20 @@ step_ms = 250
 total_ms = duration_ms()
 t = 0
 seq = 0
+auto_mode = False
 while t < total_ms:
     seq += 1
-    temp = round(22.0 + math.sin((seq + seed()) * 0.6) * 4.5, 1)
+    if auto_mode:
+        temp = round(21.0 + math.sin((seq + seed()) * 0.4) * 0.5, 1)
+        status = "AUTO"
+    else:
+        temp = round(22.0 + math.sin((seq + seed()) * 0.6) * 4.5, 1)
+        status = "OK" if temp < 26.0 else "WARM"
     lux = 320 + (seq % 5) * 40
-    status = "OK" if temp < 26.0 else "WARM"
     send(temp=temp, lux=lux, status=status)
     push("pulse", 70 + (seq % 12))
-    if not wait(step_ms):
-        break
+    events = wait(step_ms)
+    for ev in events:
+        if ev.get("topic") == "auto_mode":
+            auto_mode = bool(ev.get("value"))
     t += step_ms

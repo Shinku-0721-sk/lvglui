@@ -20,7 +20,7 @@ test('render keeps the stage when publish could not restore, and disarms cleanup
   assert.ok(branch, 'the unrestored branch is gone; the recovery contract changed');
 
   const body = branch[1];
-  const disarmAt = body.indexOf('stageCleanup = null;');
+  const disarmAt = Math.max(body.indexOf('stageCleanup = null;'), body.indexOf('plan.clearStageCleanup();'));
   const failAt = body.indexOf('fail(');
   assert.ok(disarmAt >= 0, 'the unrestored branch no longer disarms stage cleanup');
   assert.ok(failAt >= 0, 'the unrestored branch no longer returns a failure');
@@ -32,10 +32,13 @@ test('render keeps the stage when publish could not restore, and disarms cleanup
 });
 
 test('the success path still cleans the stage up', () => {
-  // Two bare assignments (the declaration is `let stageCleanup = null;`):
-  // one disarms for recovery, one resets after a successful cleanup.
-  const disarms = source.match(/^\s*stageCleanup = null;/gm) ?? [];
-  assert.equal(disarms.length, 2, 'expected the recovery disarm and the post-cleanup reset');
+  // Recovery disarm (`plan.clearStageCleanup();` inside finalizeRenderPlan)
+  // plus the post-cleanup reset (`stageCleanup = null;` inside cleanupTemp).
+  const resets = source.match(/^\s*stageCleanup = null;/gm) ?? [];
+  const clears = source.match(/^\s*plan\.clearStageCleanup\(\);/gm) ?? [];
+  assert.equal(resets.length, 1, 'expected the post-cleanup reset inside cleanupTemp');
+  assert.equal(clears.length, 1, 'expected the recovery disarm before fail()');
+  assert.match(source, /clearStageCleanup:\s*\(\)\s*=>\s*\{\s*stageCleanup = null;\s*\}/);
   assert.match(source, /^\s*let stageCleanup = null;$/m);
   // The cleanup call itself must still exist after the publish branch.
   assert.match(source, /if \(stageCleanup\) \{\n\s*try \{\n\s*stageCleanup\(\);/);

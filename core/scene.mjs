@@ -864,7 +864,17 @@ export function buildSceneFromRender(ctx, renderResult, options = {}) {
   const resolvedSimTrace = rawSimTrace !== null && rawSimTrace !== undefined
     ? validateSimTrace(rawSimTrace)
     : null;
-  const resolvedSimMeta = options.simMeta ?? renderResult?.simMeta ?? null;
+  const resolvedSimMeta = options.simMeta ?? renderResult?.simMeta ?? (meta.sim
+    ? {
+        mode: meta.sim.mode ?? 'trace',
+        eventCount: meta.sim.events ?? 0,
+        setOps: meta.sim.set ?? 0,
+        pushOps: meta.sim.push ?? 0,
+        emittedCount: meta.sim.emittedCount ?? 0,
+        emittedDropped: meta.sim.emittedDropped ?? 0,
+        emittedTopics: Array.isArray(meta.sim.emittedTopics) ? meta.sim.emittedTopics : [],
+      }
+    : null);
   const resolvedFramesExplicit = options.framesExplicit !== undefined
     ? options.framesExplicit
     : (meta.framesExplicit ?? renderResult?.framesExplicit);
@@ -1112,12 +1122,13 @@ export function replayScene(ctx, opts = {}) {
 
   const actualSha256 = renderRes.meta?.png?.sha256 ?? null;
   const actualVirtualTimeMs = renderRes.meta?.virtualTimeMs ?? null;
-  const baselineSha256 = baselineStep
-    ? (baselineStep.sha256 ?? null)
-    : (!branched && targetStep === totalSavedSteps ? (scene.baseline?.finalSha256 ?? null) : null);
-  const baselineVirtualTimeMs = baselineStep
-    ? (baselineStep.virtualTimeMs ?? null)
-    : (!branched && targetStep === totalSavedSteps ? (scene.baseline?.virtualTimeMs ?? null) : null);
+  const isFullReplay = !branched && targetStep === totalSavedSteps;
+  const baselineSha256 = isFullReplay
+    ? (scene.baseline?.finalSha256 ?? baselineStep?.sha256 ?? null)
+    : (baselineStep?.sha256 ?? null);
+  const baselineVirtualTimeMs = isFullReplay
+    ? (scene.baseline?.virtualTimeMs ?? baselineStep?.virtualTimeMs ?? null)
+    : (baselineStep?.virtualTimeMs ?? null);
   const hasBaseline = baselineSha256 !== null || baselineVirtualTimeMs !== null;
   const pixelMatch = baselineSha256 !== null && actualSha256 !== null
     ? actualSha256 === baselineSha256

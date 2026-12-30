@@ -29,3 +29,8 @@ int ui_port_pop_pulse(ui_port_msg_t * out)
     (void)out;
     return 0; /* TODO: pop a real pulse event */
 }
+
+void ui_port_set_auto_mode(bool on)
+{
+    (void)on; /* TODO: enable or disable automatic temperature control */
+}

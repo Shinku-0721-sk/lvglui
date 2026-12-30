@@ -115,6 +115,7 @@ test('M24a sim-queue: lossless FIFO queue, Fast Skip, baked offline replay, and 
     accessedTopics: ['pulse'],
     missingTopics: [],
     unusedTopics: [],
+    emittedTopics: [],
   });
   assert.deepEqual(r1.meta.sim.warnings, []);
 

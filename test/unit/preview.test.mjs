@@ -40,7 +40,7 @@ test('LAUNCHER_SOURCES covers every file the preview launcher is built from', ()
   }
 });
 
-test('host ABI declares and exports 23 symbols including pointer, keypad, encoder, mock and sim', () => {
+test('host ABI declares and exports 27 symbols including pointer, keypad, encoder, mock, emit and sim', () => {
   const toolDir = path.resolve(import.meta.dirname, '../..');
   const def = fs.readFileSync(path.join(toolDir, 'host/ui.def'), 'utf8');
   const exports = def
@@ -48,7 +48,7 @@ test('host ABI declares and exports 23 symbols including pointer, keypad, encode
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('LIBRARY') && !line.startsWith('EXPORTS') && !line.startsWith(';'));
 
-  assert.equal(exports.length, 23);
+  assert.equal(exports.length, 27);
   assert.deepEqual(exports, [
     'ui_attach',
     'ui_tick',
@@ -67,6 +67,10 @@ test('host ABI declares and exports 23 symbols including pointer, keypad, encode
     'ui_mem_info',
     'ui_mock_load_file',
     'ui_mock_clear',
+    'ui_mock_emit_int',
+    'ui_mock_emit_double',
+    'ui_mock_emit_bool',
+    'ui_mock_emit_str',
     'ui_sim_load_file',
     'ui_sim_clear',
     'ui_sim_reset',

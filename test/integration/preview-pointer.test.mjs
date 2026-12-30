@@ -37,6 +37,10 @@ const EXPECTED_EXPORTS = [
   'ui_mem_info',
   'ui_mock_load_file',
   'ui_mock_clear',
+  'ui_mock_emit_int',
+  'ui_mock_emit_double',
+  'ui_mock_emit_bool',
+  'ui_mock_emit_str',
   'ui_sim_load_file',
   'ui_sim_clear',
   'ui_sim_reset',
@@ -324,6 +328,8 @@ int wmain(int argc, wchar_t **argv)
         "ui_goto_page", "ui_scroll", "ui_wheel", "ui_pointer_event",
         "ui_key_event", "ui_encoder_event", "ui_mem_info",
         "ui_mock_load_file", "ui_mock_clear",
+        "ui_mock_emit_int", "ui_mock_emit_double",
+        "ui_mock_emit_bool", "ui_mock_emit_str",
         "ui_sim_load_file", "ui_sim_clear", "ui_sim_reset",
         "ui_sim_step_to", "ui_sim_get_info", "ui_sim_set_tick_ms"
     };

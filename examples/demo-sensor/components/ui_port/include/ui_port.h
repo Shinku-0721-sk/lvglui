@@ -21,6 +21,7 @@ double ui_port_get_temp(void);
 int64_t ui_port_get_lux(void);
 const char * ui_port_get_status(void);
 int ui_port_pop_pulse(ui_port_msg_t * out);
+void ui_port_set_auto_mode(bool on);
 
 #ifdef __cplusplus
 }

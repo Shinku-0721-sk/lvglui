@@ -54,6 +54,8 @@
 #define DRAG_SETTLE_MS (4 * FRAME_MS)
 #define MOCK_SETTLE_MS FRAME_MS
 #define MAX_TARGET_NAME 64
+#define LIVE_RES_PREFIX "LVGLUI_LIVE_RES "
+#define LIVE_MAX_LINE_BYTES (1024u * 1024u)
 /* #3a3f47 rounded to RGB565: R=round(58*31/255)=7, G=round(63*63/255)=16, B=round(71*31/255)=9 */
 #define ROUND_BEZEL_RGB565 0x3A09u
 
@@ -442,6 +444,7 @@ static uint16_t *alloc_round_masked_rgb565(const void *pixels, int w, int h)
 }
 
 static int g_round_mask = 0;
+static int g_sim_live = 0;
 
 static int parse_int_in_range(const char *s, int min_v, int max_v, int *out)
 {
@@ -468,7 +471,7 @@ static int parse_uint32_in_range(const char *s, uint32_t max_v, uint32_t *out)
 static void tick_advance(int ms)
 {
     if(ms <= 0) return;
-    if(ui_sim_is_loaded() || ui_sim_tick_ms() != FRAME_MS) {
+    if(g_sim_live || ui_sim_is_loaded() || ui_sim_tick_ms() != FRAME_MS) {
         ui_sim_advance_to(ui_tick_get() + (uint32_t)ms);
         return;
     }
@@ -562,6 +565,753 @@ static int list_pages(const char *path)
     return 0;
 }
 
+/* ---- pure C11 live bidirectional JSONL helpers ------------------------- */
+
+static void live_write_json_string(FILE *out, const char *s)
+{
+    fputc('"', out);
+    if(s) {
+        for(const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+            unsigned char c = *p;
+            switch(c) {
+                case '"':  fputs("\\\"", out); break;
+                case '\\': fputs("\\\\", out); break;
+                case '\b': fputs("\\b", out); break;
+                case '\f': fputs("\\f", out); break;
+                case '\n': fputs("\\n", out); break;
+                case '\r': fputs("\\r", out); break;
+                case '\t': fputs("\\t", out); break;
+                default:
+                    if(c < 0x20u) fprintf(out, "\\u%04x", (unsigned int)c);
+                    else fputc((int)c, out);
+                    break;
+            }
+        }
+    }
+    fputc('"', out);
+}
+
+static void live_write_emitted_array(FILE *out, size_t *total_out)
+{
+    ui_mock_emit_event_t ev;
+    int first = 1;
+    fputc('[', out);
+    while(ui_mock_emit_pop(&ev)) {
+        if(!first) fputc(',', out);
+        first = 0;
+        if(total_out) (*total_out)++;
+        fprintf(out, "{\"t\":%u,\"topic\":", (unsigned)ev.t_ms);
+        live_write_json_string(out, ev.topic);
+        fputs(",\"value\":", out);
+        switch(ev.type) {
+            case UI_MOCK_VAL_INT:
+                fprintf(out, "%lld", (long long)ev.i_val);
+                break;
+            case UI_MOCK_VAL_DOUBLE:
+                if(isfinite(ev.d_val)) fprintf(out, "%.15g", ev.d_val);
+                else fputs("0", out);
+                break;
+            case UI_MOCK_VAL_BOOL:
+                fputs(ev.b_val ? "true" : "false", out);
+                break;
+            case UI_MOCK_VAL_STR:
+            default:
+                live_write_json_string(out, ev.s_val);
+                break;
+        }
+        fputc('}', out);
+    }
+    fputc(']', out);
+}
+
+static void dump_sim_emit_json(FILE *out)
+{
+    size_t count = ui_mock_emit_count();
+    size_t dropped = ui_mock_emit_dropped();
+    if(count == 0u && dropped == 0u) return;
+    size_t total = 0u;
+    fputs("sim_emit {\"events\":", out);
+    live_write_emitted_array(out, &total);
+    fprintf(out, ",\"emittedTotal\":%zu,\"emittedDropped\":%zu}\n", total, dropped);
+}
+
+static void live_skip_ws(const char **pp)
+{
+    const char *p = *pp;
+    while(*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    *pp = p;
+}
+
+static int live_hex_val(char c)
+{
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int live_parse_hex4(const char **pp, uint32_t *out)
+{
+    const char *p = *pp;
+    uint32_t v = 0u;
+    for(int i = 0; i < 4; i++) {
+        int h = live_hex_val(p[i]);
+        if(h < 0) return -1;
+        v = (v << 4) | (uint32_t)h;
+    }
+    *out = v;
+    *pp = p + 4;
+    return 0;
+}
+
+static int live_append_utf8(char *out, size_t max_bytes, size_t *len, uint32_t cp)
+{
+    char enc[4];
+    size_t n = 0u;
+    if(cp == 0u || cp > 0x10FFFFu) return -1;
+    if(cp <= 0x7Fu) {
+        enc[0] = (char)cp;
+        n = 1u;
+    }
+    else if(cp <= 0x7FFu) {
+        enc[0] = (char)(0xC0u | (cp >> 6));
+        enc[1] = (char)(0x80u | (cp & 0x3Fu));
+        n = 2u;
+    }
+    else if(cp <= 0xFFFFu) {
+        enc[0] = (char)(0xE0u | (cp >> 12));
+        enc[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        enc[2] = (char)(0x80u | (cp & 0x3Fu));
+        n = 3u;
+    }
+    else {
+        enc[0] = (char)(0xF0u | (cp >> 18));
+        enc[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        enc[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        enc[3] = (char)(0x80u | (cp & 0x3Fu));
+        n = 4u;
+    }
+    if(*len + n > max_bytes) return -1;
+    memcpy(out + *len, enc, n);
+    *len += n;
+    return 0;
+}
+
+static int live_parse_string(const char **pp, char *out, size_t max_bytes)
+{
+    const char *p = *pp;
+    size_t len = 0u;
+    if(*p != '"') return -1;
+    p++;
+    while(*p != '\0' && *p != '"') {
+        unsigned char c = (unsigned char)*p++;
+        if(c < 0x20u) return -1;
+        if(c == '\\') {
+            char esc = *p++;
+            switch(esc) {
+                case '"':  c = '"';  break;
+                case '\\': c = '\\'; break;
+                case '/':  c = '/';  break;
+                case 'b':  c = '\b'; break;
+                case 'f':  c = '\f'; break;
+                case 'n':  c = '\n'; break;
+                case 'r':  c = '\r'; break;
+                case 't':  c = '\t'; break;
+                case 'u': {
+                    uint32_t cp = 0u;
+                    if(live_parse_hex4(&p, &cp) != 0) return -1;
+                    if(cp >= 0xD800u && cp <= 0xDBFFu) {
+                        uint32_t lo = 0u;
+                        if(p[0] != '\\' || p[1] != 'u') return -1;
+                        p += 2;
+                        if(live_parse_hex4(&p, &lo) != 0) return -1;
+                        if(lo < 0xDC00u || lo > 0xDFFFu) return -1;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    }
+                    else if(cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        return -1;
+                    }
+                    if(live_append_utf8(out, max_bytes, &len, cp) != 0) return -1;
+                    continue;
+                }
+                default:
+                    return -1;
+            }
+        }
+        if(len + 1u > max_bytes) return -1;
+        out[len++] = (char)c;
+    }
+    if(*p != '"') return -1;
+    out[len] = '\0';
+    *pp = p + 1;
+    return 0;
+}
+
+static int live_parse_number(const char **pp, int *is_int, int64_t *i_val, double *d_val)
+{
+    const char *start = *pp;
+    const char *p = start;
+    int has_frac_or_exp = 0;
+    if(*p == '-') p++;
+    if(*p == '0') {
+        p++;
+    }
+    else if(*p >= '1' && *p <= '9') {
+        while(*p >= '0' && *p <= '9') p++;
+    }
+    else {
+        return -1;
+    }
+    if(*p == '.') {
+        has_frac_or_exp = 1;
+        p++;
+        if(*p < '0' || *p > '9') return -1;
+        while(*p >= '0' && *p <= '9') p++;
+    }
+    if(*p == 'e' || *p == 'E') {
+        has_frac_or_exp = 1;
+        p++;
+        if(*p == '+' || *p == '-') p++;
+        if(*p < '0' || *p > '9') return -1;
+        while(*p >= '0' && *p <= '9') p++;
+    }
+    size_t raw_len = (size_t)(p - start);
+    if(raw_len == 0u || raw_len > 64u) return -1;
+    char tmp[65];
+    memcpy(tmp, start, raw_len);
+    tmp[raw_len] = '\0';
+
+    errno = 0;
+    char *end = NULL;
+    double dv = strtod(tmp, &end);
+    if(end != tmp + raw_len || errno == ERANGE || !isfinite(dv)) return -1;
+    if(dv == 0.0) dv = 0.0;
+    *d_val = dv;
+    *is_int = 0;
+    *i_val = 0;
+    if(!has_frac_or_exp) {
+        errno = 0;
+        char *iend = NULL;
+        long long iv = strtoll(tmp, &iend, 10);
+        if(iend == tmp + raw_len && errno != ERANGE) {
+            *is_int = 1;
+            *i_val = (int64_t)iv;
+        }
+    }
+    *pp = p;
+    return 0;
+}
+
+static int live_parse_json_value(const char **pp, ui_mock_val_type_t *type_out,
+                                 int64_t *i_out, double *d_out, int *b_out,
+                                 char *s_out, size_t s_max)
+{
+    const char *p = *pp;
+    live_skip_ws(&p);
+    if(*p == '"') {
+        *type_out = UI_MOCK_VAL_STR;
+        if(live_parse_string(&p, s_out, s_max) != 0) return -1;
+        *pp = p;
+        return 0;
+    }
+    if(strncmp(p, "true", 4) == 0 && (p[4] == ',' || p[4] == '}' || p[4] == ']' || p[4] == ' ' || p[4] == '\t' || p[4] == '\r' || p[4] == '\n' || p[4] == '\0')) {
+        *type_out = UI_MOCK_VAL_BOOL;
+        *b_out = 1;
+        *i_out = 1;
+        *d_out = 1.0;
+        *pp = p + 4;
+        return 0;
+    }
+    if(strncmp(p, "false", 5) == 0 && (p[5] == ',' || p[5] == '}' || p[5] == ']' || p[5] == ' ' || p[5] == '\t' || p[5] == '\r' || p[5] == '\n' || p[5] == '\0')) {
+        *type_out = UI_MOCK_VAL_BOOL;
+        *b_out = 0;
+        *i_out = 0;
+        *d_out = 0.0;
+        *pp = p + 5;
+        return 0;
+    }
+    if(*p == '-' || (*p >= '0' && *p <= '9')) {
+        int is_int = 0;
+        if(live_parse_number(&p, &is_int, i_out, d_out) != 0) return -1;
+        *type_out = is_int ? UI_MOCK_VAL_INT : UI_MOCK_VAL_DOUBLE;
+        *pp = p;
+        return 0;
+    }
+    return -1;
+}
+
+static int live_parse_and_apply_set(const char **pp, size_t *set_ops_out, int *had_op_out)
+{
+    const char *p = *pp;
+    live_skip_ws(&p);
+    if(*p != '{') return -1;
+    p++;
+    live_skip_ws(&p);
+    if(*p == '}') {
+        *pp = p + 1;
+        return 0;
+    }
+    for(;;) {
+        char key[UI_MOCK_MAX_KEY + 1];
+        if(live_parse_string(&p, key, UI_MOCK_MAX_KEY) != 0 || key[0] == '\0') return -1;
+        live_skip_ws(&p);
+        if(*p != ':') return -1;
+        p++;
+        ui_mock_val_type_t vtype = UI_MOCK_VAL_INT;
+        int64_t iv = 0;
+        double dv = 0.0;
+        int bv = 0;
+        char sv[UI_MOCK_MAX_STR + 1];
+        sv[0] = '\0';
+        if(live_parse_json_value(&p, &vtype, &iv, &dv, &bv, sv, UI_MOCK_MAX_STR) != 0) return -1;
+        int rc = -1;
+        switch(vtype) {
+            case UI_MOCK_VAL_INT:    rc = ui_mock_set_int(key, iv); break;
+            case UI_MOCK_VAL_DOUBLE: rc = ui_mock_set_double(key, dv); break;
+            case UI_MOCK_VAL_BOOL:   rc = ui_mock_set_bool(key, bv); break;
+            case UI_MOCK_VAL_STR:    rc = ui_mock_set_str(key, sv); break;
+        }
+        if(rc != 0) return -1;
+        if(set_ops_out) (*set_ops_out)++;
+        if(had_op_out) *had_op_out = 1;
+        live_skip_ws(&p);
+        if(*p == ',') {
+            p++;
+            live_skip_ws(&p);
+            if(*p == '}') return -1;
+            continue;
+        }
+        if(*p == '}') {
+            *pp = p + 1;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+static int live_parse_and_apply_push(const char **pp, uint32_t cur_t, size_t *push_ops_out, int *had_op_out)
+{
+    const char *p = *pp;
+    live_skip_ws(&p);
+    if(*p != '[') return -1;
+    p++;
+    live_skip_ws(&p);
+    if(*p == ']') {
+        *pp = p + 1;
+        return 0;
+    }
+    for(;;) {
+        live_skip_ws(&p);
+        if(*p != '{') return -1;
+        p++;
+        live_skip_ws(&p);
+        char topic[UI_MOCK_KEY_MAX];
+        topic[0] = '\0';
+        int has_topic = 0;
+        int has_val = 0;
+        int has_type = 0;
+        ui_mock_val_type_t declared_type = UI_MOCK_VAL_INT;
+        ui_mock_val_type_t vtype = UI_MOCK_VAL_INT;
+        int64_t iv = 0;
+        double dv = 0.0;
+        int bv = 0;
+        char sv[UI_MOCK_MSG_STR_MAX + 1];
+        sv[0] = '\0';
+
+        for(;;) {
+            char field[32];
+            if(live_parse_string(&p, field, sizeof(field) - 1u) != 0) return -1;
+            live_skip_ws(&p);
+            if(*p != ':') return -1;
+            p++;
+            live_skip_ws(&p);
+            if(strcmp(field, "topic") == 0) {
+                if(live_parse_string(&p, topic, UI_MOCK_TOPIC_MAX) != 0 || topic[0] == '\0') return -1;
+                has_topic = 1;
+            }
+            else if(strcmp(field, "type") == 0) {
+                char tname[16];
+                if(live_parse_string(&p, tname, sizeof(tname) - 1u) != 0) return -1;
+                if(strcmp(tname, "int") == 0) declared_type = UI_MOCK_VAL_INT;
+                else if(strcmp(tname, "double") == 0) declared_type = UI_MOCK_VAL_DOUBLE;
+                else if(strcmp(tname, "bool") == 0) declared_type = UI_MOCK_VAL_BOOL;
+                else if(strcmp(tname, "str") == 0) declared_type = UI_MOCK_VAL_STR;
+                else return -1;
+                has_type = 1;
+            }
+            else if(strcmp(field, "value") == 0) {
+                if(live_parse_json_value(&p, &vtype, &iv, &dv, &bv, sv, UI_MOCK_MSG_STR_MAX) != 0) return -1;
+                has_val = 1;
+            }
+            else {
+                return -1;
+            }
+            live_skip_ws(&p);
+            if(*p == ',') {
+                p++;
+                live_skip_ws(&p);
+                if(*p == '}') return -1;
+                continue;
+            }
+            if(*p == '}') {
+                p++;
+                break;
+            }
+            return -1;
+        }
+        if(!has_topic || !has_val) return -1;
+        ui_mock_val_type_t eff_type = has_type ? declared_type : vtype;
+        if(eff_type == UI_MOCK_VAL_INT && vtype == UI_MOCK_VAL_INT) {
+            (void)ui_mock_push_int(cur_t, topic, iv);
+        }
+        else if(eff_type == UI_MOCK_VAL_DOUBLE && (vtype == UI_MOCK_VAL_DOUBLE || vtype == UI_MOCK_VAL_INT)) {
+            (void)ui_mock_push_double(cur_t, topic, dv);
+        }
+        else if(eff_type == UI_MOCK_VAL_BOOL && vtype == UI_MOCK_VAL_BOOL) {
+            (void)ui_mock_push_bool(cur_t, topic, bv);
+        }
+        else if(eff_type == UI_MOCK_VAL_STR && vtype == UI_MOCK_VAL_STR) {
+            (void)ui_mock_push_str(cur_t, topic, sv);
+        }
+        else {
+            return -1;
+        }
+        if(push_ops_out) (*push_ops_out)++;
+        if(had_op_out) *had_op_out = 1;
+
+        live_skip_ws(&p);
+        if(*p == ',') {
+            p++;
+            live_skip_ws(&p);
+            if(*p == ']') return -1;
+            continue;
+        }
+        if(*p == ']') {
+            *pp = p + 1;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+static int live_parse_cmd_line(const char *line, uint32_t cur_t,
+                               int *is_finish_out, uint32_t *target_t_out,
+                               size_t *events_out, size_t *set_ops_out, size_t *push_ops_out)
+{
+    const char *p = line;
+    int has_cmd = 0;
+    int is_finish = 0;
+    int has_t = 0;
+    uint32_t target_t = cur_t;
+    int had_op = 0;
+
+    live_skip_ws(&p);
+    if(*p != '{') return -1;
+    p++;
+    live_skip_ws(&p);
+    if(*p == '}') return -1;
+
+    for(;;) {
+        char field[32];
+        if(live_parse_string(&p, field, sizeof(field) - 1u) != 0) return -1;
+        live_skip_ws(&p);
+        if(*p != ':') return -1;
+        p++;
+        live_skip_ws(&p);
+
+        if(strcmp(field, "cmd") == 0) {
+            char cmd[32];
+            if(live_parse_string(&p, cmd, sizeof(cmd) - 1u) != 0) return -1;
+            if(strcmp(cmd, "step") == 0) is_finish = 0;
+            else if(strcmp(cmd, "finish") == 0) is_finish = 1;
+            else return -1;
+            has_cmd = 1;
+        }
+        else if(strcmp(field, "t") == 0) {
+            int is_int = 0;
+            int64_t iv = 0;
+            double dv = 0.0;
+            if(live_parse_number(&p, &is_int, &iv, &dv) != 0 || !is_int || iv < 0 || iv > (int64_t)SIM_MAX_DURATION_MS) {
+                return -1;
+            }
+            target_t = (uint32_t)iv;
+            has_t = 1;
+        }
+        else if(strcmp(field, "set") == 0) {
+            if(live_parse_and_apply_set(&p, set_ops_out, &had_op) != 0) return -1;
+        }
+        else if(strcmp(field, "push") == 0) {
+            if(live_parse_and_apply_push(&p, cur_t, push_ops_out, &had_op) != 0) return -1;
+        }
+        else {
+            return -1;
+        }
+
+        live_skip_ws(&p);
+        if(*p == ',') {
+            p++;
+            live_skip_ws(&p);
+            if(*p == '}') return -1;
+            continue;
+        }
+        if(*p == '}') {
+            p++;
+            break;
+        }
+        return -1;
+    }
+    live_skip_ws(&p);
+    if(*p != '\0' || !has_cmd) return -1;
+    if(!is_finish && !has_t) target_t = cur_t;
+    if(had_op && events_out) (*events_out)++;
+    *is_finish_out = is_finish;
+    *target_t_out = target_t;
+    return 0;
+}
+
+static int live_read_line(FILE *in, char **buf_out, size_t *cap_out, int *eof_out, int *too_long_out)
+{
+    size_t cap = *cap_out;
+    char *buf = *buf_out;
+    if(!buf || cap == 0u) {
+        cap = 4096u;
+        buf = (char *)malloc(cap);
+        if(!buf) return -1;
+        *buf_out = buf;
+        *cap_out = cap;
+    }
+    size_t len = 0u;
+    int saw_any = 0;
+    *eof_out = 0;
+    *too_long_out = 0;
+    for(;;) {
+        int ch = fgetc(in);
+        if(ch == EOF) {
+            if(ferror(in)) return -1;
+            if(!saw_any) {
+                *eof_out = 1;
+                return 0;
+            }
+            break;
+        }
+        saw_any = 1;
+        if(ch == '\n') break;
+        if(ch == '\0') return -1;
+        if(len >= LIVE_MAX_LINE_BYTES) {
+            *too_long_out = 1;
+            return -1;
+        }
+        if(len + 2u > cap) {
+            size_t next = cap * 2u;
+            if(next > LIVE_MAX_LINE_BYTES + 2u) next = LIVE_MAX_LINE_BYTES + 2u;
+            char *grown = (char *)realloc(buf, next);
+            if(!grown) return -1;
+            buf = grown;
+            *buf_out = buf;
+            *cap_out = next;
+        }
+        buf[len++] = (char)ch;
+    }
+    if(len > 0u && buf[len - 1u] == '\r') len--;
+    buf[len] = '\0';
+    return 1;
+}
+
+typedef struct {
+    const step_t *steps;
+    int step_count;
+    const char *step_out;
+    uint32_t init_target;
+    int baseline_captured;
+    int next_step_idx;
+    int step_active;
+    int pending_wait_rem;
+    ui_gesture_coords_t coords;
+    char err_msg[256];
+} live_sched_t;
+
+static int live_start_current_step(live_sched_t *s)
+{
+    int idx = s->next_step_idx;
+    const step_t *step = &s->steps[idx];
+    ui_gesture_coords_t coords = { step->x1, step->y1, step->x2, step->y2 };
+    if(step->named) {
+        char err[256];
+        err[0] = '\0';
+        if(ui_resolve_target(step->target, step->dir, step->percent, step->is_drag_pct,
+                             &coords, err, (int)sizeof(err)) != 0) {
+            snprintf(s->err_msg, sizeof(s->err_msg), "step %d (%s @%s): %s",
+                     idx + 1, step_type_name(step->type), step->target,
+                     err[0] ? err : "target resolution failed");
+            return -1;
+        }
+    }
+    int ok = 0;
+    int wait_rem = 0;
+    switch(step->type) {
+        case STEP_TAP:
+            ok = ui_tap(coords.x1, coords.y1) == 0;
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_LONGPRESS:
+            ok = ui_longpress(coords.x1, coords.y1, step->hold_ms) == 0;
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_SWIPE:
+            ok = ui_swipe(coords.x1, coords.y1, coords.x2, coords.y2, step->duration_ms, 0) == 0;
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_DRAG:
+            if(step->is_drag_pct && coords.x1 == coords.x2 && coords.y1 == coords.y2) {
+                ui_wait(step->duration_ms + DRAG_SETTLE_MS);
+                ok = 1;
+            }
+            else {
+                ok = ui_swipe(coords.x1, coords.y1, coords.x2, coords.y2,
+                              step->duration_ms, DRAG_SETTLE_MS) == 0;
+            }
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_WAIT:
+            ok = 1;
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_KEY:
+            ok = ui_key(step->key_code, 0) == 0;
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_ENC_TURN:
+            ok = ui_encoder_turn(step->enc_steps, 0) == 0;
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_ENC_PRESS:
+            ok = ui_encoder_press(step->hold_ms, 0) == 0;
+            wait_rem = step->wait_ms;
+            break;
+        case STEP_MOCK:
+            if(ui_mock_load_file(step->mock_path) != 0) {
+                snprintf(s->err_msg, sizeof(s->err_msg), "step %d (mock): cannot load mock file: %s",
+                         idx + 1, step->mock_path);
+                return -1;
+            }
+            ok = 1;
+            wait_rem = MOCK_SETTLE_MS;
+            break;
+        case STEP_MOCK_MERGE:
+            if(ui_mock_merge_file(step->mock_path) != 0) {
+                snprintf(s->err_msg, sizeof(s->err_msg), "step %d (mock_merge): cannot merge mock file: %s",
+                         idx + 1, step->mock_path);
+                return -1;
+            }
+            ok = 1;
+            wait_rem = MOCK_SETTLE_MS;
+            break;
+        case STEP_MOCK_CLEAR:
+            ui_mock_clear_keep_coverage();
+            ok = 1;
+            wait_rem = MOCK_SETTLE_MS;
+            break;
+    }
+    if(!ok) {
+        if(step->named) {
+            snprintf(s->err_msg, sizeof(s->err_msg), "cannot inject step %d (%s @%s)",
+                     idx + 1, step_type_name(step->type), step->target);
+        }
+        else {
+            snprintf(s->err_msg, sizeof(s->err_msg), "cannot inject step %d", idx + 1);
+        }
+        return -1;
+    }
+    s->coords = coords;
+    s->pending_wait_rem = wait_rem;
+    s->step_active = 1;
+    return 0;
+}
+
+static int live_capture_current_step(live_sched_t *s)
+{
+    int idx = s->next_step_idx;
+    if(capture_tap(s->step_out, idx + 1, &s->steps[idx], &s->coords) != 0) {
+        snprintf(s->err_msg, sizeof(s->err_msg), "cannot write step %d framebuffer", idx + 1);
+        return -1;
+    }
+    s->step_active = 0;
+    s->pending_wait_rem = 0;
+    s->next_step_idx++;
+    return 0;
+}
+
+static int live_advance_to(live_sched_t *s, uint32_t target_ms)
+{
+    for(;;) {
+        uint32_t cur_t = ui_tick_get();
+        if(s->step_count > 0 && !s->baseline_captured && cur_t >= s->init_target) {
+            if(capture_tap(s->step_out, 0, NULL, NULL) != 0) {
+                snprintf(s->err_msg, sizeof(s->err_msg), "cannot write initial baseline framebuffer");
+                return -1;
+            }
+            s->baseline_captured = 1;
+        }
+        if(s->step_count > 0 && s->baseline_captured && s->next_step_idx < s->step_count) {
+            if(!s->step_active) {
+                if(live_start_current_step(s) != 0) return -1;
+            }
+            if(s->pending_wait_rem == 0) {
+                if(live_capture_current_step(s) != 0) return -1;
+                continue;
+            }
+            cur_t = ui_tick_get();
+            if(cur_t >= target_ms) return 0;
+            uint32_t avail = target_ms - cur_t;
+            uint32_t chunk = (avail < (uint32_t)s->pending_wait_rem)
+                ? avail
+                : (uint32_t)s->pending_wait_rem;
+            ui_sim_advance_to(cur_t + chunk);
+            s->pending_wait_rem -= (int)chunk;
+            if(s->pending_wait_rem == 0) {
+                if(live_capture_current_step(s) != 0) return -1;
+            }
+            continue;
+        }
+        if(cur_t >= target_ms) return 0;
+        uint32_t next_stop = target_ms;
+        if(s->step_count > 0 && !s->baseline_captured && s->init_target > cur_t && s->init_target < next_stop) {
+            next_stop = s->init_target;
+        }
+        ui_sim_advance_to(next_stop);
+    }
+}
+
+static int live_finish_steps(live_sched_t *s)
+{
+    if(s->step_count <= 0) return 0;
+    if(!s->baseline_captured) {
+        if(ui_tick_get() < s->init_target) {
+            ui_sim_advance_to(s->init_target);
+        }
+        if(capture_tap(s->step_out, 0, NULL, NULL) != 0) {
+            snprintf(s->err_msg, sizeof(s->err_msg), "cannot write initial baseline framebuffer");
+            return -1;
+        }
+        s->baseline_captured = 1;
+    }
+    while(s->next_step_idx < s->step_count) {
+        if(!s->step_active) {
+            if(live_start_current_step(s) != 0) return -1;
+        }
+        if(s->pending_wait_rem > 0) {
+            uint32_t cur_t = ui_tick_get();
+            uint32_t dst = ((uint32_t)s->pending_wait_rem > UINT32_MAX - cur_t)
+                ? UINT32_MAX
+                : (cur_t + (uint32_t)s->pending_wait_rem);
+            ui_sim_advance_to(dst);
+            s->pending_wait_rem = 0;
+        }
+        if(live_capture_current_step(s) != 0) return -1;
+    }
+    return 0;
+}
+
 #if defined(_WIN32)
 /* wmain hands us the real Unicode command line. The rest of the file keeps
  * working on UTF-8 so every path can be reopened through
@@ -647,6 +1397,9 @@ int main(int argc, char ** argv)
                 return 2;
             }
             sim_trace_path = argv[++i];
+        }
+        else if(strcmp(argv[i], "--sim-live") == 0) {
+            g_sim_live = 1;
         }
         else if(strcmp(argv[i], "--sim-duration") == 0) {
             if(i + 1 >= argc || !parse_uint32_in_range(argv[++i], SIM_MAX_DURATION_MS, &sim_duration_ms)) {
@@ -734,6 +1487,14 @@ int main(int argc, char ** argv)
                 "without --list-pages\n");
         return 2;
     }
+    if(g_sim_live && sim_trace_path) {
+        fprintf(stderr, "--sim-live and --sim-trace cannot be used together\n");
+        return 2;
+    }
+    if(g_sim_live && pages_path) {
+        fprintf(stderr, "--sim-live cannot be used with --list-pages\n");
+        return 2;
+    }
     if(pages_path) return list_pages(pages_path);
 
     ui_mock_coverage_reset();
@@ -776,7 +1537,7 @@ int main(int argc, char ** argv)
         return 1;
     }
     if(ui_sim_is_loaded()) ui_set_sim_hook(ui_sim_tick_hook);
-    if(ui_sim_is_loaded() || has_sim_duration || has_tick_flag || has_sim_init_ms) {
+    if(g_sim_live || ui_sim_is_loaded() || has_sim_duration || has_tick_flag || has_sim_init_ms) {
         ui_set_tick_ms(ui_sim_tick_ms());
         ui_set_advance_fn(ui_sim_advance_by);
     }
@@ -788,7 +1549,121 @@ int main(int argc, char ** argv)
         ui_mock_clear();
         return 2;
     }
-    if(!ui_sim_is_loaded() && !has_sim_duration && !has_tick_flag && !has_sim_init_ms) {
+
+    size_t live_events = 0u;
+    size_t live_set_ops = 0u;
+    size_t live_push_ops = 0u;
+    size_t live_emitted_total = 0u;
+
+    if(g_sim_live) {
+        uint32_t warmup_ms = (frames > 0) ? (uint32_t)frames * (uint32_t)ui_sim_tick_ms() : 0u;
+        uint32_t init_target = has_sim_init_ms ? sim_init_ms : warmup_ms;
+        if(!has_sim_init_ms && step_count == 0 && has_sim_duration) {
+            init_target = frames_explicit
+                ? (sim_duration_ms > warmup_ms ? sim_duration_ms : warmup_ms)
+                : sim_duration_ms;
+        }
+        live_sched_t sched;
+        memset(&sched, 0, sizeof(sched));
+        sched.steps = steps;
+        sched.step_count = step_count;
+        sched.step_out = step_out;
+        sched.init_target = init_target;
+
+        fputs(LIVE_RES_PREFIX "{\"ready\":true,\"t\":0}\n", stdout);
+        fflush(stdout);
+
+        char *line_buf = NULL;
+        size_t line_cap = 0u;
+        int got_finish = 0;
+        for(;;) {
+            int is_eof = 0;
+            int too_long = 0;
+            int rc = live_read_line(stdin, &line_buf, &line_cap, &is_eof, &too_long);
+            if(rc < 0) {
+                fprintf(stderr, "%s\n", too_long
+                        ? "sim-live: input line exceeds maximum allowed bytes"
+                        : "sim-live: failed to read command line from stdin");
+                free(line_buf);
+                ui_set_advance_fn(NULL);
+                ui_detach();
+                ui_mock_clear();
+                return 1;
+            }
+            if(is_eof) {
+                fprintf(stderr, "sim-live: unexpected EOF before finish command\n");
+                free(line_buf);
+                ui_set_advance_fn(NULL);
+                ui_detach();
+                ui_mock_clear();
+                return 1;
+            }
+            if(line_buf[0] == '\0') continue;
+
+            int is_finish = 0;
+            uint32_t target_t = ui_tick_get();
+            if(live_parse_cmd_line(line_buf, ui_tick_get(), &is_finish, &target_t,
+                                   &live_events, &live_set_ops, &live_push_ops) != 0) {
+                fprintf(stderr, "sim-live: malformed JSON command on stdin\n");
+                free(line_buf);
+                ui_set_advance_fn(NULL);
+                ui_detach();
+                ui_mock_clear();
+                return 1;
+            }
+            if(is_finish) {
+                if(live_finish_steps(&sched) != 0) {
+                    fprintf(stderr, "%s\n", sched.err_msg[0] ? sched.err_msg : "sim-live: gesture failed");
+                    free(line_buf);
+                    ui_set_advance_fn(NULL);
+                    ui_detach();
+                    ui_mock_clear();
+                    return 1;
+                }
+                if(has_sim_duration && ui_tick_get() < sim_duration_ms) {
+                    ui_sim_advance_to(sim_duration_ms);
+                }
+                else if(step_count == 0 && !has_sim_duration && ui_tick_get() < warmup_ms) {
+                    ui_sim_advance_to(warmup_ms);
+                }
+                else if(ui_tick_get() == 0u) {
+                    ui_timers_run();
+                    ui_tick(0u);
+                }
+                fprintf(stdout, LIVE_RES_PREFIX "{\"done\":true,\"t\":%u,\"events\":",
+                        (unsigned)ui_tick_get());
+                live_write_emitted_array(stdout, &live_emitted_total);
+                fprintf(stdout, ",\"emittedTotal\":%zu,\"emittedDropped\":%zu}\n",
+                        live_emitted_total, ui_mock_emit_dropped());
+                fflush(stdout);
+                got_finish = 1;
+                break;
+            }
+            if(target_t > ui_tick_get()) {
+                if(live_advance_to(&sched, target_t) != 0) {
+                    fprintf(stderr, "%s\n", sched.err_msg[0] ? sched.err_msg : "sim-live: step failed");
+                    free(line_buf);
+                    ui_set_advance_fn(NULL);
+                    ui_detach();
+                    ui_mock_clear();
+                    return 1;
+                }
+            }
+            fprintf(stdout, LIVE_RES_PREFIX "{\"ok\":true,\"t\":%u,\"events\":",
+                    (unsigned)ui_tick_get());
+            live_write_emitted_array(stdout, &live_emitted_total);
+            fputs("}\n", stdout);
+            fflush(stdout);
+        }
+        free(line_buf);
+        if(!got_finish) {
+            ui_set_advance_fn(NULL);
+            ui_detach();
+            ui_mock_clear();
+            return 1;
+        }
+    }
+    else if(!ui_sim_is_loaded() && !has_sim_duration && !has_tick_flag && !has_sim_init_ms) {
         /* Exact v1.4.1 default loop for bit-identical determinism. */
         for(int i = 0; i < frames; ++i) ui_tick(FRAME_MS);
     }
@@ -809,7 +1684,7 @@ int main(int argc, char ** argv)
             ui_sim_advance_to(init_target);
         }
     }
-    if(step_count > 0) {
+    if(!g_sim_live && step_count > 0) {
         /* Baseline snapshot (step 0) lives only in the private scratch dir so
            the renderer can compute an accurate Step 1 diff without polluting
            out/taps/ with an extra PNG. */
@@ -820,7 +1695,7 @@ int main(int argc, char ** argv)
             return 1;
         }
     }
-    for(int i = 0; i < step_count; ++i) {
+    for(int i = 0; !g_sim_live && i < step_count; ++i) {
         const step_t *step = &steps[i];
         ui_gesture_coords_t coords = { step->x1, step->y1, step->x2, step->y2 };
         if(step->named) {
@@ -929,7 +1804,7 @@ int main(int argc, char ** argv)
         }
     }
 
-    if(step_count > 0 && has_sim_duration && ui_tick_get() < sim_duration_ms) {
+    if(!g_sim_live && step_count > 0 && has_sim_duration && ui_tick_get() < sim_duration_ms) {
         ui_sim_advance_to(sim_duration_ms);
     }
 
@@ -941,13 +1816,20 @@ int main(int argc, char ** argv)
     }
     printf("seed %u\n", (unsigned)seed);
     printf("vt %u\n", (unsigned)ui_tick_get());
-    if(ui_sim_is_loaded()) {
+    if(g_sim_live) {
+        printf("sim events=%zu set=%zu push=%zu dropped=%u remaining=%d\n",
+               live_events, live_set_ops, live_push_ops,
+               (unsigned)ui_mock_msg_dropped(), ui_mock_msg_count());
+        ui_mock_dump_coverage_json(stdout);
+    }
+    else if(ui_sim_is_loaded()) {
         size_t ev_count = 0, set_ops = 0, push_ops = 0;
         ui_sim_get_stats(&ev_count, &set_ops, &push_ops);
         printf("sim events=%zu set=%zu push=%zu dropped=%u remaining=%d\n",
                ev_count, set_ops, push_ops,
                (unsigned)ui_mock_msg_dropped(), ui_mock_msg_count());
         ui_mock_dump_coverage_json(stdout);
+        dump_sim_emit_json(stdout);
     }
     ui_set_advance_fn(NULL);
     ui_sim_clear();

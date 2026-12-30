@@ -16,6 +16,7 @@
 #ifndef LVGLUI_UI_MOCK_H
 #define LVGLUI_UI_MOCK_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -25,8 +26,10 @@ extern "C" {
 
 #define UI_MOCK_MAX_ENTRIES 128
 #define UI_MOCK_MAX_KEY     64
+#define UI_MOCK_KEY_MAX     UI_MOCK_MAX_KEY
 #define UI_MOCK_MAX_STR     256
 #define UI_MOCK_QUEUE_CAP   1024
+#define UI_MOCK_EMIT_CAP    1024u
 #define UI_MOCK_TOPIC_MAX   63
 #define UI_MOCK_MSG_STR_MAX 255
 #define UI_MOCK_COV_CAP     256
@@ -47,6 +50,16 @@ typedef struct {
     int b_val;
     char s_val[256];
 } ui_mock_msg_t;
+
+typedef struct {
+    uint32_t t_ms;
+    char topic[UI_MOCK_KEY_MAX];
+    ui_mock_val_type_t type;
+    int64_t i_val;
+    double d_val;
+    int b_val;
+    char s_val[UI_MOCK_MSG_STR_MAX + 1];
+} ui_mock_emit_event_t;
 
 /* Load a flat JSON object {"key": number | boolean | string} from a UTF-8
  * file path. Parses atomically; on any I/O, syntax, or limit error, leaves
@@ -106,6 +119,24 @@ int ui_mock_push_double(uint32_t time_ms, const char * topic, double v);
 int ui_mock_push_bool(uint32_t time_ms, const char * topic, int v);
 int ui_mock_push_str(uint32_t time_ms, const char * topic, const char * v);
 void ui_mock_queue_clear(void);
+
+/* Virtual clock injection for outbound emit timestamps (defaults to 0u when
+ * unregistered so ui_mock.c can be compiled and tested standalone). */
+void ui_mock_set_clock(uint32_t (*fn)(void));
+
+/* Outbound command emit API (for ui_port_stub.c under #ifdef LVGLUI_HOST).
+ * Sends a screen-originated control event back to the external simulator.
+ * Return 0 on success, -1 on invalid input or full queue (increments dropped). */
+int ui_mock_emit_int(const char * topic, int64_t val);
+int ui_mock_emit_double(const char * topic, double val);
+int ui_mock_emit_bool(const char * topic, int val);
+int ui_mock_emit_str(const char * topic, const char * val);
+
+/* Outbound queue consumer & stats API (for headless host simulation). */
+int ui_mock_emit_pop(ui_mock_emit_event_t * out);
+size_t ui_mock_emit_count(void);
+size_t ui_mock_emit_dropped(void);
+void ui_mock_emit_clear(void);
 
 #ifdef __cplusplus
 }

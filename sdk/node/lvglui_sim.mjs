@@ -4,6 +4,7 @@
 // scripts can `await import(process.env.LVGLUI_SDK_NODE_URL)` directly.
 
 const state = { done: false, crashed: false, tick: false, aborted: false };
+let lastAckEvents = [];
 
 let stdinBuffer = '';
 const pendingLines = [];
@@ -73,24 +74,36 @@ function writeLine(obj) {
   }
 }
 
+function extractEvents(obj) {
+  return (obj && Array.isArray(obj.events)) ? obj.events.slice() : [];
+}
+
+export function lastEvents() {
+  return lastAckEvents.slice();
+}
+
 async function awaitAck() {
   const line = await readLine();
   if (line === null) {
     state.aborted = true;
-    return false;
+    lastAckEvents = [];
+    return null;
   }
   let ack;
   try {
     ack = JSON.parse(line);
   } catch {
     state.aborted = true;
-    return false;
+    lastAckEvents = [];
+    return null;
   }
   if (ack === null || typeof ack !== 'object' || Array.isArray(ack)) {
     state.aborted = true;
-    return false;
+    lastAckEvents = [];
+    return null;
   }
-  return ack.done !== true;
+  lastAckEvents = extractEvents(ack);
+  return ack;
 }
 
 function requireNonNegSafeInt(value, name) {
@@ -154,13 +167,20 @@ export async function emit(message = {}) {
   const ok = writeLine(msg);
   if (!ok) return false;
   if (!hasWait) return true;
-  return awaitAck();
+  const ack = await awaitAck();
+  if (ack === null) return false;
+  return ack.done !== true;
 }
 
 export async function wait(ms) {
   const delay = requireNonNegSafeInt(ms, 'wait');
-  if (!writeLine({ wait: delay })) return false;
-  return awaitAck();
+  if (!writeLine({ wait: delay })) {
+    lastAckEvents = [];
+    return [];
+  }
+  const ack = await awaitAck();
+  if (ack === null) return [];
+  return lastAckEvents.slice();
 }
 
 export function done() {
@@ -193,8 +213,11 @@ export async function runTick(handler, options = {}) {
     }
     const t = typeof msg.t === 'number' ? msg.t : 0;
     const dt = typeof msg.dt === 'number' ? msg.dt : 0;
-    const events = Array.isArray(msg.events) ? msg.events : [];
-    const result = await handler(t, dt, events);
+    const events = extractEvents(msg);
+    lastAckEvents = events.slice();
+    const result = handler.length >= 3
+      ? await handler(t, dt, events)
+      : await handler(t, events);
     const payload = result !== null && typeof result === 'object' && !Array.isArray(result) ? result : {};
     assertFiniteNumbers(payload, 'tick result');
     if (!writeLine(payload)) break;

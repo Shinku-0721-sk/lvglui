@@ -25,11 +25,14 @@ function emit(msg) {
 
 let t = 0;
 let seq = 0;
+let autoMode = false;
 while (t < durationMs) {
   seq += 1;
-  const temp = Number((22.0 + Math.sin((seq + seed) * 0.6) * 4.5).toFixed(1));
+  const temp = autoMode
+    ? Number((21.0 + Math.sin((seq + seed) * 0.4) * 0.5).toFixed(1))
+    : Number((22.0 + Math.sin((seq + seed) * 0.6) * 4.5).toFixed(1));
   const lux = 320 + (seq % 5) * 40;
-  const status = temp < 26.0 ? 'OK' : 'WARM';
+  const status = autoMode ? 'AUTO' : (temp < 26.0 ? 'OK' : 'WARM');
   emit({
     set: { temp, lux, status },
     push: [
@@ -43,6 +46,11 @@ while (t < durationMs) {
     ack = JSON.parse(line);
   } catch {
     break;
+  }
+  if (Array.isArray(ack?.events)) {
+    for (const ev of ack.events) {
+      if (ev?.topic === 'auto_mode') autoMode = Boolean(ev.value);
+    }
   }
   t = Number(ack?.t ?? t + stepMs);
   if (ack?.done) break;

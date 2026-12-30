@@ -440,7 +440,7 @@ const TOOLS = [
           type: 'array',
           minItems: 1,
           items: { type: 'string', minLength: 1 },
-          description: '可选：独立传感器模拟进程命令数组（无 shell 启动，彻底防命令注入；协议 lvglui-sim-v1），例如 ["node","sim_sensor.mjs"]。不能与 allPages 同用',
+          description: '可选：独立传感器模拟进程命令数组（无 shell 启动，彻底防命令注入；协议 lvglui-sim-v1）。render_ui 启用双向闭环实时锁步：屏幕 ui_mock_emit_* 发出的控制指令通过 wait()/runTick() 实时回传脚本，返回值 sim 含 mode/emittedEvents/emittedCount/emittedDropped/emittedTopics。不能与 allPages 同用',
         },
         simDurationMs: {
           type: 'integer',

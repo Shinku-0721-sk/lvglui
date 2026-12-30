@@ -45,13 +45,18 @@ digits still render; Chinese labels fall back to the project's LVGL fonts.
 
 ## Virtual-clock sensor simulation (`sim_sensor.py` / `sim_sensor.mjs`)
 
-Both examples drive the `lvglui-sim-v1` lockstep protocol (`set` incremental KV
-updates, `push` FIFO ring-buffer messages, and `wait` virtual-clock advances).
-No installation is needed: when `--sim` launches a simulator process, LVGLUI
-automatically appends `sdk/python` to `PYTHONPATH` (keeping any user paths
-first), exports `LVGLUI_SDK_DIR` / `LVGLUI_SDK_NODE` / `LVGLUI_SDK_NODE_URL`
-(a `file://` URL for Node `import()`), and sets `PYTHONDONTWRITEBYTECODE=1`
-by default so no `__pycache__` is written into the repository.
+Both examples drive the `lvglui-sim-v1` bidirectional lockstep protocol (`set`
+incremental KV updates, `push` FIFO ring-buffer messages, `wait` virtual-clock
+advances, and outbound `ui_mock_emit_*` commands sent back from the screen).
+Clicking the **自动** button (`@btn_auto`) calls `ui_port_set_auto_mode(on)` ->
+`ui_mock_emit_bool("auto_mode", on)`; the simulator receives that event from
+`wait(step_ms)` (or `ack.events`) in real time and switches temperature control
+to `AUTO` mode. No installation is needed: when `--sim` launches a simulator
+process, LVGLUI automatically appends `sdk/python` to `PYTHONPATH` (keeping
+any user paths first), exports `LVGLUI_SDK_DIR` / `LVGLUI_SDK_NODE` /
+`LVGLUI_SDK_NODE_URL` (a `file://` URL for Node `import()`), and sets
+`PYTHONDONTWRITEBYTECODE=1` by default so no `__pycache__` is written into the
+repository.
 
 Run with the zero-install Python thin SDK (`from lvglui_sim import send, push, wait`):
 
@@ -108,9 +113,9 @@ Live simulation playback hotkeys inside `preview.exe`:
 - `src/ui.c` — entry point, returns the root object
 - `src/demo_page.c` — the page layout, styles, and 50 ms sensor refresh timer
 - `src/demo_avatar.c` — example RGB565 avatar image data
-- `src/ui_port_stub.c` — PC host `ui_port_*` implementation backed by `ui_mock.h` (`temp`, `lux`, `status`, `pulse`)
+- `src/ui_port_stub.c` — PC host `ui_port_*` implementation backed by `ui_mock.h` (`temp`, `lux`, `status`, `pulse`, outbound `auto_mode`)
 - `components/ui_port/CMakeLists.txt` — standalone `ui_port` component registration
-- `components/ui_port/include/ui_port.h` — `ui_port_*` getters, pulse consumer, and `ui_port_msg_t`
+- `components/ui_port/include/ui_port.h` — `ui_port_*` getters, pulse consumer, `ui_port_set_auto_mode`, and `ui_port_msg_t`
 - `components/ui_port/ui_port_impl.c` — firmware defaults with TODO markers for real sensors
 - `sim_sensor.py` — zero-install Python thin SDK simulator (`from lvglui_sim import send, push, wait`)
 - `sim_sensor.mjs` — standalone zero-dependency Node.js simulator example

@@ -34,7 +34,7 @@ import {
   MAX_SIM_DURATION_MS,
   MAX_TICK_MS,
   MIN_TICK_MS,
-  runSimulator,
+  runLiveBidirectionalSim,
   validateSimOptions,
   validateSimTrace,
 } from './sim.mjs';
@@ -516,9 +516,43 @@ export function simCoverageInfo(stdout) {
     accessedTopics: strings(parsed.accessedTopics),
     missingTopics: strings(parsed.missingTopics),
     unusedTopics: strings(parsed.unusedTopics),
+    ...(Array.isArray(parsed.emittedTopics) ? { emittedTopics: strings(parsed.emittedTopics) } : {}),
     ...(truncated ? { truncated: true } : {}),
     ...(truncated && truncatedSets.length > 0 ? { truncatedSets } : {}),
   };
+}
+
+// Parse the trailing `sim_emit {...}` line emitted by shot.exe in offline
+// --sim-trace mode when the UI produced outbound events.
+export function simEmitInfo(stdout) {
+  const lines = String(stdout ?? '')
+    .split(/\r?\n/)
+    .map((value) => value.trim());
+  const line = [...lines].reverse().find((value) => value.startsWith('sim_emit '));
+  if (!line) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(line.slice('sim_emit '.length).trim());
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  const events = Array.isArray(parsed.events)
+    ? parsed.events
+        .filter((ev) => isPlainObject(ev) && typeof ev.topic === 'string')
+        .map((ev) => ({
+          t: Number.isSafeInteger(ev.t) && ev.t >= 0 ? ev.t : 0,
+          topic: ev.topic,
+          value: ev.value,
+        }))
+    : [];
+  const emittedTotal = Number.isSafeInteger(parsed.emittedTotal) && parsed.emittedTotal >= 0
+    ? parsed.emittedTotal
+    : events.length;
+  const emittedDropped = Number.isSafeInteger(parsed.emittedDropped) && parsed.emittedDropped >= 0
+    ? parsed.emittedDropped
+    : 0;
+  return { events, emittedTotal, emittedDropped };
 }
 
 // Human-readable `[sim-missing]` / `[sim-unused]` / `[sim-truncated]` diagnostics
@@ -733,8 +767,9 @@ export function firstBuildError(log, diagnostics) {
  *   buildMs: number, shotMs: number, encodeMs: number,
  *   error: {stage: string, message: string}|null}}
  */
-export function renderProject(ctx, options = {}) {
+function prepareRenderPlan(ctx, options = {}) {
   const opts = isPlainObject(options) ? options : {};
+  const isSimLive = opts._simLive === true;
   const warnings = [];
 
   const result = {
@@ -873,7 +908,7 @@ export function renderProject(ctx, options = {}) {
   if (hasSimCmd && hasSimTrace) {
     return fail('sim', 'sim and simTrace cannot be combined; pass only one');
   }
-  if (hasSimCmd) {
+  if (hasSimCmd && !isSimLive) {
     return fail('sim', 'renderProject() is synchronous; call await renderProjectAsync() when passing options.sim');
   }
   let effectiveTickMs = null;
@@ -913,7 +948,7 @@ export function renderProject(ctx, options = {}) {
     return fail('sim', 'strictSim must be a boolean');
   }
   const strictSim = opts.strictSim === true;
-  if (strictSim && simTrace === null) {
+  if (strictSim && simTrace === null && !isSimLive) {
     return fail('sim', 'strictSim requires sim or simTrace');
   }
   // Expose sim context immediately so save-on-fail preserves it even when
@@ -1437,11 +1472,12 @@ export function renderProject(ctx, options = {}) {
   }
 
   const shotArgs = ['--raw', workRawPath, '--tree', workTreePath];
-  if (simTrace === null || hasExplicitFrames) {
+  if ((simTrace === null && !isSimLive) || hasExplicitFrames) {
     shotArgs.push('--frames', String(frameCount));
   }
   if (effectiveTickMs !== null) shotArgs.push('--tick-ms', String(effectiveTickMs));
-  if (simTraceFilePath !== null) shotArgs.push('--sim-trace', simTraceFilePath);
+  if (isSimLive) shotArgs.push('--sim-live');
+  else if (simTraceFilePath !== null) shotArgs.push('--sim-trace', simTraceFilePath);
   if (effectiveSimDurationMs !== null) shotArgs.push('--sim-duration', String(effectiveSimDurationMs));
   if (effectiveSimInitMs !== null) shotArgs.push('--sim-init-ms', String(effectiveSimInitMs));
   if (displayShape === 'round') shotArgs.push('--round');
@@ -1450,9 +1486,6 @@ export function renderProject(ctx, options = {}) {
   if (pageIndex !== null) shotArgs.push('--page', String(pageIndex));
   if (scrollSpec !== null) shotArgs.push('--scroll', scrollSpec);
   let scratch = null;
-  let shot;
-  let geometry;
-  let interaction = null;
   try {
     if (steps.length > 0) {
       scratch = fs.mkdtempSync(path.join(ctx.buildDir, '.tap-'));
@@ -1479,7 +1512,105 @@ export function renderProject(ctx, options = {}) {
         }
       }
     }
-    shot = shotRun(shotPath, shotArgs);
+  } catch (e) {
+    if (scratch) {
+      try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    const hint = rebuild ? '' : ' Rebuild shot.exe if it predates tap/gesture support.';
+    return fail('taps', `${e.message}.${hint}`, mergeWarnings(result.diagnostics, warnings));
+  }
+
+  return {
+    done: false,
+    ctx,
+    result,
+    fail,
+    cleanupTemp,
+    warnings,
+    displayShape,
+    effectiveDisplay,
+    effectiveSeed,
+    effectiveTickMs,
+    effectiveSimDurationMs,
+    hasExplicitFrames,
+    frameCount,
+    rebuild,
+    builtBecauseMissing,
+    activeToolchainKind,
+    strictSim,
+    simTrace,
+    simMeta,
+    isSimLive,
+    scrollSpec,
+    budgetPct,
+    fontReport,
+    mockData,
+    pageIndex,
+    pageNames,
+    steps,
+    outDir,
+    rawPath,
+    pngPath,
+    treePath,
+    metaPath,
+    stageRoot,
+    workRawPath,
+    workTreePath,
+    stagedOutDir,
+    stagedPngPath,
+    shotPath,
+    shotArgs,
+    scratch,
+    getStageCleanup: () => stageCleanup,
+    clearStageCleanup: () => { stageCleanup = null; },
+  };
+}
+
+function finalizeRenderPlan(plan, shot, { liveSim = null } = {}) {
+  const {
+    ctx,
+    result,
+    fail,
+    cleanupTemp,
+    warnings,
+    displayShape,
+    effectiveDisplay,
+    effectiveSeed,
+    effectiveTickMs,
+    effectiveSimDurationMs,
+    hasExplicitFrames,
+    frameCount,
+    rebuild,
+    builtBecauseMissing,
+    activeToolchainKind,
+    strictSim,
+    scrollSpec,
+    budgetPct,
+    fontReport,
+    mockData,
+    pageIndex,
+    pageNames,
+    steps,
+    outDir,
+    rawPath,
+    pngPath,
+    treePath,
+    metaPath,
+    stageRoot,
+    workRawPath,
+    workTreePath,
+    stagedOutDir,
+    stagedPngPath,
+    scratch,
+  } = plan;
+  const simTrace = liveSim?.simTrace ?? plan.simTrace;
+  const simMeta = liveSim?.simMeta ?? plan.simMeta;
+  if (simTrace) result.simTrace = simTrace;
+  if (simMeta) result.simMeta = simMeta;
+
+  let geometry;
+  let interaction = null;
+  try {
     result.shotMs = shot.elapsed;
     const shotOutput = `${shot.stdout}\n${shot.stderr}`;
     if (shot.error || shot.status !== 0) {
@@ -1597,10 +1728,23 @@ export function renderProject(ctx, options = {}) {
   const memory = memInfo(shot.stdout);
   const sim = simInfo(shot.stdout);
   const simCoverage = simCoverageInfo(shot.stdout);
+  const simEmit = simEmitInfo(shot.stdout);
   const simWarnings = simCoverageWarnings(simCoverage);
+  const isLiveMode = Boolean(liveSim);
+  const emittedEvents = isLiveMode ? liveSim.emittedEvents : (simEmit?.events ?? []);
+  const emittedCount = isLiveMode ? liveSim.emittedCount : (simEmit?.emittedTotal ?? 0);
+  const emittedDropped = isLiveMode ? liveSim.emittedDropped : (simEmit?.emittedDropped ?? 0);
+  const emittedTopics = isLiveMode
+    ? liveSim.emittedTopics
+    : (simCoverage?.emittedTopics ?? [...new Set(emittedEvents.map((e) => e.topic))].sort());
   const simReport = sim
     ? {
+        mode: isLiveMode ? 'live' : 'trace',
         ...sim,
+        emittedEvents,
+        emittedCount,
+        emittedDropped,
+        emittedTopics,
         ...(simCoverage ? { coverage: simCoverage, warnings: simWarnings } : {}),
       }
     : null;
@@ -1724,7 +1868,7 @@ export function renderProject(ctx, options = {}) {
         // Backups are the only remaining copy of the previous bundle, so the
         // stage directory must survive this failure. Disarm cleanup first: the
         // failure path itself would otherwise delete them.
-        stageCleanup = null;
+        plan.clearStageCleanup();
         return fail(
           'publish',
           'cannot publish the tap artifacts: '
@@ -1806,10 +1950,18 @@ export function renderProject(ctx, options = {}) {
   return finalResult;
 }
 
+export function renderProject(ctx, options = {}) {
+  const plan = prepareRenderPlan(ctx, options);
+  if (plan.done !== false) return plan;
+  const shot = shotRun(plan.shotPath, plan.shotArgs);
+  return finalizeRenderPlan(plan, shot);
+}
+
 /**
- * Async wrapper around `renderProject` that also supports `options.sim`
- * (running an external virtual-clock simulator process via `core/sim.mjs`).
- * When `options.sim` is omitted, delegates directly to `renderProject`.
+ * Async wrapper around `renderProject` that supports `options.sim` via live
+ * bidirectional lockstep bridging (`shot.exe --sim-live` <-> Node <-> external
+ * simulator script). When `options.sim` is omitted, delegates directly to the
+ * synchronous `renderProject` (preserving offline `--sim-trace` replay).
  */
 export async function renderProjectAsync(ctx, options = {}) {
   const opts = isPlainObject(options) ? options : {};
@@ -1901,9 +2053,20 @@ export async function renderProjectAsync(ctx, options = {}) {
     };
   }
 
-  let simResult;
+  const plan = prepareRenderPlan(ctx, {
+    ...opts,
+    _simLive: true,
+    simDurationMs,
+    tickMs,
+    seed,
+  });
+  if (plan.done !== false) return plan;
+
+  let liveRes;
   try {
-    simResult = await runSimulator({
+    liveRes = await runLiveBidirectionalSim({
+      shotPath: plan.shotPath,
+      shotArgs: plan.shotArgs,
       command: opts.sim,
       durationMs: simDurationMs,
       tickMs,
@@ -1912,43 +2075,31 @@ export async function renderProjectAsync(ctx, options = {}) {
       cwd: opts.simCwd ?? opts.mockBaseDir ?? ctx?.root ?? process.cwd(),
     });
   } catch (e) {
-    return {
-      ok: false,
-      png: null,
-      pngPath: null,
-      tree: null,
-      treePath: null,
-      meta: null,
-      metaPath: null,
-      diagnostics: emptyDiagnostics(),
-      names: [],
-      pages: [],
-      page: null,
-      scroll: null,
-      memory: null,
-      budget: null,
-      mock: null,
-      buildMs: 0,
-      shotMs: 0,
-      encodeMs: 0,
-      error: { stage: 'sim', message: e.message },
-    };
+    if (plan.scratch) {
+      try { fs.rmSync(plan.scratch, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    return plan.fail('sim', e.message);
   }
 
   const simMeta = {
     command: Array.isArray(opts.sim) ? opts.sim : String(opts.sim),
-    mode: simResult.stats.mode,
-    eventCount: simResult.stats.eventCount,
-    setOps: simResult.stats.setOps,
-    pushOps: simResult.stats.pushOps,
+    mode: liveRes.stats.mode,
+    bridgeMode: 'live',
+    eventCount: liveRes.stats.eventCount,
+    setOps: liveRes.stats.setOps,
+    pushOps: liveRes.stats.pushOps,
+    emittedCount: liveRes.emittedCount,
+    emittedDropped: liveRes.emittedDropped,
+    emittedTopics: liveRes.emittedTopics,
   };
-  const nextOpts = { ...opts };
-  delete nextOpts.sim;
-  return renderProject(ctx, {
-    ...nextOpts,
-    simTrace: simResult.simTrace,
-    simMeta,
-    simDurationMs,
-    tickMs,
+  return finalizeRenderPlan(plan, liveRes.shotResult, {
+    liveSim: {
+      simTrace: liveRes.simTrace,
+      simMeta,
+      emittedEvents: liveRes.emittedEvents,
+      emittedCount: liveRes.emittedCount,
+      emittedDropped: liveRes.emittedDropped,
+      emittedTopics: liveRes.emittedTopics,
+    },
   });
 }

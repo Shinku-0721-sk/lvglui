@@ -9,6 +9,7 @@ Pure Python standard library; no third-party dependencies.
 """
 
 import atexit
+import inspect
 import json
 import os
 import sys
@@ -25,7 +26,7 @@ def _configure_stdio_utf8():
 
 _configure_stdio_utf8()
 
-_state = {"done": False, "crashed": False, "tick": False, "aborted": False}
+_state = {"done": False, "crashed": False, "tick": False, "aborted": False, "last_events": []}
 
 
 def _require_nonneg_int(value, name):
@@ -47,19 +48,34 @@ def _write(obj):
         return False
 
 
+def _extract_events(obj):
+    raw = obj.get("events") if isinstance(obj, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return list(raw)
+
+
+def last_events():
+    return list(_state["last_events"])
+
+
 def _read_ack():
     line = sys.stdin.readline()
     if not line:
         _state["aborted"] = True
+        _state["last_events"] = []
         return None
     try:
         ack = json.loads(line)
     except ValueError:
         _state["aborted"] = True
+        _state["last_events"] = []
         return None
     if not isinstance(ack, dict):
         _state["aborted"] = True
+        _state["last_events"] = []
         return None
+    _state["last_events"] = _extract_events(ack)
     return ack
 
 
@@ -103,11 +119,12 @@ def emit(set=None, push=None, at=None, wait=None):
 def wait(ms):
     ms = _require_nonneg_int(ms, "wait")
     if not _write({"wait": ms}):
-        return False
+        _state["last_events"] = []
+        return []
     ack = _read_ack()
     if ack is None:
-        return False
-    return not bool(ack.get("done"))
+        return []
+    return list(_state["last_events"])
 
 
 def done():
@@ -115,6 +132,28 @@ def done():
         return
     _state["done"] = True
     _write({"done": True})
+
+
+def _call_tick_handler(handler, t, dt, events):
+    try:
+        sig = inspect.signature(handler)
+    except (TypeError, ValueError):
+        return handler(t, events)
+    positional = []
+    has_varargs = False
+    for param in sig.parameters.values():
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional.append(param)
+        elif param.kind == inspect.Parameter.VAR_POSITIONAL:
+            has_varargs = True
+    n = len(positional)
+    if n >= 3:
+        return handler(t, dt, events)
+    if n == 2 or has_varargs:
+        return handler(t, events)
+    if n == 1:
+        return handler(t)
+    return handler()
 
 
 def run_tick(handler, interval=None):
@@ -136,7 +175,9 @@ def run_tick(handler, interval=None):
         if not isinstance(msg, dict):
             _state["aborted"] = True
             break
-        result = handler(msg.get("t", 0), msg.get("dt", 0), msg.get("events") or [])
+        events = _extract_events(msg)
+        _state["last_events"] = list(events)
+        result = _call_tick_handler(handler, msg.get("t", 0), msg.get("dt", 0), events)
         if not _write(result if isinstance(result, dict) else {}):
             break
         if msg.get("done"):

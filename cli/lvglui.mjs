@@ -244,7 +244,7 @@ export const USAGE = `lvglui —— LVGL UI 无头渲染 / 预览工具
   --max-heap-pct <1-100>  render 后检查 LVGL 堆使用率，超过则 meta.budget.exceeded=true
   --mock <k=v>      运行时注入 ui_port 假数据（可重复，仅用于 render/preview；零重编切换状态）
   --mock-file <p>   运行时假数据 JSON 文件路径（平面对象；与 --mock 同用时 --mock 优先）
-  --sim <cmd>       render/preview 启动独立传感器模拟进程（无 shell，协议 lvglui-sim-v1；render 不能与 --all-pages 同用）
+  --sim <cmd>       render/preview 启动独立传感器模拟进程（无 shell，协议 lvglui-sim-v1；render 启用双向闭环实时锁步，不能与 --all-pages 同用）
   --sim-duration <ms> 模拟虚拟时钟总时长（1..600000，默认 5000；需配合 --sim）
   --sim-timeout <ms>  模拟进程墙钟超时（100..120000，默认 10000；需配合 --sim）
   --tick-ms <1..33>   render/preview 虚拟时钟帧步长（默认 33ms；preview 需配合 --sim）
@@ -484,6 +484,20 @@ function printSimCoverage(sim) {
   for (const warning of sim.warnings ?? []) {
     if (typeof warning === 'string' && warning !== '') console.warn(`[lvglui] ${warning}`);
   }
+}
+
+// Print compact `[sim-emit]` outbound command summary when the UI emitted events.
+function printSimEmit(sim) {
+  if (!sim) return;
+  const total = Number.isSafeInteger(sim.emittedCount) ? sim.emittedCount : 0;
+  const dropped = Number.isSafeInteger(sim.emittedDropped) ? sim.emittedDropped : 0;
+  if (total === 0 && dropped === 0) return;
+  const list = Array.isArray(sim.emittedEvents) ? sim.emittedEvents : [];
+  const sample = list.slice(0, 8).map((ev) => `${ev.topic}@${ev.t}ms`).join(', ');
+  const more = list.length > 8 ? ` +${list.length - 8} more` : '';
+  const dropStr = dropped > 0 ? ` (dropped=${dropped})` : '';
+  const label = total === 1 ? 'event' : 'events';
+  console.log(`[lvglui] [sim-emit] ${total} ${label}${sample ? `: ${sample}${more}` : ''}${dropStr}`);
 }
 
 function loadFor(command, flags) {
@@ -1121,7 +1135,9 @@ async function runRender(flags) {
       console.warn(`[lvglui] heap budget exceeded: ${result.memory.lvgl.usedPct}% > ${result.budget.heapPct}%`);
     }
     if (result.sim) {
-      console.log(`[lvglui] sim events=${result.sim.events} set=${result.sim.set} push=${result.sim.push} dropped=${result.sim.dropped} remaining=${result.sim.remaining}`);
+      const modeStr = result.sim.mode ? ` mode=${result.sim.mode}` : '';
+      console.log(`[lvglui] sim${modeStr} events=${result.sim.events} set=${result.sim.set} push=${result.sim.push} dropped=${result.sim.dropped} remaining=${result.sim.remaining}`);
+      printSimEmit(result.sim);
       printSimCoverage(result.sim);
     }
     if (assertions) {

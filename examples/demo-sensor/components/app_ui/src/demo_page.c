@@ -20,9 +20,11 @@ typedef struct {
     lv_obj_t *lbl_lux;
     lv_obj_t *lbl_status;
     lv_obj_t *lbl_pulse;
+    lv_obj_t *btn_auto;
     lv_timer_t *timer;
     int pulse_count;
     int64_t pulse_last;
+    bool auto_mode;
 } demo_state_t;
 
 static demo_state_t s_state;
@@ -121,6 +123,22 @@ static void on_root_delete(lv_event_t *e)
         lv_timer_delete(s_state.timer);
         s_state.timer = NULL;
     }
+}
+
+static void on_auto_btn_clicked(lv_event_t *e)
+{
+    LV_UNUSED(e);
+    s_state.auto_mode = !s_state.auto_mode;
+    if(s_state.btn_auto) {
+        lv_obj_set_style_bg_color(s_state.btn_auto,
+                                  lv_color_hex(s_state.auto_mode ? C_CYAN : C_CARD), 0);
+        lv_obj_t *lbl = lv_obj_get_child(s_state.btn_auto, 0);
+        if(lbl) {
+            lv_obj_set_style_text_color(lbl,
+                                        lv_color_hex(s_state.auto_mode ? C_BG : C_TEXT), 0);
+        }
+    }
+    ui_port_set_auto_mode(s_state.auto_mode);
 }
 
 lv_obj_t *demo_sensor_create(lv_obj_t *parent)
@@ -246,7 +264,7 @@ lv_obj_t *demo_sensor_create(lv_obj_t *parent)
 
     lv_obj_t *footer = lv_obj_create(root);
     lv_obj_remove_flag(footer, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(footer, LV_PCT(100), 18);
+    lv_obj_set_size(footer, LV_PCT(100), 22);
     lv_obj_set_style_bg_opa(footer, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(footer, 0, 0);
     lv_obj_set_style_pad_all(footer, 0, 0);
@@ -261,9 +279,24 @@ lv_obj_t *demo_sensor_create(lv_obj_t *parent)
 #endif
     s_state.lbl_pulse = updated;
 
-    lv_obj_t *stack = lv_label_create(footer);
-    lv_label_set_text(stack, "LVGL 9.6");
-    lv_obj_set_style_text_color(stack, lv_color_hex(C_MUTED), 0);
+    lv_obj_t *btn_auto = lv_button_create(footer);
+    lv_obj_set_size(btn_auto, 52, 20);
+    lv_obj_set_style_bg_color(btn_auto, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_bg_opa(btn_auto, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn_auto, 1, 0);
+    lv_obj_set_style_border_color(btn_auto, lv_color_hex(C_BORDER), 0);
+    lv_obj_set_style_radius(btn_auto, 10, 0);
+    lv_obj_set_style_pad_all(btn_auto, 0, 0);
+    lv_obj_set_style_shadow_width(btn_auto, 0, 0);
+#if LV_USE_OBJ_NAME
+    lv_obj_set_name(btn_auto, "btn_auto");
+#endif
+    lv_obj_t *auto_lbl = lv_label_create(btn_auto);
+    lv_label_set_text(auto_lbl, "自动");
+    lv_obj_set_style_text_color(auto_lbl, lv_color_hex(C_TEXT), 0);
+    lv_obj_center(auto_lbl);
+    lv_obj_add_event_cb(btn_auto, on_auto_btn_clicked, LV_EVENT_CLICKED, NULL);
+    s_state.btn_auto = btn_auto;
 
     refresh_sensor_ui();
     s_state.timer = lv_timer_create(sensor_timer_cb, 50, NULL);

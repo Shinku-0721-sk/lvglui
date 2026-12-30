@@ -37,4 +37,9 @@ int ui_port_pop_pulse(ui_port_msg_t * out)
     convert_msg(&msg, out);
     return 1;
 }
+
+void ui_port_set_auto_mode(bool on)
+{
+    (void)ui_mock_emit_bool("auto_mode", on ? 1 : 0);
+}
 #endif
